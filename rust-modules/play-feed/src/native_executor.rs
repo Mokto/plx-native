@@ -2296,6 +2296,7 @@ pub fn prepare_native_open(
     // the pipeline is scaled by it (`shared::to_sink_ns`). After any `reset_session`, which puts
     // it back to 1x.
     shared.applied_rate_permille.store(session_rate, Ordering::Relaxed);
+    crate::set_receiver_plan(&crate::ReceiverAudioPlan::Standard);
     if session_rate != crate::shared::RATE_NORMAL {
         plx_base::eventlog::log(&format!("speed: this Load plays at {session_rate} (audio decoded in the app, fed as PCM)"));
     }
@@ -2359,14 +2360,22 @@ pub fn prepare_native_open(
                 shared.fail_demux_latch(hooks.load_refusal_latch);
                 return Err(PrepareRefusal::Refused);
             };
+            crate::set_receiver_plan(&open.receiver);
             crate::set_pcm_out(
                 pcm.map(|f| crate::ff_pcm::PcmOut {
                     rate: f.sample_rate, bits: f.bits, channels: f.channels, source_rate: f.source_rate,
                 }),
-                pcm.is_some() && open.pcm_is_lossy,
+                pcm.is_some() && open.pcm_is_lossy && !open.receiver.is_passthrough(),
             );
             if let Some(f) = pcm {
-                plx_base::eventlog::log(&crate::pcm_decode_line(&codec, &f));
+                if open.receiver.is_passthrough() {
+                    plx_base::eventlog::log(&format!(
+                        "receiver passthrough: {} ({} -> PCM {}Hz {}bit {}ch)",
+                        open.receiver.label(), codec, f.sample_rate, f.bits, f.channels
+                    ));
+                } else {
+                    plx_base::eventlog::log(&crate::pcm_decode_line(&codec, &f));
+                }
             }
             shared.dg_load_a.store(audio.diagnostic, Ordering::Relaxed);
             // App-decoded audio (`pcm`) and a speed session (`ff::SpeedDecoder`) both declare PCM;

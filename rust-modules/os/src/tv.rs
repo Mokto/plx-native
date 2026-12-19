@@ -68,6 +68,13 @@ pub struct IdentityHooks {
     pub device_files: device::Files,
     pub system_locale: fn() -> LocaleReply,
     pub sound_output: fn() -> sound::Reply,
+    /// Start watching the television's active sound output (blocks up to 300 ms for the initial
+    /// reply; fails closed).
+    pub start_sound_output_watch: fn() -> sound::WatchStart,
+    /// Stop any running sound-output watch (non-blocking).
+    pub stop_sound_output_watch: fn(),
+    /// Non-blocking poll of the running sound-output watch.
+    pub poll_sound_output: fn() -> sound::WatchStatus,
     /// The platform's hardware device identifier (e.g., LGUDID on webOS), if available and
     /// requested explicitly by the caller. Never called automatically at boot.
     pub device_id: fn() -> Option<String>,
@@ -115,6 +122,9 @@ impl IdentityHooks {
         device_files: device::Files::NONE,
         system_locale: || LocaleReply::NoPlatform,
         sound_output: || sound::Reply::NoPlatform,
+        start_sound_output_watch: || sound::WatchStart::Unavailable,
+        stop_sound_output_watch: nothing,
+        poll_sound_output: || sound::WatchStatus::Disconnected,
         device_id: || None,
     };
 }
@@ -197,7 +207,19 @@ mod tests {
     #[test]
     fn the_host_test_services_answer_nothing_and_say_so() {
         let Services {
-            identity: IdentityHooks { probe_device, start_capability_probe, repair_native_video, packet_probe, device_files, system_locale, sound_output, device_id },
+            identity: IdentityHooks {
+                probe_device,
+                start_capability_probe,
+                repair_native_video,
+                packet_probe,
+                device_files,
+                system_locale,
+                sound_output,
+                start_sound_output_watch,
+                stop_sound_output_watch,
+                poll_sound_output,
+                device_id,
+            },
             secure: SecureHooks { seal, open, remove, mode },
             system: SystemHooks { go_home, poll_home, deliver_toast, open_updater },
             storage: StorageHooks { authority },
@@ -227,6 +249,9 @@ mod tests {
         assert!(!(device_files.exists)("/"), "and nothing exists");
         assert!(matches!(system_locale(), LocaleReply::NoPlatform));
         assert!(matches!(sound_output(), sound::Reply::NoPlatform));
+        assert_eq!(start_sound_output_watch(), sound::WatchStart::Unavailable);
+        assert_eq!(poll_sound_output(), sound::WatchStatus::Disconnected);
+        stop_sound_output_watch();
         assert!(device_id().is_none());
 
         let sealed = secure::Sealed {

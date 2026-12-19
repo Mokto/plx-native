@@ -44,15 +44,144 @@ pub fn parse_output(raw: &str) -> Option<String> {
     if v["returnValue"].as_bool() != Some(true) {
         return None;
     }
-    let name = v["settings"]["soundOutput"].as_str()?;
+    valid_output_name(v["settings"]["soundOutput"].as_str()?)
+}
+
+/// `com.webos.service.audio/getSoundOutput`'s reply, reduced to the active output's name. PURE.
+pub fn parse_active_output(raw: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    if v["returnValue"].as_bool() != Some(true) {
+        return None;
+    }
+    valid_output_name(v["soundOutput"].as_str()?)
+}
+
+/// Whether an LS2 reply JSON explicitly answered `"returnValue": false`. PURE.
+pub fn reply_refused(raw: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|v| v["returnValue"].as_bool())
+        == Some(false)
+}
+
+fn valid_output_name(name: &str) -> Option<String> {
     let spelled_like_one = (1..=32).contains(&name.len())
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
     spelled_like_one.then(|| name.to_string())
 }
 
+/// Whether `name` is an HDMI ARC / eARC sound output (including LG active-output variants such as
+/// `external_arc_bno`, `external_arc_sound_alive`, `external_arc_sound_mode_sync`).
+/// Simultaneous speaker outputs like `tv_speaker_optical_arc` are excluded. PURE.
+pub fn arc_output(name: &str) -> bool {
+    name == "external_arc" || name.starts_with("external_arc_")
+}
+
+/// Whether `name` is a dedicated external digital receiver output (ARC/eARC or optical).
+/// Never matches TV speaker or simultaneous speaker+optical/ARC outputs (`tv_speaker_optical_arc`). PURE.
+pub fn receiver_output(name: &str) -> bool {
+    arc_output(name) || name == "external_optical"
+}
+
+/// Which receiver passthrough tier this television platform offers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReceiverOffer {
+    /// Receiver passthrough is not offered on this platform/firmware; Settings hides the row.
+    #[default]
+    None,
+    /// DTS 5.1 core passthrough over ARC/optical (webOS 5 & 6 `liblxa` ARM).
+    DtsCore,
+}
+
+impl ReceiverOffer {
+    pub const fn is_offered(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub const fn supports_dts_core(self) -> bool {
+        matches!(self, Self::DtsCore)
+    }
+}
+
+/// Pure offer decision from probed audio stack, firmware major, and target architecture.
+/// DTS 5.1 core passthrough is offered on webOS 5 and 6 `liblxa` ARM sets.
+pub const fn offer(stack: crate::devcaps::AudioStack, major: u32, arm: bool) -> ReceiverOffer {
+    if arm && matches!(stack, crate::devcaps::AudioStack::Liblxa) && matches!(major, 5 | 6) {
+        ReceiverOffer::DtsCore
+    } else {
+        ReceiverOffer::None
+    }
+}
+
+/// The offer for this television, computed once by the Bridge after device/capability probing.
+/// Debug builds honour the `receiveroffer` devtrigger (`core` / `none`) for host/W19H testing.
+pub fn current_offer() -> ReceiverOffer {
+    #[cfg(feature = "devtriggers")]
+    if let Some(raw) = plx_base::devtrig::read("receiveroffer") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "core" | "dtscore" | "dts_core" => return ReceiverOffer::DtsCore,
+            "none" | "off" => return ReceiverOffer::None,
+            _ => {}
+        }
+    }
+    offer(
+        crate::devcaps::audio_stack(),
+        crate::tv::device::info().major,
+        cfg!(target_arch = "arm"),
+    )
+}
+
+/// Result of starting the active sound-output subscription (`start_watch`).
+/// Fails closed: anything other than `Active(name)` refuses passthrough admission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WatchStart {
+    /// Subscription confirmed active with this initial output name.
+    Active(String),
+    /// The bus or service explicitly refused the subscription.
+    Refused,
+    /// The watcher stopped or lost its bus connection before delivering an active output.
+    Disconnected,
+    /// No watcher on this platform/firmware, or the initial reply timed out.
+    Unavailable,
+}
+
+/// Result of polling a running sound-output subscription (`poll_watch`).
+/// Fails closed: `Refused` and `Disconnected` are distinct from `Unchanged`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WatchStatus {
+    /// The active sound output changed to this name.
+    Active(String),
+    /// Subscription is still live and the active output has not changed.
+    Unchanged,
+    /// The service refused or sent an invalid/error notification on the subscription.
+    Refused,
+    /// No active subscription or the subscription worker terminated.
+    Disconnected,
+}
+
+/// Start watching the television's active sound output and wait (bounded, 300 ms) for the initial
+/// confirmed output name. Blocks; must run on a worker thread (e.g. the resolve worker).
+pub fn start_watch() -> WatchStart {
+    let _block = plx_base::task::assert_may_block(
+        const { &plx_base::task::BlockingLabel::new("LS2 sound output watch") },
+    );
+    (super::services().identity.start_sound_output_watch)()
+}
+
+/// Stop any active sound-output subscription. Non-blocking; safe to call from the main thread.
+pub fn stop_watch() {
+    (super::services().identity.stop_sound_output_watch)()
+}
+
+/// Non-blocking poll of the running sound-output subscription.
+pub fn poll_watch() -> WatchStatus {
+    (super::services().identity.poll_sound_output)()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::devcaps::AudioStack;
 
     #[test]
     fn the_verified_replies_name_their_output() {
@@ -60,6 +189,58 @@ mod tests {
         let headphones = r#"{"category":"sound","method":"getSystemSettings","settings":{"soundOutput":"bt_soundbar"},"returnValue":true}"#;
         assert_eq!(parse_output(speaker).as_deref(), Some("tv_speaker"));
         assert_eq!(parse_output(headphones).as_deref(), Some("bt_soundbar"));
+    }
+
+    #[test]
+    fn active_output_reply_parses_top_level_sound_output() {
+        let arc = r#"{"returnValue":true,"soundOutput":"external_arc"}"#;
+        let arc_last = r#"{"returnValue":true,"soundOutput":"external_arc_bno","lastSoundOutput":"tv_speaker"}"#;
+        let refused = r#"{"returnValue":false,"errorText":"denied"}"#;
+        let settings_shape = r#"{"settings":{"soundOutput":"external_arc"},"returnValue":true}"#;
+        assert_eq!(parse_active_output(arc).as_deref(), Some("external_arc"));
+        assert_eq!(parse_active_output(arc_last).as_deref(), Some("external_arc_bno"));
+        assert_eq!(parse_active_output(refused), None);
+        assert_eq!(parse_active_output(settings_shape), None);
+        assert!(reply_refused(refused));
+        assert!(!reply_refused(arc));
+        assert!(!reply_refused("not json"));
+    }
+
+    #[test]
+    fn receiver_and_arc_predicates_match_firmware_vocabulary() {
+        for name in ["external_arc", "external_arc_bno", "external_arc_sound_alive", "external_arc_sound_mode_sync"] {
+            assert!(arc_output(name), "{name} should be arc");
+            assert!(receiver_output(name), "{name} should be receiver");
+        }
+        assert!(!arc_output("external_optical"));
+        assert!(receiver_output("external_optical"));
+        for non_receiver in [
+            "tv_speaker",
+            "tv_speaker_optical_arc",
+            "tv_speaker_bluetooth",
+            "external_arcade",
+            "bt_soundbar",
+            "lineout",
+            "headphone",
+            "",
+        ] {
+            assert!(!arc_output(non_receiver), "{non_receiver} must not be arc");
+            assert!(!receiver_output(non_receiver), "{non_receiver} must not be receiver");
+        }
+    }
+
+    #[test]
+    fn offer_only_enables_dts_core_on_webos_5_and_6_liblxa_arm() {
+        assert_eq!(offer(AudioStack::Liblxa, 5, true), ReceiverOffer::DtsCore);
+        assert_eq!(offer(AudioStack::Liblxa, 6, true), ReceiverOffer::DtsCore);
+        assert_eq!(offer(AudioStack::Liblxa, 4, true), ReceiverOffer::None);
+        assert_eq!(offer(AudioStack::Liblxa, 7, true), ReceiverOffer::None);
+        assert_eq!(offer(AudioStack::Liblxa, 8, true), ReceiverOffer::None);
+        assert_eq!(offer(AudioStack::Liblxa, 5, false), ReceiverOffer::None);
+        assert_eq!(offer(AudioStack::Liblxa, 6, false), ReceiverOffer::None);
+        assert_eq!(offer(AudioStack::LgAudioSink, 6, true), ReceiverOffer::None);
+        assert_eq!(offer(AudioStack::AudioSinkNew, 5, true), ReceiverOffer::None);
+        assert_eq!(offer(AudioStack::Unknown, 6, true), ReceiverOffer::None);
     }
 
     #[test]
@@ -93,5 +274,8 @@ mod tests {
     #[test]
     fn off_device_no_bus_is_touched() {
         assert_eq!(output(), None);
+        assert_eq!(start_watch(), WatchStart::Unavailable);
+        assert_eq!(poll_watch(), WatchStatus::Disconnected);
+        stop_watch();
     }
 }

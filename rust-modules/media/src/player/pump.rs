@@ -584,6 +584,88 @@ fn withdraw_dolby_vision(
     Some(target)
 }
 
+/// Poll the active sound-output watch (while `ReceiverState::Planned`) and catch demuxer
+/// `ReceiverPackRefused` faults before `OpenRecovery`. Tears down the Feed engine immediately on
+/// withdrawal so no further IEC 61937 burst can reach TV speakers, then reopens as `Standard`
+/// (locally if stripped caps still direct-play the track, else via an engineless server rebuild).
+fn maybe_withdraw_receiver(
+    ps: &mut crate::route::PlaybackSession,
+    pa: &mut super::adapter::PlayerAdapter,
+) -> bool {
+    if !crate::route::receiver_watch_active(ps) {
+        return false;
+    }
+    let why = if ps.attempt_view().facts().demux_exit
+        == Some(super::demux_session::demux_exit_latch(
+            plx_playback_contract::demux::DemuxFault::ReceiverPackRefused,
+        ))
+    {
+        Some("demuxer refused receiver DTS core packing")
+    } else {
+        match crate::route::receiver::classify_watch_status(plx_os::tv::sound::poll_watch()) {
+            crate::route::receiver::WatchAction::Keep => None,
+            crate::route::receiver::WatchAction::UpdateOutput(output) => {
+                crate::route::update_receiver_output(ps, output);
+                None
+            }
+            crate::route::receiver::WatchAction::Withdraw(reason) => Some(reason),
+        }
+    };
+    let Some(reason) = why else {
+        return false;
+    };
+    match crate::route::withdraw_receiver(ps, reason) {
+        crate::route::receiver::ReceiverWithdrawal::NotActive
+        | crate::route::receiver::ReceiverWithdrawal::Quiet => false,
+        crate::route::receiver::ReceiverWithdrawal::ReloadStandard => {
+            let target = take_tap_target(ps, pa)
+                .unwrap_or_else(|| {
+                    let raw = ps.readout().raw();
+                    raw.seek_target_ns.unwrap_or(raw.playpos_ns)
+                })
+                .max(0);
+            super::log(&format!(
+                "receiver passthrough: reloading as Standard at {:.3}s ({reason})",
+                target as f64 / 1e9
+            ));
+            settle_reload(
+                super::engine::reload_at(ps, pa, target),
+                "receiver passthrough withdrawn",
+                ps,
+            );
+            true
+        }
+        crate::route::receiver::ReceiverWithdrawal::RebuildServer => {
+            let target = take_tap_target(ps, pa)
+                .unwrap_or_else(|| {
+                    let raw = ps.readout().raw();
+                    raw.seek_target_ns.unwrap_or(raw.playpos_ns)
+                })
+                .max(0);
+            super::log(&format!(
+                "receiver passthrough: tearing down and rebuilding audio via server at {:.3}s ({reason})",
+                target as f64 / 1e9
+            ));
+            super::route_start::teardown(
+                ps,
+                pa,
+                super::route_start::Teardown::Reload,
+                plx_playback_contract::StopReason::Replace,
+            );
+            match crate::route::dispatch_engineless_receiver_rebuild(ps, target / 1_000_000_000) {
+                crate::route::RecoveryDispatch::Flying { .. } => {
+                    set_state(ps, plx_playback_contract::readout::PlaybackState::Connecting);
+                }
+                crate::route::RecoveryDispatch::Refused => {
+                    super::log("receiver passthrough: server audio fallback could not be dispatched");
+                    set_state(ps, plx_playback_contract::readout::PlaybackState::Error);
+                }
+            }
+            true
+        }
+    }
+}
+
 /// The newest coalesced tap, taken and committed as the seek stuck-watchdog adopts it
 /// (`commit_user_seek` included): where a reload that replaces the Engine goes when one is pending.
 fn take_tap_target(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::PlayerAdapter) -> Option<i64> {
@@ -1269,6 +1351,9 @@ fn pump_frame(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::P
             ); // REPLACES the engine (the feed's), return
             return;
         }
+    }
+    if maybe_withdraw_receiver(ps, pa) {
+        return;
     }
     if pa.native_audio_stall_fired(now) {
         // The watchdog raised its refusal inside that call, after this frame's first sample: take

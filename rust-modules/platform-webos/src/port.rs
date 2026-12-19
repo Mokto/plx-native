@@ -43,6 +43,18 @@ static SERVICES: plx_os::tv::Services = plx_os::tv::Services {
         device_files: crate::webos::DEVICE_FILES,
         system_locale: crate::webos::system_locale,
         sound_output: crate::webos::sound_output,
+        #[cfg(not(feature = "hosted-entry"))]
+        start_sound_output_watch: crate::webos::sound_watch::start,
+        #[cfg(feature = "hosted-entry")]
+        start_sound_output_watch: plx_os::tv::IdentityHooks::NONE.start_sound_output_watch,
+        #[cfg(not(feature = "hosted-entry"))]
+        stop_sound_output_watch: crate::webos::sound_watch::stop,
+        #[cfg(feature = "hosted-entry")]
+        stop_sound_output_watch: plx_os::tv::IdentityHooks::NONE.stop_sound_output_watch,
+        #[cfg(not(feature = "hosted-entry"))]
+        poll_sound_output: crate::webos::sound_watch::poll,
+        #[cfg(feature = "hosted-entry")]
+        poll_sound_output: plx_os::tv::IdentityHooks::NONE.poll_sound_output,
         device_id: crate::webos::device_id,
     },
     secure: plx_os::tv::SecureHooks {
