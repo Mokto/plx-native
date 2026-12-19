@@ -502,6 +502,11 @@ fn decode_in_app(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter
     if crate::route::is_transcoding(ps) {
         return fail_engine_for_good(ps);
     }
+    // App-decode fallback replaces receiver passthrough on this play request: stop the sound
+    // watch, strip receiver admission, and clear `DtsCore` before qualifying the app-audio
+    // offer and reloading, so the reload opens the in-app decoder (`stream_pcm_is_lossy`)
+    // instead of repeating the refused receiver recipe.
+    crate::route::abandon_receiver_withdrawal(ps, "in-app audio decode fallback");
     // This recovery rung changes the physical recipe while preserving the original URL.
     // The attempt's narrowed caps now declare PCM; spend the fixed app-audio candidate before
     // the reload instead of reopening the refused native-audio recipe.
@@ -6088,6 +6093,52 @@ mod flight_tests {
             crate::player::PlaybackState::Connecting,
             "playback must leave Connecting when Load times out during PendingWithdraw"
         );
+    }
+
+    #[test]
+    fn decode_in_app_fallback_withdraws_receiver_dts_core_and_reloads_app_pcm() {
+        use plx_os::tv::sound::{PollMock, ReceiverOffer, StartMock, WatchSpyGuard};
+        use plx_playback_contract::feed::ReceiverAudioPlan;
+        use plx_plex::plex::session::ReceiverAudio;
+
+        let mut rig = measured_dts_rig(Rig::direct(40));
+        let spy = WatchSpyGuard::install(StartMock::Active("external_arc"), PollMock::Unchanged);
+        let tok = plx_os::tv::sound::next_watch_token();
+        assert_eq!(
+            plx_os::tv::sound::start_watch(tok),
+            plx_os::tv::sound::WatchStart::Active("external_arc".into())
+        );
+        crate::route::set_receiver_watch_token_for_test(&mut rig.ps, Some(tok));
+        crate::route::set_receiver_state_for_test(
+            &mut rig.ps,
+            crate::route::receiver::ReceiverState::Planned {
+                plan: ReceiverAudioPlan::DtsCore { output: "external_arc".into() },
+                output: "external_arc".into(),
+                pref: ReceiverAudio::DtsCore,
+                offer: ReceiverOffer::DtsCore,
+            },
+        );
+        assert_eq!(
+            crate::route::receiver_plan(&rig.ps),
+            ReceiverAudioPlan::DtsCore { output: "external_arc".into() }
+        );
+        assert!(!crate::route::stream_pcm_is_lossy(&rig.ps));
+
+        rig.flight.refuse_decisions(1);
+        rig.frame();
+        let epoch = engine_epoch(&mut rig);
+        let log = refused_601_until_settled(&mut rig);
+        assert_decoding_in_the_app(&mut rig, epoch, &log);
+        assert_eq!(
+            crate::route::receiver_plan(&rig.ps),
+            ReceiverAudioPlan::Standard,
+            "DecodeInApp must clear DtsCore so the reload runs the in-app decoder"
+        );
+        assert!(
+            crate::route::stream_pcm_is_lossy(&rig.ps),
+            "stream_pcm_is_lossy must be true once DecodeInApp withdraws receiver passthrough"
+        );
+        assert_eq!(spy.counts(), (1, 1), "DecodeInApp must stop the active sound-output watch");
     }
 }
 

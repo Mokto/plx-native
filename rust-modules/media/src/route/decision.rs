@@ -8665,6 +8665,18 @@ pub fn receiver_plan(ps: &PlaybackSession) -> plx_playback_contract::feed::Recei
     if is_transcoding(ps) || ps.requested_rate_permille != plx_playback_contract::RATE_NORMAL {
         return plx_playback_contract::feed::ReceiverAudioPlan::Standard;
     }
+    let codec = ps
+        .cur_audio
+        .as_ref()
+        .map_or(ps.stream_acodec.as_str(), |a| a.codec.as_str());
+    if !codec.is_empty()
+        && ps
+            .attempt_caps()
+            .app_lossy_in_force
+            .contains(plx_os::devcaps::audio_codec_id(codec).as_ref())
+    {
+        return plx_playback_contract::feed::ReceiverAudioPlan::Standard;
+    }
     ps.receiver_state.plan()
 }
 
@@ -8733,18 +8745,27 @@ fn replan_receiver_for_current_track(ps: &mut PlaybackSession) {
         || (ps.stream_acodec.as_str(), stream_achannels(ps), 0),
         |a| (a.codec.as_str(), a.channels, a.sample_rate),
     );
-    let next_plan = super::receiver::plan(super::receiver::PlanInput {
-        pref,
-        offer,
-        output: Some(&output),
-        feed_engine: ps.backends.feed,
-        direct_play: !is_transcoding(ps),
-        direct_play_mode: ps.direct_play_mode,
-        rate_permille: ps.requested_rate_permille,
-        codec,
-        channels,
-        sample_rate,
-    });
+    let app_lossy_forced = !codec.is_empty()
+        && ps
+            .attempt_caps()
+            .app_lossy_in_force
+            .contains(plx_os::devcaps::audio_codec_id(codec).as_ref());
+    let next_plan = if app_lossy_forced {
+        plx_playback_contract::feed::ReceiverAudioPlan::Standard
+    } else {
+        super::receiver::plan(super::receiver::PlanInput {
+            pref,
+            offer,
+            output: Some(&output),
+            feed_engine: ps.backends.feed,
+            direct_play: !is_transcoding(ps),
+            direct_play_mode: ps.direct_play_mode,
+            rate_permille: ps.requested_rate_permille,
+            codec,
+            channels,
+            sample_rate,
+        })
+    };
     ps.receiver_state = super::receiver::ReceiverState::Planned {
         plan: next_plan,
         output,
@@ -17858,6 +17879,72 @@ mod companion_coderabbit_tests {
             "withdrawing during remux must prevent later direct DTS climb"
         );
         assert_eq!(spy.counts(), (1, 1));
+        retire_stopped_playback(&mut ps, StopKind::Visit);
+        reset_player_control_for_test(&ps);
+    }
+
+    #[test]
+    fn app_lossy_in_force_and_decode_in_app_override_receiver_dts_core() {
+        use plx_os::devcaps::{AppLossy, Caps, ReceiverAdmission};
+        use plx_os::tv::sound::{PollMock, ReceiverOffer, StartMock, WatchSpyGuard, WatchStart};
+        use plx_playback_contract::feed::ReceiverAudioPlan;
+        use plx_plex::plex::session::{DirectPlayMode, ReceiverAudio};
+
+        let _serial = plx_base::testlock::serial();
+        let spy = WatchSpyGuard::install(StartMock::Active("external_arc"), PollMock::Unchanged);
+        let tok = plx_os::tv::sound::next_watch_token();
+        assert_eq!(
+            plx_os::tv::sound::start_watch(tok),
+            WatchStart::Active("external_arc".into())
+        );
+
+        let mut base = Caps::assumed();
+        base.app_lossy = AppLossy::Measured;
+        let forced_app_dts = base.with_app_lossy_for("dca");
+
+        let mut ps = PlaybackSession::IDLE;
+        retire_stopped_playback(&mut ps, StopKind::Visit);
+        reset_player_control_for_test(&ps);
+        begin_attempt_for_test(&mut ps, std::sync::Arc::new(forced_app_dts));
+        ps.direct_play_mode = DirectPlayMode::Auto;
+        ps.src_acodec = "dca".into();
+        ps.stream_acodec = "dca".into();
+        ps.cur_audio = Some(CarriedAudio {
+            sid: 30,
+            ordinal: 0,
+            codec: "dca".into(),
+            channels: 6,
+            can_normalize_loudness: false,
+            immersive: false,
+            sample_rate: 48_000,
+            bit_depth: 0,
+        });
+        set_receiver_watch_token_for_test(&mut ps, Some(tok));
+        set_receiver_state_for_test(
+            &mut ps,
+            crate::route::receiver::ReceiverState::Planned {
+                plan: ReceiverAudioPlan::DtsCore { output: "external_arc".into() },
+                output: "external_arc".into(),
+                pref: ReceiverAudio::DtsCore,
+                offer: ReceiverOffer::DtsCore,
+            },
+        );
+
+        // Defensive guard: while `app_lossy_in_force` covers DTS, `receiver_plan` yields
+        // `Standard`, `stream_pcm_is_lossy` is `true`, and replanning keeps `Standard`.
+        assert_eq!(receiver_plan(&ps), ReceiverAudioPlan::Standard);
+        assert!(stream_pcm_is_lossy(&ps));
+        assert_eq!(ps.installed_feed_recipe(), crate::route::backend_policy::OfferId::FEED_APP_AUDIO);
+        replan_receiver_for_current_track(&mut ps);
+        assert_eq!(ps.receiver_state.plan(), ReceiverAudioPlan::Standard);
+
+        // Explicit withdrawal on DecodeInApp stops the watch and strips ReceiverAdmission.
+        abandon_receiver_withdrawal(&mut ps, "in-app audio decode fallback");
+        assert_eq!(spy.counts(), (1, 1));
+        assert_eq!(ps.attempt_caps().receiver, ReceiverAdmission::NONE);
+        assert_eq!(receiver_plan(&ps), ReceiverAudioPlan::Standard);
+        assert!(stream_pcm_is_lossy(&ps));
+        assert_eq!(ps.installed_feed_recipe(), crate::route::backend_policy::OfferId::FEED_APP_AUDIO);
         retire_stopped_playback(&mut ps, StopKind::Visit);
         reset_player_control_for_test(&ps);
     }
