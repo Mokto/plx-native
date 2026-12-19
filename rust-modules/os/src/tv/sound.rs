@@ -159,26 +159,41 @@ pub enum WatchStatus {
     Disconnected,
 }
 
-/// Start watching the television's active sound output and wait (bounded, 300 ms) for the initial
-/// confirmed output name. Blocks; must run on a worker thread (e.g. the resolve worker).
-pub fn start_watch() -> WatchStart {
+static NEXT_WATCH_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Mint a unique non-zero token identifying one sound-output watch lifecycle.
+pub fn next_watch_token() -> u64 {
+    loop {
+        let token = NEXT_WATCH_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if token != 0 {
+            return token;
+        }
+    }
+}
+
+/// Start watching the television's active sound output under `token` and wait (bounded, 300 ms)
+/// for the initial confirmed output name. Blocks; must run on a worker thread (e.g. the resolve
+/// worker). If `stop_watch(token)` or a newer `start_watch` supersedes `token` while waiting,
+/// the started subscription is dropped immediately and `WatchStart::Unavailable` is returned.
+pub fn start_watch(token: u64) -> WatchStart {
     #[cfg(any(test, feature = "test-support"))]
-    if let Some(mock) = watch_test_support::try_start() {
+    if let Some(mock) = watch_test_support::try_start(token) {
         return mock;
     }
     let _block = plx_base::task::assert_may_block(
         const { &plx_base::task::BlockingLabel::new("LS2 sound output watch") },
     );
-    (super::services().identity.start_sound_output_watch)()
+    (super::services().identity.start_sound_output_watch)(token)
 }
 
-/// Stop any active sound-output subscription. Non-blocking; safe to call from the main thread.
-pub fn stop_watch() {
+/// Stop the active (or in-flight starting) sound-output subscription ONLY if it belongs to
+/// `token`. Non-blocking; safe to call from the main thread; never affects a newer token's watch.
+pub fn stop_watch(token: u64) {
     #[cfg(any(test, feature = "test-support"))]
-    if watch_test_support::try_stop() {
+    if watch_test_support::try_stop(token) {
         return;
     }
-    (super::services().identity.stop_sound_output_watch)()
+    (super::services().identity.stop_sound_output_watch)(token)
 }
 
 /// Non-blocking poll of the running sound-output subscription.
@@ -217,8 +232,11 @@ mod watch_test_support {
     struct SpyState {
         start: StartMock,
         poll: PollMock,
+        current_token: Option<u64>,
+        active_token: Option<u64>,
         starts: u32,
         stops: u32,
+        stale_stops: u32,
     }
 
     static SPY: Mutex<Option<SpyState>> = Mutex::new(None);
@@ -229,13 +247,17 @@ mod watch_test_support {
 
     impl WatchSpyGuard {
         /// Intercept [`super::start_watch`], [`super::stop_watch`], and [`super::poll_watch`]
-        /// until this guard drops. Callers must hold `plx_base::testlock::serial()`.
+        /// until this guard drops. Enforces the same single-mutex token ownership as the webOS
+        /// backend (`sound_watch`). Callers must hold `plx_base::testlock::serial()`.
         pub fn install(start: StartMock, poll: PollMock) -> Self {
             *SPY.lock().unwrap_or_else(|e| e.into_inner()) = Some(SpyState {
                 start,
                 poll,
+                current_token: None,
+                active_token: None,
                 starts: 0,
                 stops: 0,
+                stale_stops: 0,
             });
             Self { _private: () }
         }
@@ -252,6 +274,20 @@ mod watch_test_support {
                 .as_ref()
                 .map_or((0, 0), |s| (s.starts, s.stops))
         }
+
+        pub fn active_token(&self) -> Option<u64> {
+            SPY.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(|s| s.active_token)
+        }
+
+        pub fn stale_stops(&self) -> u32 {
+            SPY.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map_or(0, |s| s.stale_stops)
+        }
     }
 
     impl Drop for WatchSpyGuard {
@@ -260,22 +296,48 @@ mod watch_test_support {
         }
     }
 
-    pub(super) fn try_start() -> Option<WatchStart> {
+    pub(super) fn try_start(token: u64) -> Option<WatchStart> {
         let mut g = SPY.lock().unwrap_or_else(|e| e.into_inner());
         let s = g.as_mut()?;
         s.starts += 1;
-        Some(match s.start {
-            StartMock::Active(o) => WatchStart::Active(o.to_string()),
-            StartMock::Refused => WatchStart::Refused,
-            StartMock::Disconnected => WatchStart::Disconnected,
-            StartMock::Unavailable => WatchStart::Unavailable,
-        })
+        s.current_token = Some(token);
+        let reply = match s.start {
+            StartMock::Active(o) => {
+                s.active_token = Some(token);
+                WatchStart::Active(o.to_string())
+            }
+            StartMock::Refused => {
+                s.active_token = None;
+                WatchStart::Refused
+            }
+            StartMock::Disconnected => {
+                s.active_token = None;
+                WatchStart::Disconnected
+            }
+            StartMock::Unavailable => {
+                s.active_token = None;
+                WatchStart::Unavailable
+            }
+        };
+        Some(reply)
     }
 
-    pub(super) fn try_stop() -> bool {
+    pub(super) fn try_stop(token: u64) -> bool {
         let mut g = SPY.lock().unwrap_or_else(|e| e.into_inner());
         let Some(s) = g.as_mut() else { return false };
-        s.stops += 1;
+        let matched_current = s.current_token == Some(token);
+        let matched_active = s.active_token == Some(token);
+        if matched_current {
+            s.current_token = None;
+        }
+        if matched_active {
+            s.active_token = None;
+        }
+        if matched_current || matched_active {
+            s.stops += 1;
+        } else {
+            s.stale_stops += 1;
+        }
         true
     }
 
@@ -387,8 +449,8 @@ mod tests {
     #[test]
     fn off_device_no_bus_is_touched() {
         assert_eq!(output(), None);
-        assert_eq!(start_watch(), WatchStart::Unavailable);
+        assert_eq!(start_watch(1), WatchStart::Unavailable);
         assert_eq!(poll_watch(), WatchStatus::Disconnected);
-        stop_watch();
+        stop_watch(1);
     }
 }

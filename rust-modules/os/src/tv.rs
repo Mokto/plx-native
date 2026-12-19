@@ -68,11 +68,13 @@ pub struct IdentityHooks {
     pub device_files: device::Files,
     pub system_locale: fn() -> LocaleReply,
     pub sound_output: fn() -> sound::Reply,
-    /// Start watching the television's active sound output (blocks up to 300 ms for the initial
-    /// reply; fails closed).
-    pub start_sound_output_watch: fn() -> sound::WatchStart,
-    /// Stop any running sound-output watch (non-blocking).
-    pub stop_sound_output_watch: fn(),
+    /// Start watching the television's active sound output under `token` (blocks up to 300 ms for
+    /// the initial reply; fails closed). If `stop_sound_output_watch(token)` or a newer
+    /// `start_sound_output_watch` arrives while waiting, the started handle is dropped immediately.
+    pub start_sound_output_watch: fn(u64) -> sound::WatchStart,
+    /// Stop the running (or in-flight starting) sound-output watch ONLY if it belongs to `token`
+    /// (non-blocking; never touches a newer token's watch).
+    pub stop_sound_output_watch: fn(u64),
     /// Non-blocking poll of the running sound-output watch.
     pub poll_sound_output: fn() -> sound::WatchStatus,
     /// The platform's hardware device identifier (e.g., LGUDID on webOS), if available and
@@ -122,8 +124,8 @@ impl IdentityHooks {
         device_files: device::Files::NONE,
         system_locale: || LocaleReply::NoPlatform,
         sound_output: || sound::Reply::NoPlatform,
-        start_sound_output_watch: || sound::WatchStart::Unavailable,
-        stop_sound_output_watch: nothing,
+        start_sound_output_watch: |_| sound::WatchStart::Unavailable,
+        stop_sound_output_watch: |_| {},
         poll_sound_output: || sound::WatchStatus::Disconnected,
         device_id: || None,
     };
@@ -249,9 +251,9 @@ mod tests {
         assert!(!(device_files.exists)("/"), "and nothing exists");
         assert!(matches!(system_locale(), LocaleReply::NoPlatform));
         assert!(matches!(sound_output(), sound::Reply::NoPlatform));
-        assert_eq!(start_sound_output_watch(), sound::WatchStart::Unavailable);
+        assert_eq!(start_sound_output_watch(1), sound::WatchStart::Unavailable);
         assert_eq!(poll_sound_output(), sound::WatchStatus::Disconnected);
-        stop_sound_output_watch();
+        stop_sound_output_watch(1);
         assert!(device_id().is_none());
 
         let sealed = secure::Sealed {

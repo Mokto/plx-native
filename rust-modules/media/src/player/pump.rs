@@ -584,18 +584,28 @@ fn withdraw_dolby_vision(
     Some(target)
 }
 
-/// Poll the active sound-output watch (while `ReceiverState::Planned`) and catch demuxer
-/// `ReceiverPackRefused` faults before `OpenRecovery`. Tears down the Feed engine immediately on
-/// withdrawal so no further IEC 61937 burst can reach TV speakers, then reopens as `Standard`
-/// (locally if stripped caps still direct-play the track, else via an engineless server rebuild).
+/// Poll the active sound-output watch (while `ReceiverState::Planned`), catch demuxer
+/// `ReceiverPackRefused` faults before `OpenRecovery`, and finish any withdrawal that was deferred
+/// while a native `Load` thread was still running.
+///
+/// While `!raw.load.load_thread_finished`, we NEVER enter `Teardown::Reload` (which joins `load_th`
+/// and would block the UI frame thread). Instead we stop the watch immediately, strip receiver
+/// admission, latch `ReceiverState::PendingWithdraw`, tick the load timeout watchdog, and return
+/// `true` so `tick_feed_presentation` / `feed_both_lanes` cannot feed any IEC 61937 burst. On the
+/// first frame `load_thread_finished` becomes true (before `load_failed`, `OpenRecovery`, or any
+/// feed), we tear down Feed non-blockingly and reopen as `Standard`.
 fn maybe_withdraw_receiver(
     ps: &mut crate::route::PlaybackSession,
     pa: &mut super::adapter::PlayerAdapter,
+    now: u32,
 ) -> bool {
-    if !crate::route::receiver_watch_active(ps) {
+    let pending_why = crate::route::receiver_withdrawal_pending(ps);
+    if pending_why.is_none() && !crate::route::receiver_watch_active(ps) {
         return false;
     }
-    let why = if ps.attempt_view().facts().demux_exit
+    let why = if let Some(reason) = pending_why {
+        Some(reason)
+    } else if ps.attempt_view().facts().demux_exit
         == Some(super::demux_session::demux_exit_latch(
             plx_playback_contract::demux::DemuxFault::ReceiverPackRefused,
         ))
@@ -614,6 +624,17 @@ fn maybe_withdraw_receiver(
     let Some(reason) = why else {
         return false;
     };
+    if !ps.readout().raw().load.load_thread_finished {
+        if pending_why.is_none() {
+            crate::route::defer_receiver_withdrawal(ps, reason);
+        }
+        let load = pa.tick_feed_load(now, crate::route::uses_hls_transport(ps), SPEED_AUDIO_DEADLINE_MS);
+        if let Some(timeout) = load.timeout {
+            note_load_timeout(timeout);
+        }
+        hold_connecting_state(ps, true);
+        return true;
+    }
     match crate::route::withdraw_receiver(ps, reason) {
         crate::route::receiver::ReceiverWithdrawal::NotActive
         | crate::route::receiver::ReceiverWithdrawal::Quiet => false,
@@ -1276,6 +1297,9 @@ fn pump_frame(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::P
         hold_connecting_state(ps, ps.readout().raw().load.loading());
         return;
     }
+    if maybe_withdraw_receiver(ps, pa, now) {
+        return;
+    }
     // `sf_load == 0` may leave no callable object, so this must precede the sf_ready wait below;
     // otherwise the pump returns Connecting forever and never consumes the explicit failure.
     if ps.readout().raw().flags.load_failed {
@@ -1351,9 +1375,6 @@ fn pump_frame(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::P
             ); // REPLACES the engine (the feed's), return
             return;
         }
-    }
-    if maybe_withdraw_receiver(ps, pa) {
-        return;
     }
     if pa.native_audio_stall_fired(now) {
         // The watchdog raised its refusal inside that call, after this frame's first sample: take
@@ -5759,10 +5780,16 @@ mod flight_tests {
 
         let mut rig = Rig::direct(150);
         let spy = WatchSpyGuard::install(StartMock::Active("external_arc"), PollMock::Unchanged);
+        let tok = plx_os::tv::sound::next_watch_token();
+        assert_eq!(
+            plx_os::tv::sound::start_watch(tok),
+            plx_os::tv::sound::WatchStart::Active("external_arc".into())
+        );
         let start_caps = std::sync::Arc::new(Caps::assumed());
         rig.flight.begin_attempt(&rig.ps);
         FlightRig::plan_on(&mut rig.ps, start_caps.clone());
         FlightRig::declare_audio(&mut rig.ps, "dca", 6);
+        crate::route::set_receiver_watch_token_for_test(&mut rig.ps, Some(tok));
         crate::route::set_receiver_state_for_test(
             &mut rig.ps,
             crate::route::receiver::ReceiverState::Planned {
@@ -5836,10 +5863,16 @@ mod flight_tests {
 
         let mut rig = Rig::direct(150);
         let spy = WatchSpyGuard::install(StartMock::Active("external_arc"), PollMock::Unchanged);
+        let tok = plx_os::tv::sound::next_watch_token();
+        assert_eq!(
+            plx_os::tv::sound::start_watch(tok),
+            plx_os::tv::sound::WatchStart::Active("external_arc".into())
+        );
         let start_caps = std::sync::Arc::new(Caps::assumed());
         rig.flight.begin_attempt(&rig.ps);
         FlightRig::plan_on(&mut rig.ps, start_caps.clone());
         FlightRig::declare_audio(&mut rig.ps, "dca", 6);
+        crate::route::set_receiver_watch_token_for_test(&mut rig.ps, Some(tok));
         crate::route::set_receiver_state_for_test(
             &mut rig.ps,
             crate::route::receiver::ReceiverState::Planned {
@@ -5880,6 +5913,88 @@ mod flight_tests {
         let replacement = rig.flight.decision_requests().first().cloned().unwrap_or_default();
         assert!(!replacement.contains("dca"), "no DTS admission on fallback: {replacement}");
         assert_eq!(rig.ps.open_recovery().phase(), crate::player::recovery::Phase::Opening);
+    }
+
+    #[test]
+    fn off_receiver_watch_while_load_pending_defers_teardown_until_load_returns() {
+        use plx_os::devcaps::Caps;
+        use plx_os::tv::sound::{PollMock, ReceiverOffer, StartMock, WatchSpyGuard};
+        use plx_playback_contract::feed::ReceiverAudioPlan;
+        use plx_plex::plex::session::ReceiverAudio;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let mut rig = Rig::direct(150);
+        let spy = WatchSpyGuard::install(StartMock::Active("external_arc"), PollMock::Unchanged);
+        let tok = plx_os::tv::sound::next_watch_token();
+        assert_eq!(
+            plx_os::tv::sound::start_watch(tok),
+            plx_os::tv::sound::WatchStart::Active("external_arc".into())
+        );
+        let start_caps = Arc::new(Caps::assumed());
+        rig.flight.begin_attempt(&rig.ps);
+        FlightRig::plan_on(&mut rig.ps, start_caps.clone());
+        FlightRig::declare_audio(&mut rig.ps, "dca", 6);
+        crate::route::set_receiver_watch_token_for_test(&mut rig.ps, Some(tok));
+        crate::route::set_receiver_state_for_test(
+            &mut rig.ps,
+            crate::route::receiver::ReceiverState::Planned {
+                plan: ReceiverAudioPlan::DtsCore { output: "external_arc".into() },
+                output: "external_arc".into(),
+                pref: ReceiverAudio::DtsCore,
+                offer: ReceiverOffer::DtsCore,
+            },
+        );
+
+        // Attach a live, blocked `load_th` simulating a slow Starfish `Load` call in progress.
+        let release_load = Arc::new(AtomicBool::new(false));
+        let release_worker = Arc::clone(&release_load);
+        {
+            let mut eng = rig.pa.engine().expect("live engine");
+            eng.stage = plx_play_feed::shared::Stage::Loading;
+            eng.load_th = Some(std::thread::spawn(move || {
+                while !release_worker.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }));
+        }
+
+        // Output switches away from receiver while Load is still blocked: frame MUST NOT block on
+        // `load_th`, stops the watch immediately, strips admission, and defers teardown.
+        spy.set_poll(PollMock::Active("tv_speaker"));
+        rig.flight.hold_answers();
+        rig.frame();
+
+        assert!(
+            rig.pa.is_live(),
+            "must not enter blocking Teardown::Reload while load_th is still running"
+        );
+        assert_eq!(spy.counts().1, 1, "sound watch stopped immediately");
+        assert_eq!(crate::route::receiver_plan(&rig.ps), ReceiverAudioPlan::Standard);
+        assert!(crate::route::receiver_withdrawal_pending(&rig.ps).is_some());
+        assert!(!crate::route::flight_outstanding(), "rebuild waits until Load thread exits");
+        assert_eq!(rig.ps.open_recovery().phase(), crate::player::recovery::Phase::Opening);
+
+        // Release the blocked Load thread and wait for it to finish; the very next frame completes
+        // teardown and dispatches the server audio-conversion rebuild non-blockingly.
+        release_load.store(true, Ordering::Release);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !rig.pa.engine().unwrap().load_th.as_ref().unwrap().is_finished() {
+            assert!(std::time::Instant::now() < deadline, "blocked load_th did not finish");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        rig.frame();
+        assert!(!rig.pa.is_live(), "Feed torn down on the first frame after Load returned");
+        assert!(crate::route::receiver_withdrawal_pending(&rig.ps).is_none());
+        assert!(crate::route::flight_outstanding(), "server audio rebuild dispatched");
+        assert_eq!(rig.ps.open_recovery().phase(), crate::player::recovery::Phase::Opening);
+
+        rig.flight.release_answers();
+        rig.frames_until("deferred fallback landing", |_| !crate::route::flight_outstanding());
+        assert_eq!(rig.flight.decisions(), 1);
+        let replacement = rig.flight.decision_requests().first().cloned().unwrap_or_default();
+        assert!(!replacement.contains("dca"), "no DTS admission on fallback: {replacement}");
     }
 }
 

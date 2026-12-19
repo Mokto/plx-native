@@ -19,6 +19,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 pub use plx_media_codecs::ffi::*;
 
+#[path = "receiver.rs"]
+pub(crate) mod receiver;
+
 fn audio_declaration_mismatch(declared: u8, actual: u8) -> bool {
     // PCM describes decoded output; the container still carries the compressed input.
     declared != 0 && declared != 5 && actual != 0 && declared != actual
@@ -3248,7 +3251,7 @@ pub(crate) fn pack_receiver_dts_core_packet(
     }
     dts_core_packet(raw)
         .as_deref()
-        .and_then(crate::receiver::dts_iec61937)
+        .and_then(receiver::dts_iec61937)
         .ok_or("ff: receiver DTS core packing refused — missing or unsupported 48 kHz core")
 }
 

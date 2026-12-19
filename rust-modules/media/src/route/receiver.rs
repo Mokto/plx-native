@@ -113,6 +113,14 @@ pub enum ReceiverState {
         pref: ReceiverAudio,
         offer: ReceiverOffer,
     },
+    /// Withdrawal triggered while a native `Load` thread was still running (`!load_thread_finished`).
+    /// The sound-output watch is already stopped and receiver admission is stripped; the pump
+    /// completes teardown and Standard reopen on the first frame `Load` returns, without blocking
+    /// the frame thread or feeding any IEC 61937 burst.
+    PendingWithdraw {
+        why: &'static str,
+        was_passthrough: bool,
+    },
     /// Receiver passthrough was withdrawn for the remainder of this play request.
     Refused {
         why: &'static str,
@@ -123,19 +131,30 @@ impl ReceiverState {
     pub fn admission(&self) -> ReceiverAdmission {
         match self {
             Self::Planned { .. } => ReceiverAdmission { dts_core: true },
-            Self::Off | Self::Refused { .. } => ReceiverAdmission::NONE,
+            Self::Off | Self::PendingWithdraw { .. } | Self::Refused { .. } => {
+                ReceiverAdmission::NONE
+            }
         }
     }
 
     pub fn plan(&self) -> ReceiverAudioPlan {
         match self {
             Self::Planned { plan, .. } => plan.clone(),
-            Self::Off | Self::Refused { .. } => ReceiverAudioPlan::Standard,
+            Self::Off | Self::PendingWithdraw { .. } | Self::Refused { .. } => {
+                ReceiverAudioPlan::Standard
+            }
         }
     }
 
     pub fn is_watch_active(&self) -> bool {
         matches!(self, Self::Planned { .. })
+    }
+
+    pub fn pending_withdrawal(&self) -> Option<&'static str> {
+        match self {
+            Self::PendingWithdraw { why, .. } => Some(*why),
+            Self::Off | Self::Planned { .. } | Self::Refused { .. } => None,
+        }
     }
 }
 
@@ -349,6 +368,9 @@ mod tests {
         assert_eq!(withdraw_receiver(&mut ps, "second call"), ReceiverWithdrawal::NotActive);
 
         // Withdrawing while playing an AC-3 track (Planned with Standard plan) is quiet (no reload).
+        let ac3_48k = CarriedAudio { codec: "ac3".into(), ..dts_48k.clone() };
+        crate::route::set_stream_acodec(&mut ps, "ac3");
+        set_carried_audio_for_test(&mut ps, ac3_48k);
         set_receiver_state_for_test(
             &mut ps,
             ReceiverState::Planned {

@@ -21,8 +21,7 @@ pub mod ffi_host;
 pub mod ffi_host;
 pub mod ff_pcm;
 mod ff;
-mod receiver;
-pub use ff::{boot, demux, pushed_any, set_feed_audio, set_pcm_out, set_receiver_plan, DemuxTransport};
+pub use ff::{boot, demux, pushed_any, set_feed_audio, set_pcm_out, DemuxTransport};
 pub use ff::native_audio;
 
 /// Physical mechanisms exercised by media's integration fixtures. This module exports no raw
@@ -269,7 +268,7 @@ pub fn decoder_row(video: LoadVideo, caps: &plx_os::devcaps::Caps) -> (u32, u32,
 
 // The Load payload's plain facts live in the contract (`plx_playback_contract::feed`), where the
 // player names them without naming this crate; the old paths stay for this crate's own code.
-pub use plx_playback_contract::feed::{DolbyHdrInfo, PayloadFacts, PayloadOptions, PcmFormat, ReceiverAudioPlan};
+pub use plx_playback_contract::feed::{DolbyHdrInfo, PayloadFacts, PayloadOptions, PcmFormat};
 
 pub struct BuiltPayload {
     pub json: String,

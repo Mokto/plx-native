@@ -7,7 +7,7 @@ pub struct PhysicalOpen {
     pub video_codec: String,
     pub audio_codec: String,
     pub pcm_is_lossy: bool,
-    pub receiver: crate::ReceiverAudioPlan,
+    pub receiver: plx_playback_contract::feed::ReceiverAudioPlan,
     pub audio_channels: i64,
     pub feed_payload: crate::PayloadFacts,
     pub payload_options: crate::PayloadOptions,

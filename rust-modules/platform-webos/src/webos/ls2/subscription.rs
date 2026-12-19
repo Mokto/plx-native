@@ -5,6 +5,10 @@
 //! pumping that context every [`PUMP_EVERY`], and cancels + unregisters when dropped. The caller
 //! never touches the `LSHandle` and `poll()` / `Drop` never block on the bus.
 //!
+//! Notifications are queued in FIFO order via [`SubscriptionSlot`] (bounded, failing closed on
+//! overflow) so transient unsafe output transitions or revocations are never overwritten before
+//! `poll()` reads them.
+//!
 //! If `LSUnregister` is refused by the hub, both the callback context box and the `Registration`
 //! are intentionally leaked (matching `ls2::uri`) so no live firmware callback can dereference
 //! freed storage.
@@ -12,6 +16,7 @@ use super::{
     error_text, g_main_context_iteration, register, LSCall, LSCallCancel, LSError, LSErrorFree,
     LSErrorInit, LSMessageGetPayload, Registration,
 };
+use crate::webos::sound_watch::{SubFail, SubPoll, SubscriptionSlot};
 use std::ffi::{CStr, CString};
 use std::os::raw::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,37 +26,8 @@ use std::time::{Duration, Instant};
 const PUMP_EVERY: Duration = Duration::from_millis(5);
 const PUMP_ROUNDS: usize = 64;
 
-/// Why [`Subscription::start`] did not yield an initial reply.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SubFail {
-    /// Registration or `LSCall` failed before any reply could arrive.
-    Setup,
-    /// The worker exited or could not be spawned before delivering an initial reply.
-    Disconnected,
-    /// The initial-reply budget elapsed without a message.
-    Timeout,
-}
-
-/// Non-blocking poll result from [`Subscription::poll`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Poll {
-    /// A new message arrived since `start` or the previous `Message`.
-    Message(String),
-    /// Subscription is still running and no newer message has arrived.
-    Idle,
-    /// The subscription worker terminated (hub drop, forced close, or stop).
-    Closed,
-}
-
-struct Slot {
-    initial: Option<Result<String, SubFail>>,
-    latest: Option<String>,
-    unseen: bool,
-    closed: bool,
-}
-
 struct Shared {
-    slot: Mutex<Slot>,
+    slot: Mutex<SubscriptionSlot>,
     ready: Condvar,
 }
 
@@ -82,12 +58,7 @@ impl Subscription {
         let payload_c = CString::new(payload).map_err(|_| SubFail::Setup)?;
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Shared {
-            slot: Mutex::new(Slot {
-                initial: None,
-                latest: None,
-                unseen: false,
-                closed: false,
-            }),
+            slot: Mutex::new(SubscriptionSlot::new()),
             ready: Condvar::new(),
         });
         let worker_stop = Arc::clone(&stop);
@@ -141,17 +112,9 @@ impl Subscription {
         }
     }
 
-    /// Non-blocking read of the latest unseen notification, if any.
-    pub fn poll(&self) -> Poll {
-        let mut guard = self.shared.slot.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.unseen {
-            guard.unseen = false;
-            return Poll::Message(guard.latest.clone().unwrap_or_default());
-        }
-        if guard.closed {
-            return Poll::Closed;
-        }
-        Poll::Idle
+    /// Non-blocking FIFO read of the oldest unseen notification, if any.
+    pub fn poll(&self) -> SubPoll {
+        self.shared.slot.lock().unwrap_or_else(|p| p.into_inner()).poll()
     }
 }
 
@@ -175,13 +138,8 @@ extern "C" fn on_message(_handle: *mut c_void, message: *mut c_void, context: *m
         unsafe { CStr::from_ptr(payload) }.to_string_lossy().into_owned()
     };
     let mut guard = ctx.shared.slot.lock().unwrap_or_else(|p| p.into_inner());
-    if guard.initial.is_none() && guard.latest.is_none() {
-        guard.latest = Some(text.clone());
-        guard.initial = Some(Ok(text));
+    if guard.push_message(text) {
         ctx.shared.ready.notify_all();
-    } else {
-        guard.latest = Some(text);
-        guard.unseen = true;
     }
     true
 }
@@ -196,10 +154,7 @@ fn pump(registration: &Registration) {
 
 fn finish_with_error(shared: &Shared, err: SubFail) {
     let mut guard = shared.slot.lock().unwrap_or_else(|p| p.into_inner());
-    if guard.initial.is_none() && guard.latest.is_none() {
-        guard.initial = Some(Err(err));
-    }
-    guard.closed = true;
+    guard.finish_with_error(err);
     shared.ready.notify_all();
 }
 
@@ -228,37 +183,29 @@ fn run(
             uri.as_ptr(),
             payload.as_ptr(),
             on_message,
-            &*ctx as *const CallbackCtx as *mut c_void,
+            (&*ctx as *const CallbackCtx) as *mut c_void,
             &mut token,
             &mut error,
         )
     };
     if !called {
-        let detail = error_text(&error);
+        let msg = error_text(&error);
         unsafe { LSErrorFree(&mut error) };
-        plx_base::eventlog::log(&format!("ls2sub: LSCall failed ({detail})"));
-        let released = registration.unregister();
-        if !released {
-            std::mem::forget(ctx);
-            std::mem::forget(registration);
-        }
+        plx_base::eventlog::log(&format!("ls2sub: LSCall failed ({msg})"));
         finish_with_error(&shared, SubFail::Setup);
+        let _ = registration.unregister();
         return;
     }
-    unsafe { LSErrorFree(&mut error) };
-
-    #[cfg(feature = "devtriggers")]
-    let mut tick: u32 = 0;
 
     while !stop.load(Ordering::Acquire) {
-        pump(&registration);
         #[cfg(feature = "devtriggers")]
-        if let Some(name) = drop_trigger {
-            tick = tick.wrapping_add(1);
-            if tick % 10 == 0 && plx_base::devtrig::flag(name) {
-                plx_base::eventlog::log("ls2sub: devtrigger closed sound output watch");
-                break;
-            }
+        if drop_trigger.is_some_and(plx_base::devtrig::flag) {
+            plx_base::eventlog::log("ls2sub: forced disconnect via devtrigger");
+            break;
+        }
+        pump(&registration);
+        if stop.load(Ordering::Acquire) {
+            break;
         }
         std::thread::sleep(PUMP_EVERY);
     }
@@ -266,15 +213,20 @@ fn run(
     if token != 0 {
         let mut cancel_err: LSError = unsafe { std::mem::zeroed() };
         unsafe { LSErrorInit(&mut cancel_err) };
-        let _ = unsafe { LSCallCancel(registration.handle, token, &mut cancel_err) };
-        unsafe { LSErrorFree(&mut cancel_err) };
+        if !unsafe { LSCallCancel(registration.handle, token, &mut cancel_err) } {
+            let msg = error_text(&cancel_err);
+            plx_base::eventlog::log(&format!("ls2sub: LSCallCancel failed ({msg})"));
+            unsafe { LSErrorFree(&mut cancel_err) };
+        }
+        pump(&registration);
     }
-    let released = registration.unregister();
-    if !released {
+
+    if let Err(msg) = registration.unregister() {
+        plx_base::eventlog::log(&format!(
+            "ls2sub: LSUnregister failed ({msg}); leaking registration and callback context"
+        ));
         std::mem::forget(ctx);
         std::mem::forget(registration);
     }
-    let mut guard = shared.slot.lock().unwrap_or_else(|p| p.into_inner());
-    guard.closed = true;
-    shared.ready.notify_all();
+    finish_with_error(&shared, SubFail::Disconnected);
 }
