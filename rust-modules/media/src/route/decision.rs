@@ -2443,7 +2443,9 @@ impl PlaybackSession {
         let base = self.recovery.as_ref().map_or_else(plx_os::devcaps::assumed_shared, |r| r.attempt());
         // Receiver passthrough is 1x-only; off 1x, receiver-only DTS must not be treated as
         // direct-playable without native decoding or server conversion.
-        let admission = if self.requested_rate_permille == plx_playback_contract::RATE_NORMAL {
+        let admission = if self.requested_rate_permille == plx_playback_contract::RATE_NORMAL
+            && self.readout().play_rate_permille() == plx_playback_contract::RATE_NORMAL
+        {
             self.receiver_state.admission()
         } else {
             plx_os::devcaps::ReceiverAdmission::NONE
@@ -8662,7 +8664,10 @@ pub fn stream_pcm_is_lossy(ps: &PlaybackSession) -> bool {
 
 /// Current receiver passthrough plan for this session's active stream.
 pub fn receiver_plan(ps: &PlaybackSession) -> plx_playback_contract::feed::ReceiverAudioPlan {
-    if is_transcoding(ps) || ps.requested_rate_permille != plx_playback_contract::RATE_NORMAL {
+    if is_transcoding(ps)
+        || ps.requested_rate_permille != plx_playback_contract::RATE_NORMAL
+        || ps.readout().play_rate_permille() != plx_playback_contract::RATE_NORMAL
+    {
         return plx_playback_contract::feed::ReceiverAudioPlan::Standard;
     }
     let codec = ps
@@ -8750,6 +8755,11 @@ fn replan_receiver_for_current_track(ps: &mut PlaybackSession) {
             .attempt_caps()
             .app_lossy_in_force
             .contains(plx_os::devcaps::audio_codec_id(codec).as_ref());
+    let rate_permille = if ps.requested_rate_permille == plx_playback_contract::RATE_NORMAL {
+        ps.readout().play_rate_permille()
+    } else {
+        ps.requested_rate_permille
+    };
     let next_plan = if app_lossy_forced {
         plx_playback_contract::feed::ReceiverAudioPlan::Standard
     } else {
@@ -8760,7 +8770,7 @@ fn replan_receiver_for_current_track(ps: &mut PlaybackSession) {
             feed_engine: ps.backends.feed,
             direct_play: !is_transcoding(ps),
             direct_play_mode: ps.direct_play_mode,
-            rate_permille: ps.requested_rate_permille,
+            rate_permille,
             codec,
             channels,
             sample_rate,
