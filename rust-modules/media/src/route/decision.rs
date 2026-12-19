@@ -17759,6 +17759,7 @@ mod companion_coderabbit_tests {
         // (48 kHz stereo PCM), never `Standard` with raw native `"DTS"`.
         let mut ps = PlaybackSession::IDLE;
         retire_stopped_playback(&mut ps, StopKind::Visit);
+        reset_player_control_for_test(&ps);
         begin_attempt_for_test(&mut ps, std::sync::Arc::new(Caps::assumed()));
         ps.direct_play_mode = DirectPlayMode::Auto;
         ps.src_acodec = "ac3".into();
@@ -17798,7 +17799,8 @@ mod companion_coderabbit_tests {
 
         // Pick unanalyzed 48 kHz DTS while on the enhanced remux: `commit_audio_route` retargets
         // `auto_original` to `dts_unanalyzed` with `feeds_part() == true` (receiver admits DTS).
-        let _ = commit_audio_route(&mut ps, dts_unanalyzed.clone());
+        let route = commit_audio_route(&mut ps, dts_unanalyzed.clone());
+        assert_eq!(route, PickRoute::Rebuild);
         let candidate = ps
             .auto_original
             .clone()
@@ -17857,5 +17859,6 @@ mod companion_coderabbit_tests {
         );
         assert_eq!(spy.counts(), (1, 1));
         retire_stopped_playback(&mut ps, StopKind::Visit);
+        reset_player_control_for_test(&ps);
     }
 }
