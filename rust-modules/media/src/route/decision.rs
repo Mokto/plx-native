@@ -2919,6 +2919,7 @@ fn install_route_projection(ps: &mut PlaybackSession, projection: &AppliedRouteP
         s.stream_dv_decision = projection.stream_dv_decision;
         s.stream_immersive = projection.stream_immersive;
     } };
+    replan_receiver_for_current_track(ps);
 }
 
 /// Publish the main-thread projection which now belongs to the physical route.  Capture before
@@ -5110,6 +5111,7 @@ fn sync_active_hls_to_session(ps: &mut PlaybackSession) -> Option<(WorkerTicket,
         s.cur_contract.ceiling = Some(active.1.rung.ceiling());
         s.cur_contract.remux = false;
     } };
+    replan_receiver_for_current_track(ps);
     // The applied clone retained above intentionally excludes Session's staged user fields:
     // rejection combines the newest physical HLS route with the last accepted track contract.
     Some(active)
@@ -7237,6 +7239,7 @@ fn recover_original_direct(
                 .map_or_else(|| s.src_acodec.clone(), |a| a.codec.clone())
                 .eq_ignore_ascii_case("eac3");
     } };
+    replan_receiver_for_current_track(ps);
     crate::player::route_fx::set_audio_track(
         ps,
         candidate.audio.as_ref().map_or(-1, |a| a.ordinal),
@@ -8785,10 +8788,11 @@ pub fn withdraw_receiver(ps: &mut PlaybackSession, why: &'static str) -> super::
     );
     let direct_playable = audio_track_direct_plays(ps, codec, channels, rate);
     if !was_passthrough {
-        // Playing AC-3 (or a track that still direct-plays natively) needs no reload; however, a
-        // receiver-only DTS track playing off 1x via SpeedDecoder still needs a server rebuild so
-        // returning to 1x later cannot open unplayable native DTS.
-        return if direct_playable {
+        // Playing AC-3 (or a track that still direct-plays natively, or a stream already being
+        // transcoded/remuxed by the server) needs no reload; however, a receiver-only DTS track
+        // direct-playing off 1x via SpeedDecoder still needs a server rebuild so returning to 1x
+        // later cannot open unplayable native DTS.
+        return if is_transcoding(ps) || direct_playable {
             super::receiver::ReceiverWithdrawal::Quiet
         } else {
             super::receiver::ReceiverWithdrawal::RebuildServer
@@ -10530,6 +10534,7 @@ pub(super) fn install_rebase(
             s.cur_contract.ceiling = Some(rung.ceiling());
         }
     }
+    replan_receiver_for_current_track(ps);
     let installed = RebaseInstalled { url, replacement, hls_rung: plan.hls_rung };
     // A claim's snapshot is what `finish_route_action` publishes; every other owner publishes the
     // session as it now stands — except inside an Original trial, whose applied projection is the
@@ -14348,6 +14353,7 @@ fn install_original_remux(
         s.stream_dv_decision = prepared.dv_decision;
         s.stream_immersive = false;
     } };
+    replan_receiver_for_current_track(ps);
     crate::player::log(&format!("decision output: v={} a={}", prepared.vcodec, prepared.acodec));
 }
 
@@ -17708,5 +17714,148 @@ mod companion_coderabbit_tests {
         assert!(!default_cand.feeds_part());
         assert!(default_cand.audio_converted);
         let _ = step_mailbox(MailboxInput::Cancel);
+    }
+
+    #[test]
+    fn remux_to_direct_dts_recovery_and_direct_dts_to_remux_replan_receiver_audio() {
+        use plx_os::devcaps::{Caps, ReceiverAdmission};
+        use plx_os::tv::sound::{PollMock, ReceiverOffer, StartMock, WatchSpyGuard, WatchStart};
+        use plx_playback_contract::feed::ReceiverAudioPlan;
+        use plx_plex::plex::session::{DirectPlayMode, ReceiverAudio};
+
+        let _serial = plx_base::testlock::serial();
+        let spy = WatchSpyGuard::install(StartMock::Active("external_arc"), PollMock::Unchanged);
+        let tok = plx_os::tv::sound::next_watch_token();
+        assert_eq!(
+            plx_os::tv::sound::start_watch(tok),
+            WatchStart::Active("external_arc".into())
+        );
+
+        let ac3_analyzed = CarriedAudio {
+            sid: 20,
+            ordinal: 0,
+            codec: "ac3".into(),
+            channels: 6,
+            can_normalize_loudness: true,
+            immersive: false,
+            sample_rate: 48_000,
+            bit_depth: 0,
+        };
+        let dts_unanalyzed = CarriedAudio {
+            sid: 21,
+            ordinal: 1,
+            codec: "dca".into(),
+            channels: 6,
+            can_normalize_loudness: false,
+            immersive: false,
+            sample_rate: 48_000,
+            bit_depth: 0,
+        };
+
+        // Scenario 1 (Greptile P1): start on analyzed AC-3 with receiver passthrough enabled, move
+        // to an enhanced remux (`tsession` non-empty, `plan == Standard`), then pick an unanalyzed
+        // 48 kHz DTS track so `commit_audio_route` retargets `auto_original` and
+        // `recover_original_direct` returns to direct play. Receiver plan MUST re-engage `DtsCore`
+        // (48 kHz stereo PCM), never `Standard` with raw native `"DTS"`.
+        let mut ps = PlaybackSession::IDLE;
+        retire_stopped_playback(&mut ps, StopKind::Visit);
+        begin_attempt_for_test(&mut ps, std::sync::Arc::new(Caps::assumed()));
+        ps.direct_play_mode = DirectPlayMode::Auto;
+        ps.src_acodec = "ac3".into();
+        ps.stream_acodec = "ac3".into();
+        ps.cur_audio = Some(ac3_analyzed.clone());
+        ps.auto_original = Some(AutoOriginalCandidate {
+            audio: Some(ac3_analyzed),
+            ..test_original_candidate(None)
+        });
+        set_receiver_watch_token_for_test(&mut ps, Some(tok));
+        set_receiver_state_for_test(
+            &mut ps,
+            crate::route::receiver::ReceiverState::Planned {
+                plan: ReceiverAudioPlan::Standard,
+                output: "external_arc".into(),
+                pref: ReceiverAudio::DtsCore,
+                offer: ReceiverOffer::DtsCore,
+            },
+        );
+        assert_eq!(receiver_plan(&ps), ReceiverAudioPlan::Standard);
+
+        // Move onto an enhanced remux (`tsession` non-empty) via `install_route_projection`.
+        let enh = plx_plex::plex::AudioEnhancements {
+            boost_dialog: true,
+            normalize_loudness: false,
+        };
+        let mut remux_proj = route_projection(&ps);
+        remux_proj.tsession = "enh-remux-1".into();
+        remux_proj.url = "https://example.invalid/remux/start.mkv".into();
+        remux_proj.contract = enhanced_remux_contract(enh, false);
+        remux_proj.enhancement = EnhancementOutcome::Applied;
+        remux_proj.stream_acodec = "ac3".into();
+        install_route_projection(&mut ps, &remux_proj);
+        install_active_encoder("enh-remux-1");
+        assert!(is_transcoding(&ps));
+        assert_eq!(receiver_plan(&ps), ReceiverAudioPlan::Standard);
+
+        // Pick unanalyzed 48 kHz DTS while on the enhanced remux: `commit_audio_route` retargets
+        // `auto_original` to `dts_unanalyzed` with `feeds_part() == true` (receiver admits DTS).
+        let _ = commit_audio_route(&mut ps, dts_unanalyzed.clone());
+        let candidate = ps
+            .auto_original
+            .clone()
+            .expect("DTS track retargeted onto auto_original");
+        assert!(candidate.feeds_part());
+        assert_eq!(candidate.audio.as_ref().map(|a| a.codec.as_str()), Some("dca"));
+
+        // Enhancement release returns to the direct file via `recover_original_direct`:
+        let expected = worker_ticket();
+        let rollback = snapshot_route(&ps, expected.encoder().to_owned(), 60);
+        let reload = recover_original_direct(
+            &mut ps,
+            &candidate,
+            &expected,
+            "direct-dts-1",
+            rollback,
+            false,
+            RecoveryCause::EnhancementReleased,
+            EnhancementOutcome::Off,
+        );
+        assert!(matches!(reload, Some(AutoOriginalReload::Direct)));
+        assert!(!is_transcoding(&ps));
+        assert_eq!(
+            receiver_plan(&ps),
+            ReceiverAudioPlan::DtsCore { output: "external_arc".into() },
+            "returning to direct 48 kHz DTS must re-engage DtsCore passthrough"
+        );
+        assert_eq!(stream_pcm(&ps), Some(Ok(PcmFormat::STEREO_48K)));
+        assert!(!stream_pcm_is_lossy(&ps));
+
+        // Scenario 2 (reverse): leaving direct DTS back onto a remux/transcode via
+        // `install_route_projection` immediately flips `receiver_plan` back to `Standard` so
+        // transcoded audio is never packed as DTS core, while keeping the watch alive.
+        remux_proj.audio = Some(dts_unanalyzed);
+        remux_proj.auto_original = ps.auto_original.clone();
+        install_route_projection(&mut ps, &remux_proj);
+        assert!(is_transcoding(&ps));
+        assert_eq!(
+            receiver_plan(&ps),
+            ReceiverAudioPlan::Standard,
+            "moving from direct DTS onto a remux/transcode must drop receiver_plan to Standard"
+        );
+        assert_eq!(spy.counts(), (1, 0), "watch stays active while session can still return to Direct");
+
+        // If the AVR drops off while on the remux, withdrawal is `Quiet` (server is already
+        // transcoding) while stripping receiver admission, stopping the watch, and marking the
+        // saved DTS Original candidate `audio_converted` (`!feeds_part()`).
+        assert_eq!(
+            withdraw_receiver(&mut ps, "switched to tv_speaker during remux"),
+            crate::route::receiver::ReceiverWithdrawal::Quiet
+        );
+        assert_eq!(ps.attempt_caps().receiver, ReceiverAdmission::NONE);
+        assert!(
+            !ps.auto_original.as_ref().expect("DTS remux candidate kept").feeds_part(),
+            "withdrawing during remux must prevent later direct DTS climb"
+        );
+        assert_eq!(spy.counts(), (1, 1));
+        retire_stopped_playback(&mut ps, StopKind::Visit);
     }
 }
