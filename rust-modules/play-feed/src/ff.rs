@@ -83,10 +83,10 @@ pub fn set_pcm_out(f: Option<crate::ff_pcm::PcmOut>, lossy: bool) {
     });
     PCM_OUT.store(v, Ordering::Relaxed);
 }
-fn pcm_lossy() -> bool {
+pub(crate) fn pcm_lossy() -> bool {
     PCM_OUT.load(Ordering::Relaxed) & PCM_LOSSY_BIT != 0
 }
-fn pcm_out() -> Option<crate::ff_pcm::PcmOut> {
+pub(crate) fn pcm_out() -> Option<crate::ff_pcm::PcmOut> {
     let v = PCM_OUT.load(Ordering::Relaxed);
     (v != 0).then(|| crate::ff_pcm::PcmOut {
         channels: (v & 0xff) as u32,
@@ -110,7 +110,7 @@ pub fn set_receiver_plan(plan: &plx_playback_contract::feed::ReceiverAudioPlan) 
     RECEIVER_MODE.store(v, Ordering::Relaxed);
 }
 
-fn receiver_is_dts_core() -> bool {
+pub(crate) fn receiver_is_dts_core() -> bool {
     RECEIVER_MODE.load(Ordering::Relaxed) == RECEIVER_DTS_CORE
 }
 
@@ -3231,6 +3231,27 @@ pub unsafe fn packet_to_annexb(
 
 static DIAG_FIRST: AtomicBool = AtomicBool::new(true);
 
+/// Open-time gate for receiver DTS 5.1 core passthrough: requires an actual DTS audio track
+/// running at 1x speed; any other codec or playback speed fails with `ReceiverPackRefused`.
+fn receiver_dts_core_open_ok(codec_name: &str, speed_permille: i32) -> bool {
+    codec_name == "dts" && speed_permille == crate::shared::RATE_NORMAL
+}
+
+/// Pack a single demuxed DTS audio access unit into an IEC 61937 Type-11 burst for receiver
+/// passthrough (stripping any DTS-HD extension via [`dts_core_packet`]).
+pub(crate) fn pack_receiver_dts_core_packet(
+    raw: &[u8],
+    forced_refusal: bool,
+) -> Result<Vec<u8>, &'static str> {
+    if forced_refusal {
+        return Err("ff: receiver DTS core packing refused (devtrigger)");
+    }
+    dts_core_packet(raw)
+        .as_deref()
+        .and_then(crate::receiver::dts_iec61937)
+        .ok_or("ff: receiver DTS core packing refused — missing or unsupported 48 kHz core")
+}
+
 /// Extract one DTS core access unit, dropping the DTS-HD extension substream. Matroska and
 /// MOV demux return the complete packet; our bundled FFmpeg 9.0 has neither the dca parser nor
 /// dca_core BSF enabled. The core size is the 14-bit FSIZE + 1 from its normalized header
@@ -3354,6 +3375,30 @@ mod dts_core_tests {
         invalid[6] = 0;
         invalid[7] = 0;
         assert!(dts_core_packet(&invalid).is_none());
+    }
+
+    #[test]
+    fn receiver_dts_core_packet_packing_handles_core_hd_and_refusals() {
+        assert!(super::receiver_dts_core_open_ok("dts", crate::shared::RATE_NORMAL));
+        assert!(!super::receiver_dts_core_open_ok("ac3", crate::shared::RATE_NORMAL));
+        assert!(!super::receiver_dts_core_open_ok("dts", 1250));
+
+        let frame = include_bytes!("../../../tests/fixtures/dts-core-frame.dts");
+        let burst = super::pack_receiver_dts_core_packet(frame, false).expect("valid 48 kHz core");
+        assert_eq!(burst.len(), 2048);
+        assert_eq!(&burst[..6], &[0x72, 0xF8, 0x1F, 0x4E, 0x0B, 0x00]);
+        let pd = u16::from_le_bytes([burst[6], burst[7]]);
+        assert_eq!(pd as usize, frame.len() * 8);
+
+        let mut hd = frame.to_vec();
+        hd.extend_from_slice(&[0x64, 0x58, 0x20, 0x25, 0x11, 0x22, 0x33, 0x44]);
+        let hd_burst = super::pack_receiver_dts_core_packet(&hd, false)
+            .expect("DTS-HD core extracted and packed");
+        assert_eq!(hd_burst, burst, "HD extension must be stripped before IEC 61937 packing");
+
+        assert!(super::pack_receiver_dts_core_packet(frame, true).is_err(), "devtrigger refusal");
+        assert!(super::pack_receiver_dts_core_packet(&[0x64, 0x58, 0x20, 0x25], false).is_err());
+        assert!(super::pack_receiver_dts_core_packet(&frame[..frame.len() - 1], false).is_err());
     }
 
     #[test]
@@ -7518,7 +7563,7 @@ pub fn demux(
                     let name = std::ffi::CStr::from_ptr(avcodec_get_name(
                         (*stream_codecpar(*streams.add(ai as usize))).codec_id
                     )).to_string_lossy();
-                    if name.as_ref() != "dts" || speed_permille != crate::shared::RATE_NORMAL {
+                    if !receiver_dts_core_open_ok(name.as_ref(), speed_permille) {
                         session.media().record(&format!(
                             "ff: receiver DTS core refused — stream codec is {name} at rate {speed_permille}"
                         ));
@@ -8255,21 +8300,15 @@ pub fn demux(
                             let forced_refusal = plx_base::devtrig::flag("receiverpackrefuse");
                             #[cfg(not(feature = "devtriggers"))]
                             let forced_refusal = false;
-                            let packed = if forced_refusal {
-                                None
-                            } else {
-                                dts_core_packet(raw).as_deref().and_then(crate::receiver::dts_iec61937)
-                            };
-                            let Some(burst) = packed else {
-                                session.media().record(if forced_refusal {
-                                    "ff: receiver DTS core packing refused (devtrigger)"
-                                } else {
-                                    "ff: receiver DTS core packing refused — missing or unsupported 48 kHz core"
-                                });
-                                session.media().publish(DemuxEffect::FailFault(DemuxFault::ReceiverPackRefused));
-                                session.media().publish(DemuxEffect::IoFailed);
-                                av_packet_unref(pkt);
-                                break;
+                            let burst = match pack_receiver_dts_core_packet(raw, forced_refusal) {
+                                Ok(burst) => burst,
+                                Err(msg) => {
+                                    session.media().record(msg);
+                                    session.media().publish(DemuxEffect::FailFault(DemuxFault::ReceiverPackRefused));
+                                    session.media().publish(DemuxEffect::IoFailed);
+                                    av_packet_unref(pkt);
+                                    break;
+                                }
                             };
                             crate::aq::aq_push_gated(
                                 aqa_p, burst.as_ptr(), burst.len() as c_int, pts, 1, 2, gate,

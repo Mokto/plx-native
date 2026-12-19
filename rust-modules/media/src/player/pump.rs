@@ -5748,6 +5748,139 @@ mod flight_tests {
         assert_eq!(burn_decisions(&rig), 1, "no second burn: {:?}", rig.flight.decision_requests());
         assert_eq!(crate::player::state(&rig.ps), crate::player::PlaybackState::Error);
     }
+
+    #[test]
+    fn receiver_pack_refused_withdraws_to_standard_without_touching_open_recovery() {
+        use plx_os::devcaps::Caps;
+        use plx_os::tv::sound::{PollMock, ReceiverOffer, StartMock, WatchSpyGuard};
+        use plx_playback_contract::demux::DemuxFault;
+        use plx_playback_contract::feed::ReceiverAudioPlan;
+        use plx_plex::plex::session::ReceiverAudio;
+
+        let mut rig = Rig::direct(150);
+        let spy = WatchSpyGuard::install(StartMock::Active("external_arc"), PollMock::Unchanged);
+        let start_caps = std::sync::Arc::new(Caps::assumed());
+        rig.flight.begin_attempt(&rig.ps);
+        FlightRig::plan_on(&mut rig.ps, start_caps.clone());
+        FlightRig::declare_audio(&mut rig.ps, "dca", 6);
+        crate::route::set_receiver_state_for_test(
+            &mut rig.ps,
+            crate::route::receiver::ReceiverState::Planned {
+                plan: ReceiverAudioPlan::DtsCore { output: "external_arc".into() },
+                output: "external_arc".into(),
+                pref: ReceiverAudio::DtsCore,
+                offer: ReceiverOffer::DtsCore,
+            },
+        );
+        // Steady state: watch is Unchanged and no demux fault -> passthrough stays active.
+        rig.frame();
+        assert_eq!(
+            crate::route::receiver_plan(&rig.ps),
+            ReceiverAudioPlan::DtsCore { output: "external_arc".into() }
+        );
+        assert_eq!(spy.counts().1, 0);
+        assert!(rig.pa.is_live());
+
+        // Demuxer publishes `DemuxFault::ReceiverPackRefused` + `IoFailed`.
+        rig.flight.hold_answers();
+        FEED_SHARED.fail_demux_latch(crate::player::demux_session::demux_exit_latch(
+            DemuxFault::ReceiverPackRefused,
+        ));
+        FEED_SHARED.demux_failed.store(true, Release);
+        rig.frame();
+
+        assert_eq!(crate::route::receiver_plan(&rig.ps), ReceiverAudioPlan::Standard);
+        assert!(!crate::route::receiver_watch_active(&rig.ps));
+        assert_eq!(spy.counts().1, 1, "withdrawal stops the active sound-output watch");
+        assert!(
+            !rig.pa.is_live(),
+            "Feed engine must be torn down immediately on receiver withdrawal"
+        );
+        assert_eq!(
+            rig.ps.open_recovery().phase(),
+            crate::player::recovery::Phase::Opening,
+            "OpenRecovery must not be stepped for receiver passthrough withdrawal"
+        );
+        assert_eq!(
+            rig.ps.open_recovery().attempt(),
+            start_caps,
+            "withdrawal must not learn a refusal on OpenRecovery's attempt caps"
+        );
+        assert!(
+            crate::route::flight_outstanding(),
+            "engineless server audio-conversion rebuild must be in flight"
+        );
+        assert_eq!(
+            crate::player::state(&rig.ps),
+            crate::player::PlaybackState::Resolving,
+            "engineless server rebuild keeps spinner (Resolving), not Error"
+        );
+
+        rig.flight.release_answers();
+        rig.frames_until("receiver fallback landing", |_| !crate::route::flight_outstanding());
+        assert_eq!(rig.flight.decisions(), 1, "exactly one replacement /decision");
+        let replacement = rig.flight.decision_requests().first().cloned().unwrap_or_default();
+        assert!(
+            !replacement.contains("dca"),
+            "replacement /decision must not re-admit receiver DTS core: {replacement}"
+        );
+        assert_eq!(rig.ps.open_recovery().phase(), crate::player::recovery::Phase::Opening);
+    }
+
+    #[test]
+    fn off_receiver_watch_status_withdraws_immediately_without_touching_open_recovery() {
+        use plx_os::devcaps::Caps;
+        use plx_os::tv::sound::{PollMock, ReceiverOffer, StartMock, WatchSpyGuard};
+        use plx_playback_contract::feed::ReceiverAudioPlan;
+        use plx_plex::plex::session::ReceiverAudio;
+
+        let mut rig = Rig::direct(150);
+        let spy = WatchSpyGuard::install(StartMock::Active("external_arc"), PollMock::Unchanged);
+        let start_caps = std::sync::Arc::new(Caps::assumed());
+        rig.flight.begin_attempt(&rig.ps);
+        FlightRig::plan_on(&mut rig.ps, start_caps.clone());
+        FlightRig::declare_audio(&mut rig.ps, "dca", 6);
+        crate::route::set_receiver_state_for_test(
+            &mut rig.ps,
+            crate::route::receiver::ReceiverState::Planned {
+                plan: ReceiverAudioPlan::DtsCore { output: "external_arc".into() },
+                output: "external_arc".into(),
+                pref: ReceiverAudio::DtsCore,
+                offer: ReceiverOffer::DtsCore,
+            },
+        );
+
+        // Switching to another valid receiver output updates the plan in place without tearing down.
+        spy.set_poll(PollMock::Active("external_optical"));
+        rig.frame();
+        assert_eq!(
+            crate::route::receiver_plan(&rig.ps),
+            ReceiverAudioPlan::DtsCore { output: "external_optical".into() }
+        );
+        assert!(rig.pa.is_live());
+        assert_eq!(spy.counts().1, 0);
+
+        // Switching to TV speakers withdraws passthrough immediately and tears down Feed so no
+        // further IEC 61937 burst can reach TV speakers.
+        spy.set_poll(PollMock::Active("tv_speaker"));
+        rig.flight.hold_answers();
+        rig.frame();
+
+        assert_eq!(crate::route::receiver_plan(&rig.ps), ReceiverAudioPlan::Standard);
+        assert!(!crate::route::receiver_watch_active(&rig.ps));
+        assert_eq!(spy.counts().1, 1);
+        assert!(!rig.pa.is_live(), "Feed engine torn down immediately off receiver output");
+        assert_eq!(rig.ps.open_recovery().phase(), crate::player::recovery::Phase::Opening);
+        assert_eq!(rig.ps.open_recovery().attempt(), start_caps);
+        assert!(crate::route::flight_outstanding());
+
+        rig.flight.release_answers();
+        rig.frames_until("off-receiver fallback landing", |_| !crate::route::flight_outstanding());
+        assert_eq!(rig.flight.decisions(), 1);
+        let replacement = rig.flight.decision_requests().first().cloned().unwrap_or_default();
+        assert!(!replacement.contains("dca"), "no DTS admission on fallback: {replacement}");
+        assert_eq!(rig.ps.open_recovery().phase(), crate::player::recovery::Phase::Opening);
+    }
 }
 
 /// #568, at the PUMP level: a direct-play seek on a `VP_EXPORTED` (webOS 5+) session, driven by

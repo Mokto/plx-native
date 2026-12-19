@@ -162,6 +162,10 @@ pub enum WatchStatus {
 /// Start watching the television's active sound output and wait (bounded, 300 ms) for the initial
 /// confirmed output name. Blocks; must run on a worker thread (e.g. the resolve worker).
 pub fn start_watch() -> WatchStart {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(mock) = watch_test_support::try_start() {
+        return mock;
+    }
     let _block = plx_base::task::assert_may_block(
         const { &plx_base::task::BlockingLabel::new("LS2 sound output watch") },
     );
@@ -170,12 +174,121 @@ pub fn start_watch() -> WatchStart {
 
 /// Stop any active sound-output subscription. Non-blocking; safe to call from the main thread.
 pub fn stop_watch() {
+    #[cfg(any(test, feature = "test-support"))]
+    if watch_test_support::try_stop() {
+        return;
+    }
     (super::services().identity.stop_sound_output_watch)()
 }
 
 /// Non-blocking poll of the running sound-output subscription.
 pub fn poll_watch() -> WatchStatus {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(mock) = watch_test_support::try_poll() {
+        return mock;
+    }
     (super::services().identity.poll_sound_output)()
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub use watch_test_support::{PollMock, StartMock, WatchSpyGuard};
+
+#[cfg(any(test, feature = "test-support"))]
+mod watch_test_support {
+    use super::{WatchStart, WatchStatus};
+    use std::sync::Mutex;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum StartMock {
+        Active(&'static str),
+        Refused,
+        Disconnected,
+        Unavailable,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum PollMock {
+        Active(&'static str),
+        Unchanged,
+        Refused,
+        Disconnected,
+    }
+
+    struct SpyState {
+        start: StartMock,
+        poll: PollMock,
+        starts: u32,
+        stops: u32,
+    }
+
+    static SPY: Mutex<Option<SpyState>> = Mutex::new(None);
+
+    pub struct WatchSpyGuard {
+        _private: (),
+    }
+
+    impl WatchSpyGuard {
+        /// Intercept [`super::start_watch`], [`super::stop_watch`], and [`super::poll_watch`]
+        /// until this guard drops. Callers must hold `plx_base::testlock::serial()`.
+        pub fn install(start: StartMock, poll: PollMock) -> Self {
+            *SPY.lock().unwrap_or_else(|e| e.into_inner()) = Some(SpyState {
+                start,
+                poll,
+                starts: 0,
+                stops: 0,
+            });
+            Self { _private: () }
+        }
+
+        pub fn set_poll(&self, poll: PollMock) {
+            if let Some(s) = SPY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                s.poll = poll;
+            }
+        }
+
+        pub fn counts(&self) -> (u32, u32) {
+            SPY.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map_or((0, 0), |s| (s.starts, s.stops))
+        }
+    }
+
+    impl Drop for WatchSpyGuard {
+        fn drop(&mut self) {
+            *SPY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    pub(super) fn try_start() -> Option<WatchStart> {
+        let mut g = SPY.lock().unwrap_or_else(|e| e.into_inner());
+        let s = g.as_mut()?;
+        s.starts += 1;
+        Some(match s.start {
+            StartMock::Active(o) => WatchStart::Active(o.to_string()),
+            StartMock::Refused => WatchStart::Refused,
+            StartMock::Disconnected => WatchStart::Disconnected,
+            StartMock::Unavailable => WatchStart::Unavailable,
+        })
+    }
+
+    pub(super) fn try_stop() -> bool {
+        let mut g = SPY.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(s) = g.as_mut() else { return false };
+        s.stops += 1;
+        true
+    }
+
+    pub(super) fn try_poll() -> Option<WatchStatus> {
+        let g = SPY.lock().unwrap_or_else(|e| e.into_inner());
+        let s = g.as_ref()?;
+        Some(match s.poll {
+            PollMock::Active(o) => WatchStatus::Active(o.to_string()),
+            PollMock::Unchanged => WatchStatus::Unchanged,
+            PollMock::Refused => WatchStatus::Refused,
+            PollMock::Disconnected => WatchStatus::Disconnected,
+        })
+    }
 }
 
 #[cfg(test)]

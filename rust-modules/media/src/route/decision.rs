@@ -623,6 +623,8 @@ pub struct PlaybackSession {
     rpu_dv: RpuDv,
     /// Session-owned receiver passthrough state (Off / Planned / Refused).
     receiver_state: super::receiver::ReceiverState,
+    /// Resolve generation that owns the active sound-output watch for this session (if any).
+    receiver_watch_gen: Option<u32>,
     /// **Does the audio elementary stream we are feeding carry Dolby Atmos?** The Load payload's
     /// `contents.immersive` node turns on it ([`crate::player::engine`]).
     ///
@@ -2176,6 +2178,7 @@ impl PlaybackSession {
         src_dv_decision: plx_data::metadata::DvDecision::NONE,
         rpu_dv: RpuDv::Closed,
         receiver_state: super::receiver::ReceiverState::Off,
+        receiver_watch_gen: None,
         stream_immersive: false,
         codec_probe_retried: false,
         title: [0; 128],
@@ -2303,6 +2306,7 @@ impl PlaybackSession {
             src_dv_decision,
             rpu_dv,
             receiver_state,
+            receiver_watch_gen,
             stream_immersive,
             codec_probe_retried,
             title,
@@ -2407,6 +2411,7 @@ impl PlaybackSession {
             src_dv_decision: *src_dv_decision,
             rpu_dv: *rpu_dv,
             receiver_state: receiver_state.clone(),
+            receiver_watch_gen: *receiver_watch_gen,
             stream_immersive: *stream_immersive,
             codec_probe_retried: *codec_probe_retried,
             title: *title,
@@ -2448,8 +2453,8 @@ impl PlaybackSession {
     /// starts from it; the previous request's, and whatever it had narrowed, is dropped.
     pub(super) fn begin_attempt(&mut self, caps: std::sync::Arc<plx_os::devcaps::Caps>) {
         self.recovery = Some(crate::player::recovery::OpenRecovery::new(caps));
-        if self.receiver_state.is_watch_active() {
-            plx_os::tv::sound::stop_watch();
+        if let Some(watch_gen) = self.receiver_watch_gen.take() {
+            stop_receiver_watch_if_owner(watch_gen);
         }
         self.receiver_state = super::receiver::ReceiverState::Off;
         self.reset_backend_offers();
@@ -2585,6 +2590,10 @@ pub(crate) enum StopKind {
 /// because the retry it serves plays the viewer's pick under the same request. A queue handoff ends the
 /// visit through its own fresh request ([`begin_track_selection`] with no retry).
 pub(crate) fn retire_stopped_playback(ps: &mut PlaybackSession, kind: StopKind) {
+    if let Some(watch_gen) = ps.receiver_watch_gen.take() {
+        stop_receiver_watch_if_owner(watch_gen);
+    }
+    ps.receiver_state = super::receiver::ReceiverState::Off;
     clear_url(ps);
     ps.sess.clear();
     // an abandoned playback never spends: nothing will start under the plan that held the pick
@@ -4306,7 +4315,6 @@ pub fn fail_current_engine() {
 /// atomics that used to carry it.
 pub fn begin_engine_teardown(for_reload: bool) {
     if !for_reload {
-        plx_os::tv::sound::stop_watch();
         // A full stop (not an in-place reload) ends the item this claim was for. Any landing
         // still sitting in the mailbox after this point belongs to whatever plays next, not to
         // this one — see `discard_retranscode_claim_slot`'s doc.
@@ -8707,7 +8715,11 @@ pub fn withdraw_receiver(ps: &mut PlaybackSession, why: &'static str) -> super::
     }
     let was_passthrough = receiver_plan(ps).is_passthrough();
     ps.receiver_state = super::receiver::ReceiverState::Refused { why };
-    plx_os::tv::sound::stop_watch();
+    if let Some(watch_gen) = ps.receiver_watch_gen.take() {
+        stop_receiver_watch_if_owner(watch_gen);
+    } else {
+        plx_os::tv::sound::stop_watch();
+    }
     if let Some(audio) = ps.cur_audio.clone() {
         let dp = audio_track_direct_plays(ps, &audio.codec, audio.channels, audio.sample_rate);
         if let Some(candidate) = ps.auto_original.as_mut() {
@@ -11937,14 +11949,111 @@ fn retire_plan_resources(resources: AbandonedPlanResources) {
     );
 }
 
+/// Serializes resolve workers starting the single platform sound-output watch so a stale
+/// worker cannot clobber a newer generation's ownership token. Never locked on the main thread.
+static RECEIVER_WATCH_START_LOCK: Mutex<()> = Mutex::new(());
+/// Encoded resolve generation that owns the active platform sound-output watch:
+/// `0` means unowned; `WATCH_OWNER_FLAG | u64::from(gen)` means resolve `gen` owns it.
+const WATCH_OWNER_FLAG: u64 = 1 << 32;
+static RECEIVER_WATCH_OWNER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn receiver_watch_token(gen: u32) -> u64 {
+    WATCH_OWNER_FLAG | u64::from(gen)
+}
+
+#[cfg(test)]
+pub(super) fn receiver_watch_owner_for_test() -> Option<u32> {
+    let raw = RECEIVER_WATCH_OWNER.load(Ordering::SeqCst);
+    ((raw & WATCH_OWNER_FLAG) != 0).then_some(raw as u32)
+}
+
+#[cfg(test)]
+pub(super) fn reset_receiver_watch_owner_for_test() {
+    RECEIVER_WATCH_OWNER.store(0, Ordering::SeqCst);
+}
+
+/// Claim watch ownership for resolve `gen` and start the platform subscription.
+/// If `gen` was cancelled/superseded before or during `start_watch()`, releases the watch ONLY
+/// if `gen` still owns it (never clobbering a newer generation's live subscription).
+fn start_receiver_watch_for_gen(gen: u32) -> plx_os::tv::sound::WatchStart {
+    let _serial = RECEIVER_WATCH_START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !is_current_resolve_gen(gen) {
+        return plx_os::tv::sound::WatchStart::Unavailable;
+    }
+    RECEIVER_WATCH_OWNER.store(receiver_watch_token(gen), Ordering::SeqCst);
+    let watch = plx_os::tv::sound::start_watch();
+    if !is_current_resolve_gen(gen) {
+        stop_receiver_watch_if_owner(gen);
+        return plx_os::tv::sound::WatchStart::Unavailable;
+    }
+    watch
+}
+
+/// Stop the platform sound-output watch ONLY if `gen` is still its recorded owner.
+fn stop_receiver_watch_if_owner(gen: u32) {
+    let token = receiver_watch_token(gen);
+    if RECEIVER_WATCH_OWNER
+        .compare_exchange(token, 0, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        plx_os::tv::sound::stop_watch();
+    }
+}
+
+/// Attach the resolved receiver plan and watch ownership to `plan` when resolve `gen` is still
+/// current and produced a Feed direct-play plan; otherwise release the watch if `gen` still owns it.
+fn finalize_resolve_receiver_watch(
+    gen: u32,
+    receiver_watch_started: bool,
+    receiver_output_confirmed: Option<&str>,
+    receiver_audio: plx_plex::plex::session::ReceiverAudio,
+    receiver_offer: plx_os::tv::sound::ReceiverOffer,
+    requested_rate_permille: i32,
+    plan: &mut Plan,
+) {
+    if !receiver_watch_started {
+        return;
+    }
+    let feed_direct_play = !plan.url.is_empty() && plan.tsession.is_empty() && !plan.uri_source_ready;
+    if is_current_resolve_gen(gen) && feed_direct_play {
+        if let Some(output) = receiver_output_confirmed {
+            let (codec, channels, sample_rate) = plan.audio.as_ref().map_or_else(
+                || (plan.acodec.as_str(), 0, 0),
+                |a| (a.codec.as_str(), a.channels, a.sample_rate),
+            );
+            let rec_plan = super::receiver::plan(super::receiver::PlanInput {
+                pref: receiver_audio,
+                offer: receiver_offer,
+                output: Some(output),
+                feed_engine: true,
+                direct_play: true,
+                direct_play_mode: plan.direct_play_mode,
+                rate_permille: requested_rate_permille,
+                codec,
+                channels,
+                sample_rate,
+            });
+            plan.receiver_state = super::receiver::ReceiverState::Planned {
+                plan: rec_plan,
+                output: output.to_string(),
+                pref: receiver_audio,
+                offer: receiver_offer,
+            };
+            plan.receiver_watch_gen = Some(gen);
+            return;
+        }
+    }
+    stop_receiver_watch_if_owner(gen);
+}
+
 /// Retire every exact PMS identity created by a resolve that will never be installed.
 ///
 /// A cold Remote probe can admit a Streaming Resource under `Plan::sess` before the plan owns an
 /// engine, and a transcode plan additionally owns `Plan::tsession`. Generation cancellation only
 /// decides whether the UI may install the value; it does not make either server object disappear.
 fn retire_abandoned_plan(plan: Plan) {
-    if plan.receiver_watch_started {
-        plx_os::tv::sound::stop_watch();
+    if let Some(watch_gen) = plan.receiver_watch_gen {
+        stop_receiver_watch_if_owner(watch_gen);
     }
     if let Some(resources) = abandoned_plan_resources(&plan) {
         retire_plan_resources(resources);
@@ -12860,14 +12969,14 @@ fn request_play_with_queue(
             && is_current_resolve_gen(gen)
             && super::receiver::eligible_for_admission(receiver_gates)
         {
-            let watch = plx_os::tv::sound::start_watch();
+            let watch = start_receiver_watch_for_gen(gen);
             let (admission, output) = super::receiver::admit_from_watch(receiver_gates, &watch);
             if admission.dts_core {
                 env.caps = std::sync::Arc::new((*env.caps).clone().with_receiver_admission(admission));
                 receiver_watch_started = true;
                 receiver_output_confirmed = output;
             } else {
-                plx_os::tv::sound::stop_watch();
+                stop_receiver_watch_if_owner(gen);
             }
         }
         // catch_unwind OUTSIDE the mailbox write, like `metadata::finish_season_job`: a panicking
@@ -12899,40 +13008,15 @@ fn request_play_with_queue(
             })
                 .unwrap_or_else(|_| Plan { direct_play_mode: env.direct_play_mode, ..Default::default() });
         }
-        if receiver_watch_started {
-            let feed_direct_play = !plan.url.is_empty() && plan.tsession.is_empty() && !plan.uri_source_ready;
-            if is_current_resolve_gen(gen) && feed_direct_play {
-                if let Some(output) = receiver_output_confirmed.as_deref() {
-                    let (codec, channels, sample_rate) = plan.audio.as_ref().map_or_else(
-                        || (plan.acodec.as_str(), 0, 0),
-                        |a| (a.codec.as_str(), a.channels, a.sample_rate),
-                    );
-                    let rec_plan = super::receiver::plan(super::receiver::PlanInput {
-                        pref: env.receiver_audio,
-                        offer: env.receiver_offer,
-                        output: Some(output),
-                        feed_engine: true,
-                        direct_play: true,
-                        direct_play_mode: plan.direct_play_mode,
-                        rate_permille: env.requested_rate_permille,
-                        codec,
-                        channels,
-                        sample_rate,
-                    });
-                    plan.receiver_state = super::receiver::ReceiverState::Planned {
-                        plan: rec_plan,
-                        output: output.to_string(),
-                        pref: env.receiver_audio,
-                        offer: env.receiver_offer,
-                    };
-                    plan.receiver_watch_started = true;
-                } else {
-                    plx_os::tv::sound::stop_watch();
-                }
-            } else if is_current_resolve_gen(gen) {
-                plx_os::tv::sound::stop_watch();
-            }
-        }
+        finalize_resolve_receiver_watch(
+            gen,
+            receiver_watch_started,
+            receiver_output_confirmed.as_deref(),
+            env.receiver_audio,
+            env.receiver_offer,
+            env.requested_rate_permille,
+            &mut plan,
+        );
         let landing = super::resolve_mailbox::PlayLanding {
             gen,
             trace_generation,
@@ -13389,7 +13473,11 @@ pub fn item_sid(sid: ServerId) -> ServerId {
 
 /// Supersede an in-flight resolve (BACK during a load). The landing is dropped by generation.
 pub fn cancel_play(ps: &mut PlaybackSession) {
+    let in_flight_gen = resolve_gen();
     let cancel_fx = step_mailbox(super::resolve_mailbox::MailboxInput::Cancel);
+    if ps.receiver_watch_gen != Some(in_flight_gen) {
+        stop_receiver_watch_if_owner(in_flight_gen);
+    }
     // …and the refusal, because this is the statement that the withdrawn RESOLVE is over. Do not
     // clear the playback trace here: background suspend calls this to prevent a late plan landing,
     // then resumes the same playback without a new `requested`; only the true exit ritual ends the
@@ -13772,10 +13860,13 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
         // spends; what the previous landing merely held is superseded by this one (`None` below).
         let confirmed_pick_spends = std::mem::take(&mut s.confirmed_pick_spends);
         let reconfigure_pause_goal = s.reconfigure_pause_goal;
-        if s.receiver_state.is_watch_active() && !plan.receiver_state.is_watch_active() {
-            plx_os::tv::sound::stop_watch();
+        if let Some(old_gen) = s.receiver_watch_gen {
+            if plan.receiver_watch_gen != Some(old_gen) {
+                stop_receiver_watch_if_owner(old_gen);
+            }
         }
         let receiver_state = plan.receiver_state;
+        let receiver_watch_gen = plan.receiver_watch_gen;
         *s = PlaybackSession {
             attempt_view: crate::player::attempt_view::AttemptView::EMPTY,
             // A new plan is not a new item or a torn-down engine: the readout's members live
@@ -13894,6 +13985,7 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
             src_dv_decision: plan.src_dv_decision,
             rpu_dv: plan.rpu_dv,
             receiver_state,
+            receiver_watch_gen,
             stream_immersive: plan.immersive,
             // A landing is a fresh playback: the one-shot probe-retry budget starts unspent.
             codec_probe_retried: false,
@@ -16992,5 +17084,190 @@ mod companion_coderabbit_tests {
         let before = resolve_gen();
         cancel_play(&mut ps);
         assert!(resolve_gen() > before);
+    }
+
+    #[test]
+    fn cancelled_resolve_stops_its_started_watch_without_leaking() {
+        use crate::route::resolve_mailbox::MailboxInput;
+        use plx_os::tv::sound::{PollMock, ReceiverOffer, StartMock, WatchSpyGuard, WatchStart};
+        use plx_plex::plex::session::{DirectPlayMode, ReceiverAudio};
+
+        let _serial = plx_base::testlock::serial();
+        reset_receiver_watch_owner_for_test();
+        let spy = WatchSpyGuard::install(StartMock::Active("external_arc"), PollMock::Unchanged);
+
+        // Case A: cancelled mid-resolve (e.g. Back during `build_stream`) stops on finalize.
+        let _ = step_mailbox(MailboxInput::BeginResolve {
+            is_preview: false,
+            resume_ns: None,
+        });
+        let gen1 = resolve_gen();
+        assert_eq!(start_receiver_watch_for_gen(gen1), WatchStart::Active("external_arc".into()));
+        assert_eq!(spy.counts(), (1, 0));
+        assert_eq!(receiver_watch_owner_for_test(), Some(gen1));
+
+        let _ = step_mailbox(MailboxInput::Cancel);
+        assert!(!is_current_resolve_gen(gen1));
+        let mut plan1 = Plan {
+            url: "https://example.invalid/movie.mkv".into(),
+            acodec: "dca".into(),
+            direct_play_mode: DirectPlayMode::Auto,
+            ..Default::default()
+        };
+        finalize_resolve_receiver_watch(
+            gen1,
+            true,
+            Some("external_arc"),
+            ReceiverAudio::DtsCore,
+            ReceiverOffer::DtsCore,
+            plx_playback_contract::RATE_NORMAL,
+            &mut plan1,
+        );
+        assert_eq!(plan1.receiver_watch_gen, None);
+        assert_eq!(spy.counts(), (1, 1), "cancelled resolve must stop its own watch");
+        assert_eq!(receiver_watch_owner_for_test(), None);
+
+        // Case B: `cancel_play` stops an in-flight resolve's watch immediately, and late finalize
+        // does not double-stop.
+        let _ = step_mailbox(MailboxInput::BeginResolve {
+            is_preview: false,
+            resume_ns: None,
+        });
+        let gen2 = resolve_gen();
+        assert_eq!(start_receiver_watch_for_gen(gen2), WatchStart::Active("external_arc".into()));
+        assert_eq!(spy.counts(), (2, 1));
+        let mut ps = PlaybackSession::IDLE;
+        cancel_play(&mut ps);
+        assert_eq!(spy.counts(), (2, 2), "cancel_play stops the in-flight resolve watch immediately");
+        assert_eq!(receiver_watch_owner_for_test(), None);
+
+        let mut plan2 = Plan {
+            url: "https://example.invalid/movie2.mkv".into(),
+            acodec: "dca".into(),
+            direct_play_mode: DirectPlayMode::Auto,
+            ..Default::default()
+        };
+        finalize_resolve_receiver_watch(
+            gen2,
+            true,
+            Some("external_arc"),
+            ReceiverAudio::DtsCore,
+            ReceiverOffer::DtsCore,
+            plx_playback_contract::RATE_NORMAL,
+            &mut plan2,
+        );
+        assert_eq!(spy.counts(), (2, 2), "late finalize must not double-stop");
+    }
+
+    #[test]
+    fn superseded_gen_retirement_preserves_newer_gens_live_watch() {
+        use crate::route::resolve_mailbox::MailboxInput;
+        use plx_os::tv::sound::{PollMock, ReceiverOffer, StartMock, WatchSpyGuard, WatchStart};
+        use plx_plex::plex::session::{DirectPlayMode, ReceiverAudio};
+
+        let _serial = plx_base::testlock::serial();
+        reset_receiver_watch_owner_for_test();
+        let spy = WatchSpyGuard::install(StartMock::Active("external_arc"), PollMock::Unchanged);
+
+        // Gen 1 resolves a Feed direct-play plan that owns the watch.
+        let _ = step_mailbox(MailboxInput::BeginResolve {
+            is_preview: false,
+            resume_ns: None,
+        });
+        let gen1 = resolve_gen();
+        assert_eq!(start_receiver_watch_for_gen(gen1), WatchStart::Active("external_arc".into()));
+        let mut plan1 = Plan {
+            url: "https://example.invalid/movie1.mkv".into(),
+            acodec: "dca".into(),
+            audio: Some(CarriedAudio {
+                sid: 1,
+                ordinal: 0,
+                codec: "dca".into(),
+                channels: 6,
+                can_normalize_loudness: false,
+                immersive: false,
+                sample_rate: 48_000,
+                bit_depth: 0,
+            }),
+            direct_play_mode: DirectPlayMode::Auto,
+            ..Default::default()
+        };
+        finalize_resolve_receiver_watch(
+            gen1,
+            true,
+            Some("external_arc"),
+            ReceiverAudio::DtsCore,
+            ReceiverOffer::DtsCore,
+            plx_playback_contract::RATE_NORMAL,
+            &mut plan1,
+        );
+        assert_eq!(plan1.receiver_watch_gen, Some(gen1));
+        assert!(plan1.receiver_state.is_watch_active());
+
+        // Gen 2 supersedes gen 1 and starts its own watch BEFORE gen 1 is retired.
+        let _ = step_mailbox(MailboxInput::BeginResolve {
+            is_preview: false,
+            resume_ns: None,
+        });
+        let gen2 = resolve_gen();
+        assert_ne!(gen2, gen1);
+        assert_eq!(start_receiver_watch_for_gen(gen2), WatchStart::Active("external_arc".into()));
+        assert_eq!(spy.counts(), (2, 0));
+        assert_eq!(receiver_watch_owner_for_test(), Some(gen2));
+
+        let mut plan2 = Plan {
+            url: "https://example.invalid/movie2.mkv".into(),
+            acodec: "dca".into(),
+            direct_play_mode: DirectPlayMode::Auto,
+            ..Default::default()
+        };
+        finalize_resolve_receiver_watch(
+            gen2,
+            true,
+            Some("external_arc"),
+            ReceiverAudio::DtsCore,
+            ReceiverOffer::DtsCore,
+            plx_playback_contract::RATE_NORMAL,
+            &mut plan2,
+        );
+        assert_eq!(plan2.receiver_watch_gen, Some(gen2));
+
+        // Retiring plan1 MUST NOT stop gen 2's watch.
+        retire_abandoned_plan(plan1);
+        assert_eq!(spy.counts(), (2, 0), "retiring stale plan1 must not clobber gen2's watch");
+        assert_eq!(receiver_watch_owner_for_test(), Some(gen2));
+
+        // Retiring plan2 DOES stop gen 2's watch.
+        retire_abandoned_plan(plan2);
+        assert_eq!(spy.counts(), (2, 1), "retiring owner plan2 stops the watch");
+        assert_eq!(receiver_watch_owner_for_test(), None);
+        let _ = step_mailbox(MailboxInput::Cancel);
+    }
+
+    #[test]
+    fn cancel_play_preserves_installed_sessions_watch_until_retire_stopped_playback() {
+        use crate::route::resolve_mailbox::MailboxInput;
+        use plx_os::tv::sound::{PollMock, StartMock, WatchSpyGuard, WatchStart};
+
+        let _serial = plx_base::testlock::serial();
+        reset_receiver_watch_owner_for_test();
+        let spy = WatchSpyGuard::install(StartMock::Active("external_arc"), PollMock::Unchanged);
+
+        let _ = step_mailbox(MailboxInput::BeginResolve {
+            is_preview: false,
+            resume_ns: None,
+        });
+        let gen1 = resolve_gen();
+        assert_eq!(start_receiver_watch_for_gen(gen1), WatchStart::Active("external_arc".into()));
+        let mut ps = PlaybackSession::IDLE;
+        ps.receiver_watch_gen = Some(gen1);
+
+        cancel_play(&mut ps);
+        assert_eq!(spy.counts(), (1, 0), "cancel_play keeps the installed session's watch alive");
+        assert_eq!(receiver_watch_owner_for_test(), Some(gen1));
+
+        retire_stopped_playback(&mut ps, StopKind::Visit);
+        assert_eq!(spy.counts(), (1, 1), "full playback stop releases the session's watch");
+        assert_eq!(receiver_watch_owner_for_test(), None);
     }
 }
