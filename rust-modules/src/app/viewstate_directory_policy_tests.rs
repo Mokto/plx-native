@@ -309,7 +309,7 @@ fn detail_watch_activation_dispatches_the_addressed_store_effect_in_the_press_fr
                         sid, rk, write, guid, ..
                     }))) => {
                     assert_eq!((*sid, rk.as_str(), *write, guid.as_str()),
-                        (self.sid, "movie", plx_data::viewstate::Write::Watched, "plex://movie"));
+                        (self.sid, "movie", plx_data::viewstate::Write::Watched, "plex://movie/5d776a3c96b655001fdc8ed0"));
                     self.app_effects += 1;
                 }
                 Fx::Deliver(MachineId::Store(ord), Delivery::Machine(AppMsg::Store(
@@ -318,7 +318,7 @@ fn detail_watch_activation_dispatches_the_addressed_store_effect_in_the_press_fr
                     })))) => {
                     assert_eq!(*ord, StoreId::ViewState.ord());
                     assert_eq!((*sid, rk.as_str(), *write, guid.as_str()),
-                        (self.sid, "movie", plx_data::viewstate::Write::Watched, "plex://movie"));
+                        (self.sid, "movie", plx_data::viewstate::Write::Watched, "plex://movie/5d776a3c96b655001fdc8ed0"));
                     self.store_deliveries += 1;
                 }
                 _ => {}
@@ -343,7 +343,7 @@ fn detail_watch_activation_dispatches_the_addressed_store_effect_in_the_press_fr
         rk: "movie".into(),
         kind: "movie".into(),
         watched: false,
-        guid: "plex://movie".into(),
+        guid: "plex://movie/5d776a3c96b655001fdc8ed0".into(),
         ..Default::default()
     }));
     dispatcher.frame_with(&mut rig, tick(1), Vec::new(), Vec::new(), &mut NoTap, false);
@@ -354,6 +354,7 @@ fn detail_watch_activation_dispatches_the_addressed_store_effect_in_the_press_fr
     dispatcher.frame_with(&mut rig, tick(3), script_key(Key::Right, tick(3)), Vec::new(),
         &mut NoTap, false);
     let watch = dispatcher.focus().expect("RIGHT twice reaches the watch control");
+    assert_eq!(watch.elem, 3, "the addressed input must reach Mark Watched from {play:?}");
     assert_ne!(watch.elem, play.elem);
 
     rig.stores.viewstate.borrow_mut().hold_inflight_for_test(sid, "held");
@@ -712,8 +713,8 @@ fn two_bridges_keep_their_own_captured_profile_and_labels_for_a_scrim_lift() {
     }), 41);
 
     // the lift (`Rig::lift_bar_member`) reads exactly this: the bridge's own captured chrome
-    let ar = a.retained.chrome.read(0.0);
-    let br = b.retained.chrome.read(0.0);
+    let ar = a.retained.chrome.read(0.0, 0.0);
+    let br = b.retained.chrome.read(0.0, 0.0);
     assert_eq!(ar.profile.name.to_bytes(), b"Owner A");
     assert_eq!(ar.profile.initial.to_bytes(), b"A");
     assert_eq!(ar.labels.faces, [plx_ui::widgets::TabFace::Label("Home".into()), plx_ui::widgets::TabFace::Label("Movies".into()), plx_ui::widgets::TabFace::Icon(plx_ui::icons::Icon::Search)]);

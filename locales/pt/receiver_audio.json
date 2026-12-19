@@ -1,8 +1,0 @@
-{
-  "settings.playback.receiver_audio": "Passagem de áudio para o receiver",
-  "settings.playback.receiver_audio.copy": "Só para receivers compatíveis. O núcleo DTS usa ARC ou saída óptica. HBR exige eARC e o módulo externo earc_route no webOS 6. Pare a reprodução antes de mudar a saída de áudio.",
-  "settings.playback.receiver_audio.off": "Desativado",
-  "settings.playback.receiver_audio.core": "Núcleo DTS 5.1",
-  "settings.playback.receiver_audio.hbr": "HBR por eARC",
-  "settings.playback.receiver_audio.both": "Núcleo DTS e HBR"
-}

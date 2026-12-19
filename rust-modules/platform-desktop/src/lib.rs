@@ -42,9 +42,10 @@ mod pacer;
 
 use plxnative_modules::host::{
     self, sdl_init, sdl_open, Exit, FrameProbe, FrameSeam, GlProfile, InitHooks, InitSteps, MediaBoot, OpenAsk, Placement,
-    Platform, SdlFlavor, Shell, Surface, WindowPlan,
+    Platform, SdlFlavor, SdlQuit, Shell, Surface, WindowPlan,
 };
 use plx_os::devcaps::dv::{self, DvCapability, DvProbe, ProbeSource};
+use plx_os::devcaps::edid::{self, EdidDts, EdidDtsProbe};
 use plx_os::tv::toast::{Identity, Outcome, Sent};
 use plx_os::tv::{IdentityHooks, Layout, Libraries, LegacyWebosMedia, SecureHooks, Services, StorageHooks, SystemHooks};
 use std::ffi::CStr;
@@ -73,9 +74,15 @@ static SERVICES: Services = Services {
         device_files: IdentityHooks::NONE.device_files,
         system_locale: IdentityHooks::NONE.system_locale,
         sound_output: IdentityHooks::NONE.sound_output,
+        device_id,
     },
     secure: SecureHooks::NONE,
-    system: SystemHooks { go_home, poll_home: SystemHooks::NONE.poll_home, deliver_toast },
+    system: SystemHooks {
+        go_home,
+        poll_home: SystemHooks::NONE.poll_home,
+        deliver_toast,
+        open_updater: SystemHooks::NONE.open_updater,
+    },
     storage: StorageHooks::NONE,
     layout: Layout::DERIVED,
     // One crate serves the Mac (libcurl in the dyld shared cache: `libcurl.4.dylib`) and Linux/WSLg (`.so.4`),
@@ -92,20 +99,38 @@ static SERVICES: Services = Services {
     },
 };
 
+fn device_id_from_env(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
+fn device_id() -> Option<String> {
+    device_id_from_env(std::env::var("PLX_SIM_DEVICE_ID").ok().as_deref())
+}
+
 /// The boot capability probe: a host has no configd to ask, so it answers `unknown`, from the host,
 /// unless a dev trigger forces the answer. Synchronous, with no worker: the answer needs no bus,
 /// and the app reads it only after boot.
 fn start_capability_probe() {
     let started = std::time::Instant::now();
-    if dv::publish_forced(started) {
-        return;
+    if !dv::publish_forced(started) {
+        dv::publish_logged(
+            DvProbe { capability: DvCapability::Unknown, source: ProbeSource::Host, reason: "host" },
+            started,
+            None,
+            None,
+        );
     }
-    dv::publish_logged(
-        DvProbe { capability: DvCapability::Unknown, source: ProbeSource::Host, reason: "host" },
-        started,
-        None,
-        None,
-    );
+    if !edid::publish_forced(started) {
+        edid::publish_logged(
+            EdidDtsProbe { capability: EdidDts::Unknown, source: ProbeSource::Host, reason: "host" },
+            started,
+            None,
+            None,
+        );
+    }
 }
 
 /// The root press: there is no launcher to hand a desktop window to, so the screen does not change
@@ -130,12 +155,13 @@ const SDL: InitHooks = InitHooks {
     steps: InitSteps { before: InitSteps::NONE.before, after: InitSteps::NONE.after, after_context: bind_core_profile_vao },
     flavor: SdlFlavor::Stock,
     gl: GlProfile::Core41,
+    quit: SdlQuit::App,
 };
 
 /// The window a desktop asks for: centred at whatever fits the display, sized for its pixel density once a
 /// window exists (the shell crate's `Placement::Desktop`), titled as a desktop shows it. The request is the
 /// desktop's own size, not a setting, so the stored Interface resolution is not read and there is no retry.
-const WINDOW: WindowPlan = WindowPlan { title: c"PlxNative", placement: Placement::Desktop };
+const WINDOW: WindowPlan = WindowPlan { title: c"Plyn", placement: Placement::Desktop };
 
 /// Bind the one vertex array object a desktop core profile requires.
 ///
@@ -272,6 +298,88 @@ pub fn run(pms_host: &CStr, pms_port: u16) -> c_int {
     host::run(&PLATFORM, pms_host, pms_port).code
 }
 
+/// Boot the desktop application with an external [`host::ProductExtension`].
+pub fn run_with_extension(
+    pms_host: &CStr,
+    pms_port: u16,
+    ext: Box<dyn host::ProductExtension>,
+) -> c_int {
+    host::run_with_extension(&PLATFORM, pms_host, pms_port, ext).code
+}
+
+/// Reset the simulator's event log safely through [`plx_base::eventlog::open_log_append`],
+/// preserving existing permission bounds while rejecting symlinks, non-regular files,
+/// hard links, and files owned by another user before truncating and writing `banner`.
+pub fn reset_event_log(path: &std::path::Path, banner: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = plx_base::eventlog::open_log_append(path)?;
+    file.set_len(0)?;
+    file.write_all(banner.as_bytes())
+}
+
+#[cfg(test)]
+mod reset_event_log_tests {
+    use super::reset_event_log;
+
+    struct ScratchDir(std::path::PathBuf);
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reset_event_log_caps_modes_and_refuses_symlinks_and_hard_links() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+        let base = std::env::temp_dir().join(format!("plx-reset-eventlog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir(&base).unwrap();
+        let _cleanup = ScratchDir(base.clone());
+        let banner = "sim: banner\n";
+
+        // 1. Fresh create gets mode 0640 and writes the banner.
+        let fresh = base.join("fresh.log");
+        reset_event_log(&fresh, banner).unwrap();
+        assert_eq!(std::fs::read_to_string(&fresh).unwrap(), banner);
+        assert_eq!(std::fs::metadata(&fresh).unwrap().mode() & 0o7777, 0o640);
+
+        // 2. Existing 0600 file is truncated without widening permissions.
+        let private_log = base.join("existing-0600.log");
+        std::fs::write(&private_log, b"old secret\n").unwrap();
+        std::fs::set_permissions(&private_log, std::fs::Permissions::from_mode(0o600)).unwrap();
+        reset_event_log(&private_log, banner).unwrap();
+        assert_eq!(std::fs::read_to_string(&private_log).unwrap(), banner);
+        assert_eq!(std::fs::metadata(&private_log).unwrap().mode() & 0o7777, 0o600);
+
+        // 3. Existing 0664 file is truncated and tightened to 0640.
+        let permissive_log = base.join("existing-0664.log");
+        std::fs::write(&permissive_log, b"old lines\n").unwrap();
+        std::fs::set_permissions(&permissive_log, std::fs::Permissions::from_mode(0o664)).unwrap();
+        reset_event_log(&permissive_log, banner).unwrap();
+        assert_eq!(std::fs::read_to_string(&permissive_log).unwrap(), banner);
+        assert_eq!(std::fs::metadata(&permissive_log).unwrap().mode() & 0o7777, 0o640);
+
+        // 4. Symlink to a 0600 victim is refused with victim untouched.
+        let victim = base.join("victim.json");
+        std::fs::write(&victim, b"session").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let sym = base.join("symlink.log");
+        symlink(&victim, &sym).unwrap();
+        assert!(reset_event_log(&sym, banner).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"session");
+        assert_eq!(std::fs::metadata(&victim).unwrap().mode() & 0o7777, 0o600);
+
+        // 5. Hard link to a 0600 victim is refused with victim untouched.
+        let hard = base.join("hardlink.log");
+        std::fs::hard_link(&victim, &hard).unwrap();
+        assert!(reset_event_log(&hard, banner).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"session");
+        assert_eq!(std::fs::metadata(&victim).unwrap().mode() & 0o7777, 0o600);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,5 +485,21 @@ mod tests {
         assert!(!adapter.composed_backends().uri);
         #[cfg(feature = "play-feed")]
         assert!(adapter.composed_backends().feed, "the Feed is the desktop's driver");
+    }
+
+    #[test]
+    fn desktop_device_id_parses_env_and_handles_none() {
+        assert_eq!(device_id_from_env(None), None);
+        assert_eq!(device_id_from_env(Some("")), None);
+        assert_eq!(device_id_from_env(Some("   ")), None);
+        assert_eq!(
+            device_id_from_env(Some("  sim-tv-01  ")),
+            Some("sim-tv-01".to_string())
+        );
+    }
+
+    #[test]
+    fn the_desktop_platform_owns_its_sdl_quit() {
+        assert_eq!(super::SDL.quit, host::SdlQuit::App);
     }
 }

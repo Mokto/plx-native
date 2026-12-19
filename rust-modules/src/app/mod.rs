@@ -64,6 +64,172 @@ mod exit;
 // `pub`, not `pub(crate)`, because `host` re-exports them: a `pub use` cannot re-export a binding the crate
 // only sees, and `app` itself is private, so this reaches no further than `host`.
 pub use exit::{Completion, Exit, HostGate, InFlight, Release, Stopped};
+
+/// Result of admitting playback through a host [`ProductExtension`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtensionGateOutcome {
+    Allow,
+    DeferForConsent,
+    BlockOpenScreen(u32),
+}
+
+/// Input/lifecycle events translated from `ScreenEvent<AppHost>` for an [`ExtensionScreen`].
+pub enum ExtensionInput<'a> {
+    Enter,
+    Leave,
+    Key { key: plx_machine::machine::Key, edge: plx_machine::machine::Edge, now_ms: u32 },
+    PointerClick { elem: u32, now_ms: u32 },
+    Tick { now_ms: u32, dt_us: u32 },
+    FocusChanged(Option<u32>),
+    Back,
+    Text(&'a str),
+}
+
+/// Draw context handed to [`ExtensionScreen::draw`].
+pub struct ExtensionDrawArgs<'a> {
+    pub painter: &'a mut plx_ui::Painter,
+    pub measure: &'a dyn plx_machine::machine::Measure,
+    pub nav: plx_ui::screen::NavPresentation,
+    pub is_visible_pass: bool,
+    pub request_frame: &'a mut bool,
+    pub page_alpha: f32,
+    pub focused: Option<u32>,
+    pub press: plx_machine::machine::PressRead<u32>,
+    pub now_ms: u32,
+    pub out_stops: &'a mut Vec<plx_ui::screen::Stop<u32>>,
+}
+
+/// Opaque screen trait implemented by an external [`ProductExtension`] without exposing `AppHost`.
+pub trait ExtensionScreen: Send + 'static {
+    fn kind(&self) -> u32;
+    fn name(&self) -> &'static str;
+    fn state(&self) -> &dyn plx_machine::machine::LogicalState;
+    fn step(
+        &mut self,
+        input: ExtensionInput<'_>,
+        measure: &dyn plx_machine::machine::Measure,
+        out: &mut Vec<plx_screens::registry::ExtensionAction>,
+    ) -> plx_machine::machine::Handled;
+    fn groups(&self, measure: &dyn plx_machine::machine::Measure, out: &mut Vec<plx_ui::screen::GroupSpec>);
+    fn group_of(&self, elem: u32) -> Option<plx_machine::machine::GroupId>;
+    fn neighbour(
+        &self,
+        from: plx_machine::machine::FocusKey<u32>,
+        dir: plx_ui::screen::Dir,
+    ) -> plx_ui::screen::Step<u32>;
+    fn place(&self, elem: u32, at: plx_ui::screen::At) -> Option<plx_ui::screen::Placed>;
+    fn reconcile(&self, want: plx_machine::machine::FocusKey<u32>) -> plx_machine::machine::FocusKey<u32>;
+    fn seat(&self, group: plx_machine::machine::GroupId, placed: plx_ui::screen::Placed) -> plx_machine::machine::FocusKey<u32>;
+    fn a11y_ns(&self) -> &'static str { self.name() }
+    fn a11y(&self, _elem: u32) -> Option<plx_ui::a11y::A11y<'_>> { None }
+    fn a11y_elems(&self, _group: plx_machine::machine::GroupId, _out: &mut Vec<u32>) {}
+    fn a11y_find(&self, _path: &plx_ui::a11y::A11yPath) -> Option<u32> { None }
+    fn draw(&mut self, args: ExtensionDrawArgs<'_>);
+}
+
+/// Product-level host extension seam (no-op in open-source builds via [`NoProductExtension`]).
+pub trait ProductExtension: Send + 'static {
+    fn on_boot(&mut self, services: &plx_os::tv::Services);
+    fn tick(&mut self, now_ms: u32, out_actions: &mut Vec<plx_screens::registry::ExtensionAction>);
+    fn admit_play(&mut self, is_preview: bool, now_ms: u32) -> ExtensionGateOutcome;
+    fn allow_preview(&self) -> bool;
+    fn menu_row(&self) -> Option<plx_screens::registry::ExtensionMenuRow>;
+    fn mount_screen(
+        &mut self,
+        kind: u32,
+        entry: plx_machine::machine::EntryId,
+    ) -> Option<Box<dyn ExtensionScreen>>;
+    /// Whether `kind` should be presented as a modal sheet over the current page (freezing it for
+    /// frosted overlays such as `DecisionAlert`) rather than pushed as a full-screen page.
+    fn is_modal_screen(&self, _kind: u32) -> bool {
+        false
+    }
+    /// Called on the frame thread inside `FrameScope` strictly ahead of `SessionCmd::EraseLocal`
+    /// when the user confirms *Delete all local data*. Implementations MUST remain non-blocking
+    /// on the frame thread: clear in-memory state and sign any deactivation synchronously, and
+    /// dispatch blocking DB8/keymanager/file wipes onto `plx_base::storage_worker` so FIFO
+    /// ordering ahead of `SessionAdapter::begin_erase` is preserved without tripping
+    /// `assert_may_block`.
+    fn before_wipe(&mut self);
+}
+
+#[derive(Default)]
+pub struct NoProductExtension;
+
+impl ProductExtension for NoProductExtension {
+    fn on_boot(&mut self, _: &plx_os::tv::Services) {}
+    fn tick(&mut self, _: u32, _: &mut Vec<plx_screens::registry::ExtensionAction>) {}
+    fn admit_play(&mut self, _: bool, _: u32) -> ExtensionGateOutcome { ExtensionGateOutcome::Allow }
+    fn allow_preview(&self) -> bool { true }
+    fn menu_row(&self) -> Option<plx_screens::registry::ExtensionMenuRow> { None }
+    fn mount_screen(&mut self, _: u32, _: plx_machine::machine::EntryId) -> Option<Box<dyn ExtensionScreen>> { None }
+    fn before_wipe(&mut self) {}
+}
+
+/// Playback request parked while a [`ProductExtension`] screen or consent prompt settles.
+#[allow(dead_code)]
+pub(crate) enum PendingExtensionPlay {
+    Intent {
+        play: plx_screens::registry::PlayIntent,
+        resume_ns: i64,
+        ret: Option<plx_ui::screen::ReturnState<u32, plx_screens::registry::PageMemory>>,
+        hud_ms: u32,
+    },
+    CapturedCard {
+        item: plx_data::pms::PmsMovie,
+        from_start: bool,
+        version: Option<plx_plex::plex::MediaId>,
+        ret: Option<plx_ui::screen::ReturnState<u32, plx_screens::registry::PageMemory>>,
+        hud_ms: u32,
+    },
+    LoadedEpisode {
+        rk: String,
+        version: Option<plx_plex::plex::MediaId>,
+    },
+    ShowSeasonHero {
+        sid: plx_plex::plex::ServerId,
+        transient: Option<deeplink::TransientPreflight>,
+        expect: String,
+        season_index: Option<i64>,
+        hud_ms: u32,
+        offset_ns: Option<i64>,
+        play_queue_id: Option<i64>,
+        is_companion: bool,
+        stay_on_miss: bool,
+        /// The wait's version, and whether a launch link named it (`media`): a link's is held to
+        /// the item once it has loaded, as `input::menu_play_tick` holds it.
+        version: Option<plx_plex::plex::MediaId>,
+        version_from_link: bool,
+    },
+    QueueRow {
+        row: plx_plex::plex::QueueRow,
+        hud_ms: u32,
+        set_finished: bool,
+    },
+    Recovery(plx_media::player::Recovery),
+    LiveTune(plx_screens::registry::PlayIntent),
+    ResumeKeyPlay,
+}
+
+impl PendingExtensionPlay {
+    /// Server ID kept alive by this parked request (if any) so an ephemeral companion server
+    /// survives gate teardown and is retired if the request is cancelled or superseded.
+    pub(crate) fn parked_sid(&self) -> Option<plx_plex::plex::ServerId> {
+        match self {
+            Self::QueueRow { row, .. } => Some(row.sid),
+            Self::ShowSeasonHero { sid, transient: None, .. } if sid.is_set() => Some(*sid),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn retire_ephemeral(self, keep: Option<plx_plex::plex::ServerId>) {
+        if let Some(sid) = self.parked_sid() {
+            if keep != Some(sid) {
+                playback::retire_ephemeral_if_live(sid);
+            }
+        }
+    }
+}
 pub(crate) mod events;
 pub(crate) mod lifecycle;
 pub(crate) mod playback;
@@ -74,9 +240,21 @@ pub(crate) mod platform;
 mod runtime_owners;
 pub(crate) mod chrome;
 mod collections_probe;
+pub(crate) mod companion;
 pub(crate) mod content;
 pub(crate) mod deeplink;
 pub(crate) mod reread;
+pub(crate) mod theme_music;
+pub(crate) mod update_ui;
+pub(crate) mod watch_party;
+pub(crate) mod watch_party_feed;
+pub(crate) mod watch_party_follow;
+pub(crate) mod watch_party_media;
+pub(crate) mod watch_party_player;
+pub(crate) mod watch_party_seek;
+pub(crate) mod watch_party_tracker;
+pub(crate) mod watch_party_ui;
+pub(crate) mod watch_party_view;
 pub(crate) mod run;
 use self::boot::*;
 use self::events::*;
@@ -207,12 +385,15 @@ pub(crate) struct App {
     /// already finished by then). See `input::menu_play_tick`, driven every frame beside
     /// `pump_detail()` (`app/run.rs`).
     pub(crate) menu_play_await: Option<MenuPlayAwait>,
+    pub(super) companion_resolve_gen: Option<u32>,
     /// Socket replies owned by the frame loop until their command settles.
     #[cfg(feature = "devtriggers")]
     api_waiting: std::collections::VecDeque<api::InFlight>,
     /// A title another app asked to open (`deeplink`), until Home is up to hand it to
     /// `menu_play_await`.
     pub(crate) deeplink: deeplink::DeepLink,
+    /// Off-frame TLS `/identity` preflight runner and external launch queue for [`deeplink`].
+    pub(crate) deeplink_preflight: adapters::deeplink_preflight::DeeplinkPreflightDriver,
     pub(crate) prev: u32,
     /// A playback exit is owed a re-read of Home's hubs and every library's shelves. Armed by
     /// `exit_player`; spent by `playback_tick` once the stop's `stopped` POST has landed
@@ -297,6 +478,16 @@ pub(crate) struct App {
     /// the value it was given. There is no process-global copy: a missing one is a compile error, not
     /// a television that boots with no window. A host test builds an `App` with `platform::Platform::HOST_TEST`.
     platform: &'static platform::Platform,
+    /// Detail screen theme music state machine & lazy SDL2 PCM sink.
+    pub(crate) theme_music: theme_music::ThemeMusicController,
+    /// Product extension implementation (defaults to [`NoProductExtension`]).
+    pub(crate) extension: Box<dyn ProductExtension>,
+    /// Actions queued by [`ProductExtension::tick`] / [`ExtensionScreen::step`] for this drain.
+    pub(crate) pending_ext_actions: Vec<plx_screens::registry::ExtensionAction>,
+    /// Playback intent parked while an extension gate screen is open.
+    pub(crate) pending_extension_play: Option<PendingExtensionPlay>,
+    /// True once `ResumePendingPlay` started unwinding extension screens and waits for `NavStack` top to clear.
+    pub(crate) extension_resume_pending: bool,
 }
 
 impl App {
@@ -442,6 +633,10 @@ fn pre_boot_diagnostics() -> plx_telemetry::telemetry::native::Guard {
     // (issue #22's bug class; docs/plex-pass-audit.md's closing section). Same contract as
     // above: one file read, cannot fail the boot, falls back to the profile that always shipped.
     plx_os::devcaps::probe();
+    // What the television's own subtitle face (LG Display) draws, from its file's cmap: it differs by
+    // model, firmware and region, so the Style menu's "shown in Noto" note is read, never assumed.
+    // A few ms, the cmap table only; a missing file says nothing and cannot fail the boot.
+    plx_media::player::text_style::read_system_face();
     // …and, in a LAB build only, the diagnostics bridge: read `lab.json` out of the app directory
     // and start the ring's clock. After the two probes above so its first log line can be read
     // beside the firmware and codec lines it will be uploaded with; a no-op at compile time in
@@ -474,12 +669,37 @@ unsafe fn run_and_shutdown(app: &mut App) -> Exit {
     run::run(app);
     // The crash record's phase (`src/crashtrace.c`): from here a fault is in the teardown.
     plx_base::task::watchdog::set_crash_phase(plx_base::task::watchdog::CrashPhase::Shutdown);
+    plx_telemetry::telemetry::window::record(plx_telemetry::telemetry::window::Observation::step(
+        plx_telemetry::telemetry::window::Stage::Shutdown,
+        None,
+    ));
     // Quit: the last screen's visit has not been reported, and no route change will.
     run::end_route_visit(app, false);
     let bridge = app.runtime.bridge(&mut app.bridge);
     let failed = finish_recording(&mut app.rec, bridge.landgate())
         || bridge.controlled_failure().is_some();
-    app.glass.sources.borrow_mut().clear();
+    // Take ONE SDL tick snapshot before any teardown step that can wait (`theme_music.shutdown`,
+    // `watch_party_leave_for_exit`): LG's `callback_forceQuit` zeroes SDL's `ticks_started`
+    // unsynchronised during `SDL_Quit_REAL`, so after this point teardown advances ticks from
+    // `plx_base::clock::vclock_ms` and sleeps with `std::thread::sleep`.
+    let base_tick = clock::now();
+    let base_vclock = plx_base::clock::vclock_ms();
+    let exit_ms = || base_tick.wrapping_add(plx_base::clock::vclock_ms().wrapping_sub(base_vclock));
+    // `app.glass.sources` is intentionally not cleared at exit: `App` is leaked (`app/exit.rs`),
+    // desktop's `SDL_Quit` / Tizen's EGL destroy / webOS's process end release the GL context's
+    // objects, and touching GL during teardown on webOS would overlap LG's `callback_forceQuit`.
+    // On `SdlQuit::FirmwareOnClose` (LG webOS), leave theme-music audio teardown to process exit:
+    // even `stop_immediate()` would wake the audio worker to call `SDL_CloseAudioDevice` /
+    // `SDL_QuitSubSystem(AUDIO)`, which can race LG's 1000 ms `callback_forceQuit` `SDL_Quit`.
+    if app.platform.shell.sdl().quit == plx_shell_sdl::SdlQuit::App {
+        app.theme_music.shutdown();
+    }
+    app.runtime.bridge(&mut app.bridge).watch_party_leave_for_exit(exit_ms, || {
+        std::thread::sleep(std::time::Duration::from_millis(
+            u64::from(plx_machine::motion::report::IDLE_POLL_MS),
+        ));
+    });
+    app.runtime.bridge(&mut app.bridge).companion_shutdown(exit_ms());
     let release = run::shutdown(&mut app.player.session, &mut app.adapters.player, &*app.surface);
     // The crash-channel guard is the one `Drop` that persists something (it closes the capture
     // backend and removes its database), so it runs here explicitly: nothing drops the `App`.
@@ -548,6 +768,30 @@ fn enter_application(platform: &'static platform::Platform, pms_host: *const c_c
     let mut app = unsafe { boot(platform, pms_host,pms_port,main_thread,preflight) }?;
     if telemetry_guard.is_some() { app.telemetry_guard = telemetry_guard; }
     Ok(app)
+}
+
+static PENDING_EXTENSION: std::sync::Mutex<Option<Box<dyn ProductExtension>>> = std::sync::Mutex::new(None);
+
+fn install_pending_extension(ext: Box<dyn ProductExtension>) {
+    *PENDING_EXTENSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(ext);
+}
+
+pub(crate) fn take_pending_extension() -> Box<dyn ProductExtension> {
+    PENDING_EXTENSION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_else(|| Box::new(NoProductExtension))
+}
+
+pub(crate) fn run_application_with_extension(
+    platform: &'static platform::Platform,
+    pms_host: *const c_char,
+    pms_port: c_int,
+    ext: Box<dyn ProductExtension>,
+) -> Exit {
+    install_pending_extension(ext);
+    run_application(platform, pms_host, pms_port)
 }
 
 /// The ten-line public skeleton: preflight/construction, then the ordinary loop and teardown.

@@ -28,18 +28,18 @@
 //! **Zero is exact.** An unused block is all zeros: its `peak` is 0, so its alpha is exactly `0.0`
 //! (`0 * (1 - t)` for a finite `t`), and the stack of nothing is exactly `0.0` (`1 - 1*1*...`). It
 //! is folded into the ink with `mix(inka, 1.0, s)`, which for `s == 0` is `inka * 1.0 + 0.0` — the
-//! ramp's own alpha to the bit. So a screen with no shade is drawn by the very same programs as
-//! before and gets the very same pixels. And an unused block is a factor of exactly `1.0`, so the
-//! shader runs only the first [`GroundShade::live`] blocks (a uniform count; the live blocks are a
-//! prefix): the stack stops there without changing a bit of it, a ground with no shade pays one
-//! compare a vertex, a hero with three blocks pays three.
+//! ramp's own alpha to the bit. A ground with no shade uses the un-scrimmed program (zero scrim
+//! compares), while `PLX_SCRIM_BLOCKS` unrolls all six `u_scn > k.0` guards with constant `u_sc`
+//! indices to avoid Mali register spills, leaving unused tail blocks as factors of `1.0`.
 //!
 //! **Zero is also local.** A block is exactly 0 from `feather` px beyond its rounded rect on, so the
 //! shade has a SUPPORT, and [`GroundShade::reaches`] asks whether a rect meets it. The layer that
-//! paints the shade alone ([`super::draw_scrim_layer`]) pays one vertex-shaded mesh a cell whatever
-//! the cell holds; it asks first, and a cell the shade cannot reach is not drawn (it could only
-//! have blended zeros), nor are the rows of a cell's mesh above or below the part the shade reaches
-//! ([`GroundShade::reached_rows`]).
+//! paints the shade alone ([`super::draw_scrim_layer`]) asks first (including against the live
+//! source-pass cull rect), so a cell the shade cannot reach is not drawn (it could only have
+//! blended zeros), nor are the rows of a cell's strip mesh above or below the part the shade
+//! reaches ([`GroundShade::reached_rows`]). For continuous [`EdgeShade`] fields,
+//! [`GroundShade::edge_invariance`] further coarsens cells to a 4-vertex quad when constant, a
+//! `1×12` column strip when x-invariant, or a `4×12` strip grid otherwise.
 
 /// Blocks the shader's uniform array holds. A limit of the program (two `vec4`s a block), sized for
 /// the busiest hero: Detail's logo, text column, facts line, action row and credits column.
@@ -47,6 +47,26 @@ pub const MAX_BLOCKS: usize = 6;
 /// `vec4`s the blocks take in `u_sc`: `(cx, cy, hx - r, hy - r)` then `(r, 1/feather, peak, 0)`, in
 /// device pixels.
 pub const VEC4S: usize = 2 * MAX_BLOCKS;
+/// `vec4`s an [`EdgeShade`] takes in `u_sc`: side, shelf, ink, top fade, and ellipse origin/mode.
+pub const EDGE_VEC4S: usize = 5;
+
+/// `u_sc[4].z` when the edge field is a [`SideShade::Vignette`] (0 is a box, 1 an ellipse).
+pub const VIGNETTE_MODE: f32 = 2.0;
+
+/// The vignette's shape, in screen fractions (`vs_ambient.vert`'s `PLX_SCRIM_EDGE` block holds the
+/// same numbers and the same arithmetic): the bottom fade's reach up from the panel's foot, the two
+/// gains (the brightness knobs), the radial centre as a fraction of the screen's width, the radial
+/// reach as a fraction of the screen's longer side, and the two smoothstep ranges. The radial range
+/// opens at 0.30 around `(0.667 * screen.x, 0)` so bright upper-right artwork stays clear while the
+/// left copy column and bottom strip still carry legible shade.
+pub const VIGNETTE_BOTTOM_TOP: f32 = 0.25;
+pub const VIGNETTE_BOTTOM_GAIN: f32 = 0.57;
+pub const VIGNETTE_RADIAL_GAIN: f32 = 0.80;
+const VIGNETTE_CENTER_X: f32 = 0.667;
+const VIGNETTE_RADIUS: f32 = 0.85;
+const VIGNETTE_TOP_RISE: [f32; 2] = [0.0, 0.6];
+const VIGNETTE_TOP_MIX: [f32; 2] = [0.5, 1.0];
+const VIGNETTE_RADIAL_RANGE: [f32; 2] = [0.30, 0.95];
 
 /// Pixels [`ShadeBlock::reaches`] errs on the reaching side of a block's support. The shader reads
 /// `feather` as the reciprocal it was handed (one rounding) and computes the distance in `f32` at
@@ -155,7 +175,8 @@ pub enum SideShade {
     /// A separable product of a horizontal and a vertical smoothstep: `peak` left of
     /// `horizontal[0]` falling to nothing at `horizontal[1]`, nothing above `vertical[0]` rising to
     /// `peak` at `vertical[1]`. Its iso-lines run straight along both axes, so it reads as a plate
-    /// with a top edge and a right edge; Home keeps it, Detail left it (discussion #1460).
+    /// with a top edge and a right edge; the box Home carried before its vignette, and Detail left it
+    /// (discussion #1460).
     Box { horizontal: [f32; 2], vertical: [f32; 2] },
     /// **An ellipse about a corner** (`origin`, the screen's bottom-left on Detail). Exactly 0 on
     /// and outside the ellipse of semi-axes `reach` centred on `origin`, rising inward across a band
@@ -166,9 +187,62 @@ pub enum SideShade {
     /// most `1 / min(reach)` anywhere: the side shade never changes faster than
     /// `1.5 * peak / feather` per px, in any direction, and every iso-line is a curve.
     Ellipse { origin: [f32; 2], reach: [f32; 2], feather: f32 },
+    /// **The hero's bottom fade and radial vignette in one screen-space field** (the look this
+    /// branch ships): the panel darkened toward its foot over [`VIGNETTE_BOTTOM_TOP`] of the screen
+    /// and around a radial vignette centred at `(0.667 * screen.x, 0)` whose reach is
+    /// `0.85 * max(screen)` and whose weight rises toward the foot, the two composited
+    /// `1 - (1 - bottom) * (1 - radial)`. `screen` is the device panel (the field is screen-space, so
+    /// [`placed`](Self::placed) scales it with the draw), `center` and `radius` are that fraction of
+    /// it, `origin_y` is the top of the authored panel in the device frame (`placed` moves it), and
+    /// `bottom_gain` / `radial_gain` are the two brightness knobs
+    /// ([`vignette`](Self::vignette) sets them from one strength, and
+    /// [`scaled`](Self::scaled) fades them).
+    ///
+    /// **It ignores an [`EdgeShade`]'s shelf, peak and join**, and optionally composites its `top`
+    /// fade (`1 - (1 - vig) * (1 - tf)`) so Detail can blend smoothly from the rest vignette into
+    /// its trailer-preview top band without switching field modes.
+    Vignette {
+        screen: [f32; 2],
+        center: [f32; 2],
+        radius: f32,
+        bottom_top: f32,
+        bottom_gain: f32,
+        bottom_curve: f32,
+        radial_gain: f32,
+        origin_y: f32,
+    },
 }
 
 impl SideShade {
+    /// **The vignette at `strength`** (0 to 1, held there): the panel's size in device pixels and the
+    /// two gains at their shape values times it.
+    pub fn vignette(screen: [f32; 2], strength: f32) -> Self {
+        let k = strength.clamp(0.0, 1.0);
+        Self::vignette_custom(screen, VIGNETTE_BOTTOM_TOP, VIGNETTE_BOTTOM_GAIN * k, 0.0, VIGNETTE_RADIAL_GAIN * k)
+    }
+
+    /// **The vignette with explicit bottom reach, gains and curve mix** (`bottom_curve` in `0..=1`
+    /// blends the bottom fade from linear at rest to quartic during Detail's trailer preview).
+    pub fn vignette_custom(
+        screen: [f32; 2],
+        bottom_top: f32,
+        bottom_gain: f32,
+        bottom_curve: f32,
+        radial_gain: f32,
+    ) -> Self {
+        let scr = [screen[0].max(1.0), screen[1].max(1.0)];
+        SideShade::Vignette {
+            screen: scr,
+            center: [scr[0] * VIGNETTE_CENTER_X, 0.0],
+            radius: VIGNETTE_RADIUS * scr[0].max(scr[1]),
+            bottom_top: bottom_top.max(1e-4),
+            bottom_gain: bottom_gain.clamp(0.0, 1.0),
+            bottom_curve: bottom_curve.clamp(0.0, 1.0),
+            radial_gain: radial_gain.clamp(0.0, 1.0),
+            origin_y: 0.0,
+        }
+    }
+
     /// An ellipse whose feather fits inside it.
     pub fn ellipse(origin: [f32; 2], reach: [f32; 2], feather: f32) -> Self {
         debug_assert!(reach[0] > 0.0 && reach[1] > 0.0 && feather > 0.0 && feather <= reach[0].min(reach[1]),
@@ -191,6 +265,23 @@ impl SideShade {
                 let d = (ux * ux + uy * uy).sqrt();
                 smooth(((1.0 - d) * self.band()).clamp(0.0, 1.0))
             }
+            // `vs_ambient.vert`'s vignette branch, term for term.
+            SideShade::Vignette { screen, center, radius, bottom_top, bottom_gain, bottom_curve, radial_gain, origin_y } => {
+                let v = ((y - origin_y) / screen[1]).clamp(0.0, 1.0);
+                let bottom_t = ((1.0 - v) / bottom_top).clamp(0.0, 1.0);
+                let bt2 = bottom_t * bottom_t;
+                let shaped = bottom_t + (bt2 * bt2 - bottom_t) * bottom_curve;
+                let bottom = (1.0 - shaped) * bottom_gain;
+                let (dx, dy) = (x - center[0], y - center[1]);
+                let r = (dx * dx + dy * dy).sqrt() / radius;
+                let top = VIGNETTE_TOP_MIX[0]
+                    + (VIGNETTE_TOP_MIX[1] - VIGNETTE_TOP_MIX[0])
+                        * smooth(progress(v, VIGNETTE_TOP_RISE[0], VIGNETTE_TOP_RISE[1]));
+                let radial = smooth(progress(r, VIGNETTE_RADIAL_RANGE[0], VIGNETTE_RADIAL_RANGE[1]))
+                    * radial_gain
+                    * top;
+                (1.0 - (1.0 - bottom) * (1.0 - radial)).clamp(0.0, 1.0)
+            }
         }
     }
 
@@ -199,6 +290,7 @@ impl SideShade {
         match self {
             SideShade::Box { .. } => 0.0,
             SideShade::Ellipse { reach, feather, .. } => reach[0].min(reach[1]) / feather,
+            SideShade::Vignette { .. } => 0.0,
         }
     }
 
@@ -207,6 +299,26 @@ impl SideShade {
         match self {
             SideShade::Box { horizontal, vertical } => (horizontal[1], vertical[0]),
             SideShade::Ellipse { origin, reach, .. } => (origin[0] + reach[0], origin[1] - reach[1]),
+            // The vignette covers the panel, so its support is all of it.
+            SideShade::Vignette { .. } => (f32::INFINITY, f32::NEG_INFINITY),
+        }
+    }
+
+    /// The side's gains times `k`: the vignette's two knobs, and nothing for the box and the ellipse
+    /// (their strength is [`EdgeShade`]'s `peak`).
+    fn scaled(self, k: f32) -> Self {
+        match self {
+            SideShade::Vignette { screen, center, radius, bottom_top, bottom_gain, bottom_curve, radial_gain, origin_y } => SideShade::Vignette {
+                screen,
+                center,
+                radius,
+                bottom_top,
+                bottom_gain: bottom_gain * k,
+                bottom_curve,
+                radial_gain: radial_gain * k,
+                origin_y,
+            },
+            other => other,
         }
     }
 
@@ -221,6 +333,16 @@ impl SideShade {
                 reach: reach.map(|a| a * s),
                 feather: feather * s,
             },
+            SideShade::Vignette { screen, center, radius, bottom_top, bottom_gain, bottom_curve, radial_gain, origin_y } => SideShade::Vignette {
+                screen: screen.map(|a| a * s),
+                center: [center[0] * s + ox, center[1] * s + oy],
+                radius: radius * s,
+                bottom_top,
+                bottom_gain,
+                bottom_curve,
+                radial_gain,
+                origin_y: origin_y * s + oy,
+            },
         }
     }
 
@@ -233,6 +355,8 @@ impl SideShade {
             SideShade::Ellipse { origin, reach, .. } => {
                 ([1.0 / reach[0], 1.0 / reach[1], self.band(), 0.0], [origin[0], origin[1], 1.0, 0.0])
             }
+            // The vignette packs all five vectors itself, in `GroundShade::uniforms`.
+            SideShade::Vignette { .. } => ([0.0; 4], [0.0, 0.0, VIGNETTE_MODE, 0.0]),
         }
     }
 }
@@ -256,9 +380,44 @@ impl EdgeShade {
         Self { side, top, shelf, peak, join }
     }
 
+    /// **The screen-space vignette at `strength`**: a whole field of its own, not joined with a shelf
+    /// or a top fade ([`SideShade::Vignette`]).
+    pub fn vignette(screen: [f32; 2], strength: f32) -> Self {
+        Self { side: SideShade::vignette(screen, strength), top: None, shelf: [(0.0, 0.0); 3], peak: 0.0, join: 0.0 }
+    }
+
+    /// **A screen-space vignette with custom bottom reach/gains/curve and an optional top fade**,
+    /// used by Detail to transition continuously from the rest vignette into its trailer preview.
+    pub fn vignette_custom(
+        screen: [f32; 2],
+        bottom_top: f32,
+        bottom_gain: f32,
+        bottom_curve: f32,
+        radial_gain: f32,
+        top: Option<([f32; 2], f32)>,
+    ) -> Self {
+        Self {
+            side: SideShade::vignette_custom(screen, bottom_top, bottom_gain, bottom_curve, radial_gain),
+            top,
+            shelf: [(0.0, 0.0); 3],
+            peak: 0.0,
+            join: 0.0,
+        }
+    }
+
     fn at(self, x: f32, y: f32) -> f32 {
         let progress = |v: f32, lo: f32, hi: f32| ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
         let smooth = |t: f32| t * t * (3.0 - 2.0 * t);
+        if matches!(self.side, SideShade::Vignette { .. }) {
+            let vig = self.side.at(x, y);
+            return match self.top {
+                Some(([start, end], peak)) if peak > 0.0 => {
+                    let tf = peak * (1.0 - smooth(progress(y, start, end)));
+                    (1.0 - (1.0 - vig) * (1.0 - tf)).clamp(0.0, 1.0)
+                }
+                _ => vig,
+            };
+        }
         let side = self.peak * self.side.at(x, y);
         let upper = side + self.top.map_or(0.0, |([start, end], peak)| {
             peak * (1.0 - smooth(progress(y, start, end)))
@@ -279,7 +438,8 @@ impl EdgeShade {
             top: self.top.map(|(bounds, peak)| (bounds, peak * k)),
             peak: self.peak * k,
             join: self.join * k,
-            ..self
+            // The vignette's strength is its own two gains; `peak` and `join` stay 0 for it.
+            side: self.side.scaled(k),
         }
     }
 
@@ -310,8 +470,20 @@ impl GroundShade {
         Self { edge: Some(edge), ..Self::NONE }
     }
 
-    /// The shader's mode/count uniform. The edge field has its own layout, `u_sc[0..=4]`, with `u_sc[4].z` the side mode
-    /// (0 the box, 1 the ellipse, whose corner is `u_sc[4].xy`).
+    /// True when this shade carries neither an edge field nor any live block (`NONE`, or scaled to 0).
+    pub fn is_none(&self) -> bool {
+        self.edge.is_none() && self.live() == 0
+    }
+
+    /// True when this shade is a continuous [`EdgeShade`] rather than a stack of blocks.
+    pub fn is_edge(&self) -> bool {
+        self.edge.is_some()
+    }
+
+    /// The shader's mode/count (`-1.0` for an edge field, else `live() as f32` for `u_scn` on the
+    /// blocks variants). The edge field has its own layout, `u_sc[0..=4]`, with `u_sc[4].z` the side
+    /// mode (0 the box, 1 the ellipse, whose corner is `u_sc[4].xy`; 2 the vignette, whose vertical
+    /// origin is `u_sc[2].z`).
     pub fn shader_count(&self) -> f32 {
         if self.edge.is_some() { -1.0 } else { self.live() as f32 }
     }
@@ -354,6 +526,90 @@ impl GroundShade {
         1.0 - self.blocks.iter().fold(1.0, |keep, b| keep * (1.0 - b.at(x, y)))
     }
 
+    /// Whether an [`EdgeShade`] field is independent of `x` (`x_invariant`) and/or `y`
+    /// (`y_invariant`) across `rect = [x, y, w, h]`. Returns `(false, false)` for non-edge or
+    /// empty (`None`) shades and non-finite inputs, and `(true, true)` for finite empty rects.
+    pub fn edge_invariance(&self, rect: [f32; 4]) -> (bool, bool) {
+        let Some(edge) = self.edge else {
+            return (false, false);
+        };
+        if !rect.iter().all(|v| v.is_finite()) || !edge.peak.is_finite() || !edge.join.is_finite() {
+            return (false, false);
+        }
+        let [x, y, w, h] = rect;
+        if w <= 0.0 || h <= 0.0 {
+            return (true, true);
+        }
+        let side_valid = match edge.side {
+            SideShade::Box { horizontal: [left, right], vertical: [start, full] } => {
+                left.is_finite() && right.is_finite() && start.is_finite() && full.is_finite()
+            }
+            SideShade::Ellipse { origin: [ox, oy], reach: [rx, ry], feather } => {
+                ox.is_finite()
+                    && oy.is_finite()
+                    && rx.is_finite()
+                    && ry.is_finite()
+                    && feather.is_finite()
+                    && rx > 0.0
+                    && ry > 0.0
+            }
+            // The vignette varies in both axes over the panel, everywhere.
+            SideShade::Vignette { .. } => false,
+        };
+        if !side_valid {
+            return (false, false);
+        }
+        let side_zero = edge.peak <= 0.0
+            || match edge.side {
+                SideShade::Box { horizontal: [_, right], vertical: [start, _] } => {
+                    x >= right || y + h <= start
+                }
+                SideShade::Ellipse { origin: [ox, oy], reach: [rx, ry], .. } => {
+                    let dx = (x - ox).max(ox - (x + w)).max(0.0) / rx;
+                    let dy = (y - oy).max(oy - (y + h)).max(0.0) / ry;
+                    dx * dx + dy * dy >= 1.0
+                }
+                SideShade::Vignette { .. } => false,
+            };
+        let side_flat = edge.peak > 0.0
+            && match edge.side {
+                SideShade::Box { horizontal: [left, _], vertical: [_, full] } => {
+                    x + w <= left && y >= full
+                }
+                SideShade::Ellipse { origin: [ox, oy], reach: [rx, ry], feather } => {
+                    let dx = (x - ox).abs().max((x + w - ox).abs()) / rx;
+                    let dy = (oy - y).abs().max((oy - (y + h)).abs()) / ry;
+                    let inner = 1.0 - feather / rx.min(ry);
+                    inner > 0.0 && (dx * dx + dy * dy).sqrt() <= inner
+                }
+                SideShade::Vignette { .. } => false,
+            };
+        let x_invariant = side_zero
+            || side_flat
+            || matches!(edge.side, SideShade::Box { horizontal: [left, _], .. } if x + w <= left);
+        let top_const = edge.top.is_none_or(|([start, end], peak)| {
+            start.is_finite()
+                && end.is_finite()
+                && peak.is_finite()
+                && (peak <= 0.0 || y + h <= start || y >= end)
+        });
+        let shelf_const = {
+            let [(top, a), (mid_y, b), (foot, c)] = edge.shelf;
+            top.is_finite()
+                && mid_y.is_finite()
+                && foot.is_finite()
+                && a.is_finite()
+                && b.is_finite()
+                && c.is_finite()
+                && (y + h <= top || y >= foot || (a == b && b == c))
+        };
+        let side_y_const = side_zero
+            || side_flat
+            || matches!(edge.side, SideShade::Box { vertical: [_, full], .. } if y >= full);
+        let y_invariant = top_const && shelf_const && side_y_const;
+        (x_invariant, y_invariant)
+    }
+
     /// **Can the stacked alpha be above 0 anywhere in `rect = (x, y, w, h)`?** `false` is exact: the
     /// field is `0.0` at every point of the rect ([`ShadeBlock::reaches`], any block). This is the
     /// SUPPORT of the shade asked cell by cell: a draw that would only paint zeros (a mesh cell of the
@@ -361,6 +617,13 @@ impl GroundShade {
     /// reaches nowhere.
     pub fn reaches(&self, rect: [f32; 4]) -> bool {
         if let Some(edge) = self.edge {
+            if let SideShade::Vignette { bottom_gain, radial_gain, .. } = edge.side {
+                // The panel-wide field: it can be above 0 anywhere its gains or top fade are, and
+                // a shade faded to nothing is not reached anywhere.
+                return bottom_gain > 0.0
+                    || radial_gain > 0.0
+                    || edge.top.is_some_and(|([_, end], peak)| peak > 0.0 && rect[1] < end);
+            }
             let [x, y, _, h] = rect;
             return y + h > edge.shelf[0].0
                 || (edge.peak > 0.0 && { let (right, top) = edge.side.support(); x < right && y + h > top })
@@ -371,10 +634,12 @@ impl GroundShade {
 
     /// **The rows of a mesh over `rect` the shade can reach**: `rect` cut into `rows` equal horizontal
     /// strips, from the first strip [`reaches`](Self::reaches) to the last (`None`: none does, and the
-    /// rect is not reached). A mesh stored row by row ([`super::field_mesh`]) can then be drawn from
-    /// its first reached row through its last, one call, and the rows left out are the ones whose every
-    /// vertex is alpha 0: the picture is the whole mesh's to the bit. Rows between the two are kept
-    /// even when unreached (a single call, not one per run).
+    /// rect is not reached). The runtime row-by-row `GL_TRIANGLE_STRIP` meshes
+    /// ([`super::strip_grid_mesh`] and [`super::strip_col_mesh`]; [`super::field_mesh`] is retained
+    /// under `test`/`test-support` as the `16×16` reference) can then be drawn from the first reached
+    /// row through the last in one call, and the rows left out are the ones whose every vertex is
+    /// alpha 0: the picture is the whole mesh's to the bit. Rows between the two are kept even when
+    /// unreached (a single call, not one per run).
     pub fn reached_rows(&self, rect: [f32; 4], rows: usize) -> Option<std::ops::Range<usize>> {
         let [x, y, w, h] = rect;
         // both edges from the rect and the row index, as the shader's `a_pos.y * u_rect.w` places them
@@ -410,6 +675,15 @@ impl GroundShade {
     pub fn uniforms(&self) -> [[f32; 4]; VEC4S] {
         let mut u = [[0.0; 4]; VEC4S];
         if let Some(edge) = self.edge {
+            if let SideShade::Vignette { screen, center, radius, bottom_top, bottom_gain, bottom_curve, radial_gain, origin_y } = edge.side {
+                let (top_start, top_end, top_peak) = edge.top.map_or((0.0, 0.0, 0.0), |([s, e], p)| (s, e, p));
+                u[0] = [screen[0], screen[1], bottom_top, bottom_gain];
+                u[1] = [center[0], center[1], radius, radial_gain];
+                u[2] = [VIGNETTE_RADIAL_RANGE[0], VIGNETTE_RADIAL_RANGE[1], origin_y, bottom_curve];
+                u[3] = [VIGNETTE_TOP_MIX[0], VIGNETTE_TOP_MIX[1], VIGNETTE_TOP_RISE[0], VIGNETTE_TOP_RISE[1]];
+                u[4] = [top_start, top_end, VIGNETTE_MODE, top_peak];
+                return u;
+            }
             let [(top, a), (mid, b), (foot, c)] = edge.shelf;
             let (side, corner) = edge.side.uniforms();
             u[0] = side;
@@ -431,12 +705,14 @@ impl GroundShade {
 
 #[cfg(any(test, feature = "test-support"))]
 impl GroundShade {
-    /// **The vertex shader's field over the REAL mesh**, for a test: each vertex of
+    /// **The vertex shader's field over the `16×16` reference mesh** ([`super::field_mesh`], used by
+    /// block-scrim cells; [`EdgeShade`] cells use adaptive `4×12`, `4×4`, `1×12`, or `Quad`
+    /// `GL_TRIANGLE_STRIP` meshes verified in `gfx.rs`), for a test: each vertex of
     /// [`super::field_mesh`] carries the closed form [`at`](Self::at) and the rasterizer
     /// interpolates linearly inside a triangle. Returns the worst `|mesh - closed form|` over
     /// `rect` drawn as `cols x rows` separate mesh draws, sampled at 15 points inside every
-    /// triangle. This is what bounds how far the painted field can stand from the field the
-    /// legibility contract is graded on.
+    /// triangle. This is what bounds how far the painted block-scrim field can stand from the field
+    /// the legibility contract is graded on.
     pub fn mesh_error(&self, rect: [f32; 4], cols: usize, rows: usize) -> f32 {
         let mesh = super::field_mesh();
         let [rx, ry, rw, rh] = rect;
@@ -463,10 +739,12 @@ impl GroundShade {
         worst
     }
 
-    /// **The field the rasterizer paints at the authored point `(x, y)`** when `rect` is drawn as
-    /// `cols x rows` mesh draws: the closed form at the three vertices of the mesh triangle the
-    /// point is in, interpolated linearly (the triangles are [`super::field_mesh`]'s: a square's
-    /// lower-left half, then its upper-right half). What a screen's content actually stands on.
+    /// **The field the rasterizer paints at the authored point `(x, y)`** on the `16×16` reference
+    /// mesh ([`super::field_mesh`], used by block-scrim cells; [`EdgeShade`] cells use adaptive
+    /// `4×12`, `4×4`, `1×12`, or `Quad` meshes) when `rect` is drawn as `cols x rows` mesh draws: the
+    /// closed form at the three vertices of the mesh triangle the point is in, interpolated linearly
+    /// (the triangles are [`super::field_mesh`]'s: a square's lower-left half, then its upper-right
+    /// half). What a block-scrim screen's content actually stands on.
     pub fn painted_at(&self, rect: [f32; 4], cols: usize, rows: usize, x: f32, y: f32) -> f32 {
         let [rx, ry, rw, rh] = rect;
         let (cw, ch) = (rw / cols as f32, rh / rows as f32);
@@ -901,5 +1179,227 @@ mod tests {
         let one = s.mesh_error(panel, 1, 1);
         let four = s.mesh_error(panel, 4, 4);
         assert!(one > 0.0 && four < one, "{one} -> {four}");
+    }
+
+    #[test]
+    fn ground_shade_predicates_and_unrolled_blocks_match_at() {
+        assert_eq!(EDGE_VEC4S, 5);
+        assert!(GroundShade::NONE.is_none());
+        assert!(!GroundShade::NONE.is_edge());
+        assert!(GroundShade::from_blocks(&[ShadeBlock::NONE]).is_none());
+        assert!(!GroundShade::from_blocks(&[ShadeBlock::NONE]).is_edge());
+        assert!(sample().scaled(0.0).is_none());
+        assert!(!sample().scaled(0.0).is_edge());
+        assert!(!sample().is_none());
+        assert!(!sample().is_edge());
+
+        let edge = GroundShade::from_edge(EdgeShade::new(
+            SideShade::ellipse([0.0, 1080.0], [960.0, 970.0], 300.0),
+            Some(([20.0, 260.0], 0.32)),
+            [(768.0, 0.0), (886.0, 0.25), (1012.0, 0.93)],
+            0.59,
+            0.10,
+        ));
+        assert!(edge.is_edge());
+        assert!(!edge.is_none());
+        assert!(edge.scaled(0.0).is_none());
+        assert!(!edge.scaled(0.0).is_edge());
+
+        let unrolled_alpha = |s: &GroundShade, px: [f32; 2]| {
+            let u = s.uniforms();
+            let n = s.shader_count();
+            let shade_block = |f: [f32; 4], sh: [f32; 4]| {
+                let (dx, dy) = (
+                    ((px[0] - f[0]).abs() - f[2]).max(0.0),
+                    ((px[1] - f[1]).abs() - f[3]).max(0.0),
+                );
+                let t = (((dx * dx + dy * dy).sqrt() - sh[0]) * sh[1]).clamp(0.0, 1.0);
+                sh[2] * (1.0 - t * t * (3.0 - 2.0 * t))
+            };
+            let mut keep = 1.0f32;
+            if n > 0.0 { keep *= 1.0 - shade_block(u[0], u[1]); }
+            if n > 1.0 { keep *= 1.0 - shade_block(u[2], u[3]); }
+            if n > 2.0 { keep *= 1.0 - shade_block(u[4], u[5]); }
+            if n > 3.0 { keep *= 1.0 - shade_block(u[6], u[7]); }
+            if n > 4.0 { keep *= 1.0 - shade_block(u[8], u[9]); }
+            if n > 5.0 { keep *= 1.0 - shade_block(u[10], u[11]); }
+            1.0 - keep
+        };
+
+        let six = GroundShade::from_blocks(&[
+            ShadeBlock::new([100.0, 120.0, 240.0, 80.0], 18.0, 90.0, 0.4),
+            ShadeBlock::new([350.0, 220.0, 300.0, 90.0], 20.0, 100.0, 0.3),
+            ShadeBlock::new([650.0, 320.0, 280.0, 70.0], 16.0, 80.0, 0.35),
+            ShadeBlock::new([950.0, 420.0, 260.0, 85.0], 24.0, 110.0, 0.25),
+            ShadeBlock::new([1250.0, 520.0, 220.0, 95.0], 22.0, 120.0, 0.45),
+            ShadeBlock::new([1550.0, 620.0, 210.0, 100.0], 28.0, 130.0, 0.5),
+        ]);
+        let mut cases = shades();
+        cases.push(six);
+        cases.push(GroundShade::NONE);
+        for (k, s) in cases.into_iter().enumerate() {
+            for strength in [1.0f32, 0.37, 0.0] {
+                let s = s.scaled(strength);
+                for iy in 0..=27 {
+                    for ix in 0..=48 {
+                        let (x, y) = (-60.0 + ix as f32 * 41.3, -40.0 + iy as f32 * 43.7);
+                        assert_eq!(
+                            unrolled_alpha(&s, [x, y]).to_bits(),
+                            s.at(x, y).to_bits(),
+                            "shade {k} x{strength} at ({x},{y})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// **The vignette is one field, and its two gains are the only brightness knob**: a fade halves
+    /// them (`scaled`), a painter's translate moves it with the draw (`placed`), and the upload
+    /// carries its parameters and its mode, so the screen and the GPU evaluate one function.
+    #[test]
+    fn the_vignette_scales_its_gains_moves_with_the_draw_and_packs_its_mode() {
+        let v = GroundShade::from_edge(EdgeShade::vignette([1920.0, 1080.0], 1.0));
+        assert_eq!(v.shader_count(), -1.0, "an edge field");
+        assert!(v.is_edge() && !v.is_none());
+        let u = v.uniforms();
+        assert_eq!(u[4], [0.0, 0.0, VIGNETTE_MODE, 0.0], "the mode dispatch");
+        assert_eq!((u[0][0], u[0][1], u[0][2]), (1920.0, 1080.0, VIGNETTE_BOTTOM_TOP));
+        assert_eq!((u[1][0], u[1][1], u[1][2]), (1920.0 * VIGNETTE_CENTER_X, 0.0, 0.85 * 1920.0));
+        assert_eq!((u[0][3], u[1][3]), (VIGNETTE_BOTTOM_GAIN, VIGNETTE_RADIAL_GAIN));
+        assert_eq!(u[2][2], 0.0, "the authored panel's top is the device panel's top");
+
+        // A fade halves the gains, and so the field lightens everywhere it stands.
+        let half = v.scaled(0.5);
+        assert_eq!(half.uniforms()[0][3], u[0][3] * 0.5);
+        assert_eq!(half.uniforms()[1][3], u[1][3] * 0.5);
+        for (x, y) in [(96.0, 600.0), (0.0, 1012.0), (1919.0, 1079.0)] {
+            assert!(half.at(x, y) < v.at(x, y), "({x},{y})");
+        }
+        assert_eq!(v.scaled(0.0), GroundShade::NONE, "no strength, no field");
+
+        // The field moves with the draw: `p * s + o` in the device frame is the authored point, and
+        // the vertical origin (not just the centre) moves with it.
+        let (ox, oy, s) = (30.0, -40.0, 1.5);
+        let moved = v.placed(ox, oy, s);
+        assert_eq!(moved.uniforms()[2][2], oy, "the placed field's vertical origin");
+        for (x, y) in [(0.0, 0.0), (500.0, 190.0), (960.0, 540.0), (1800.0, 1040.0)] {
+            assert!((moved.at(x * s + ox, y * s + oy) - v.at(x, y)).abs() < 1e-6, "({x},{y})");
+        }
+
+        // Its support is the panel; a shade with no gains reaches nowhere.
+        assert!(v.reaches([1700.0, 0.0, 220.0, 100.0]));
+        assert!(!GroundShade::from_edge(EdgeShade::vignette([1920.0, 1080.0], 0.0)).reaches([0.0, 0.0, 1920.0, 1080.0]));
+        // It varies in both axes over the panel, and says so (the coarser meshes stay honest).
+        assert_eq!(v.edge_invariance([0.0, 0.0, 480.0, 270.0]), (false, false));
+        assert_eq!(v.edge_invariance([0.0, 0.0, 0.0, 270.0]), (true, true), "a finite empty rect");
+        assert_eq!(v.edge_invariance([f32::NAN, 0.0, 480.0, 270.0]), (false, false));
+    }
+
+    #[test]
+    fn edge_invariance_is_exact_where_it_claims_invariance() {
+        assert_eq!(GroundShade::NONE.edge_invariance([0.0, 0.0, 480.0, 270.0]), (false, false));
+        assert_eq!(sample().edge_invariance([0.0, 0.0, 480.0, 270.0]), (false, false));
+
+        let home = GroundShade::from_edge(EdgeShade::new(
+            SideShade::Box { horizontal: [850.0, 1650.0], vertical: [110.0, 405.0] },
+            None,
+            [(768.0, 0.0), (886.0, 0.25), (1012.0, 0.93)],
+            0.59,
+            0.10,
+        ));
+        let detail_rest = GroundShade::from_edge(EdgeShade::new(
+            SideShade::ellipse([0.0, 1080.0], [2200.0, 960.0], 380.0),
+            None,
+            [(400.0, 0.0), (650.0, 0.66), (1080.0, 0.86)],
+            0.65,
+            0.10,
+        ));
+        let detail_mid = GroundShade::from_edge(EdgeShade::new(
+            SideShade::ellipse([0.0, 1080.0], [2200.0, 1090.0], 380.0),
+            Some(([20.0, 245.0], 0.45 * 1.35 * 0.5)),
+            [(460.0, 0.0), (640.0, 0.66), (1080.0, 0.86)],
+            0.65 * 0.5,
+            0.10,
+        ));
+
+        assert_eq!(home.edge_invariance([0.0, 0.0, 0.0, 100.0]), (true, true));
+        assert_eq!(home.edge_invariance([0.0, 0.0, 100.0, -1.0]), (true, true));
+        assert_eq!(home.edge_invariance([f32::NAN, 0.0, 100.0, 100.0]), (false, false));
+        assert_eq!(detail_rest.edge_invariance([0.0, f32::NAN, 100.0, 100.0]), (false, false));
+
+        let mut test_rects = Vec::new();
+        for cj in 0..4 {
+            for ci in 0..4 {
+                test_rects.push([ci as f32 * 480.0, cj as f32 * 270.0, 480.0, 270.0]);
+            }
+        }
+        // Targeted sub-rects hitting constant/flat/zero/y-invariant regions on Home and Detail.
+        test_rects.extend_from_slice(&[
+            [0.0, 0.0, 480.0, 100.0],     // above Home side & shelf
+            [1700.0, 0.0, 220.0, 270.0],  // right of Home side, above shelf
+            [0.0, 420.0, 480.0, 200.0],   // inside Home side_flat, above shelf
+            [900.0, 420.0, 480.0, 200.0], // Home side_y_const, varies in x only
+            [0.0, 800.0, 200.0, 200.0],   // inside Detail ellipse plateau
+            [1500.0, 0.0, 420.0, 200.0],  // outside Detail rest ellipse, above shelf
+            [1750.0, 250.0, 170.0, 100.0], // outside Detail mid ellipse, between top fade and shelf
+            [0.0, 1020.0, 480.0, 60.0],   // below Home shelf foot, inside side_flat
+        ]);
+
+        for (label, s) in [("home", home), ("detail_rest", detail_rest), ("detail_mid", detail_mid)] {
+            let (mut saw_x, mut saw_y, mut saw_both, mut saw_none) = (false, false, false, false);
+            for &[rx, ry, rw, rh] in &test_rects {
+                let (x_inv, y_inv) = s.edge_invariance([rx, ry, rw, rh]);
+                saw_x |= x_inv;
+                saw_y |= y_inv;
+                saw_both |= x_inv && y_inv;
+                saw_none |= !x_inv && !y_inv;
+                let base = s.at(rx, ry);
+                if x_inv {
+                    for iy in 0..=12 {
+                        let y = ry + rh * iy as f32 / 12.0;
+                        let ref_v = s.at(rx, y);
+                        for ix in 1..=12 {
+                            let x = rx + rw * ix as f32 / 12.0;
+                            let v = s.at(x, y);
+                            assert!(
+                                (v - ref_v).abs() <= 1e-5,
+                                "{label} rect [{rx},{ry},{rw},{rh}] claimed x_inv: at ({x},{y})={v} vs ({rx},{y})={ref_v}"
+                            );
+                        }
+                    }
+                }
+                if y_inv {
+                    for ix in 0..=12 {
+                        let x = rx + rw * ix as f32 / 12.0;
+                        let ref_v = s.at(x, ry);
+                        for iy in 1..=12 {
+                            let y = ry + rh * iy as f32 / 12.0;
+                            let v = s.at(x, y);
+                            assert!(
+                                (v - ref_v).abs() <= 1e-5,
+                                "{label} rect [{rx},{ry},{rw},{rh}] claimed y_inv: at ({x},{y})={v} vs ({x},{ry})={ref_v}"
+                            );
+                        }
+                    }
+                }
+                if x_inv && y_inv {
+                    for iy in 0..=12 {
+                        for ix in 0..=12 {
+                            let (x, y) = (rx + rw * ix as f32 / 12.0, ry + rh * iy as f32 / 12.0);
+                            let v = s.at(x, y);
+                            assert!(
+                                (v - base).abs() <= 1e-5,
+                                "{label} rect [{rx},{ry},{rw},{rh}] claimed (true,true): at ({x},{y})={v} vs base={base}"
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(
+                saw_x && saw_y && saw_both && saw_none,
+                "{label}: non-vacuity failed: x={saw_x} y={saw_y} both={saw_both} none={saw_none}"
+            );
+        }
     }
 }

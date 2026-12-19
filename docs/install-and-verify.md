@@ -70,7 +70,7 @@ Both options install PlxNative; neither unlocks extra PlxNative features. The di
 
 **The shorter route if you only want PlxNative.**
 
-1. On your computer, open the [latest PlxNative release](https://github.com/plxnative/plx-native/releases/latest).
+1. On your computer, open the [latest PlxNative release](https://github.com/plyn-tv/plyn/releases/latest).
 2. Under **Assets**, download **`com.beb.plxnative_X.Y.Z_arm.ipk`**. `X.Y.Z` is the release's version number. The `.ipk` is the TV app, not something to open on your computer; the manifest and source archives are not installers.
 3. For a manual download, [check the package against the release checksum](#verifying-the-package) before installing it.
 4. In Dev Manager, select your TV, open **Apps**, and click **Install**. Choose the downloaded `.ipk`.
@@ -126,7 +126,7 @@ See [LG's session guidance](https://webostv.developer.lge.com/develop/getting-st
 
 **PlxNative opens but your libraries are missing:** make sure you signed in to a Plex account with access to a server and that the server is reachable. PlxNative does not include a media library or set up Plex Media Server for you.
 
-For more connection help, see [webOSbrew's troubleshooting guide](https://www.webosbrew.org/devmode/#troubleshooting). To [report a PlxNative problem](https://github.com/plxnative/plx-native/issues/new/choose), include your TV model, webOS version, PlxNative version, installation method, and the exact error. Do not post passwords, Passphrase, Plex tokens, or screenshots containing them. For a how-do-I question about setup, ask in [Discussions > Q&A](https://github.com/plxnative/plx-native/discussions/categories/q-a); bugs go to the issue form.
+For more connection help, see [webOSbrew's troubleshooting guide](https://www.webosbrew.org/devmode/#troubleshooting). To [report a PlxNative problem](https://github.com/plyn-tv/plyn/issues/new/choose), include your TV model, webOS version, PlxNative version, installation method, and the exact error. Do not post passwords, Passphrase, Plex tokens, or screenshots containing them. For a how-do-I question about setup, ask in [Discussions > Q&A](https://github.com/plyn-tv/plyn/discussions/categories/q-a); bugs go to the issue form.
 
 If PlxNative itself is installed and opens but something inside it doesn't work — sign-in, playback, or anything else — see [Troubleshooting](troubleshooting.md).
 
@@ -138,7 +138,7 @@ The installation walkthrough ends above. The sections below are a technical refe
 
 The app runs in LG's normal sandbox: an unprivileged uid, chrooted, under the stock jail profile. `appinfo.json` declares two ACGs, `database.operation` and `securitykey.operation` — both are the storage helper's, for the local DB8 keystore and the platform key manager it uses to keep your sign-in off plain disk; neither reaches the network or anything outside this app's own data.
 
-Per-release facts — the hash, sizes, payload, and what was tested on which set — are in that version's [technical audit](https://github.com/plxnative/plx-native/tree/main/docs/release-audits).
+Per-release facts — the hash, sizes, payload, and what was tested on which set — are in that version's [technical audit](https://github.com/plyn-tv/plyn/tree/main/docs/release-audits).
 
 ### Which file to download
 
@@ -182,9 +182,9 @@ This section is invariant across releases. Where a release changes one of these 
 
 ### What it writes
 
-Both entries below are restricted to the app, but not at the same mode. The three logs are mode `0640` — owner read/write, the app's own group read, nothing for anyone else — so that on a television that is not rooted, Dev Manager should be able to fetch them and you can attach them to a bug report. The signed-in session is mode `0600`, owner only.
+Both entries below are restricted to the app, but not at the same mode. The three logs are created at mode `0640` (existing files are never widened) — owner read/write, the app's own group read, nothing for anyone else — so that on a television that is not rooted, Dev Manager should be able to fetch them and you can attach them to a bug report. The signed-in session is mode `0600`, owner only.
 
-- `/tmp/plxnative-events.log`, `/tmp/plxnative-stderr.log` and `/tmp/plxnative-crash.log` (mode `0640`) — the first two are truncated each launch, while the crash log is append-only so it survives a restart. Because the mode includes group read, another app installed on the same television that runs in PlxNative's group can read these three files too; the event log is scrubbed as described next, and so is the panic text the app appends to the crash log, but the crash tracer's own records (a faulting address, registers, one memory-map line) and the stderr log (whatever aborts and the television's own libraries print) are not. Every event-log line is scrubbed **before it is written**: tokens, header and query credentials, hostnames (including `plex.direct` names that encode your LAN address), bare addresses, Plex GUIDs, search queries, and your server and profile names are rewritten. Media titles, search terms, and subtitle text are never written at all. What remains includes ratingKeys — server-local item numbers used to diagnose playback bugs. Someone with access to the same server could map one back to an item, so still think before posting a log publicly. [`PRIVACY.md`](https://github.com/plxnative/plx-native/blob/main/PRIVACY.md) is the full contract.
+- `/tmp/plxnative-events.log`, `/tmp/plxnative-stderr.log` and `/tmp/plxnative-crash.log` (created at mode `0640`; existing files keep any tighter mode) — the first two are truncated each launch, while the crash log is append-only so it survives a restart. Because the mode includes group read, another app installed on the same television that runs in PlxNative's group can read these three files too; the event log is scrubbed as described next, and so is the panic text the app appends to the crash log, but the crash tracer's own records (a faulting address, registers, one memory-map line) and the stderr log (whatever aborts and the television's own libraries print) are not. Every event-log line is scrubbed **before it is written**: tokens, header and query credentials, hostnames (including `plex.direct` names that encode your LAN address), bare addresses, Plex GUIDs, search queries, and your server and profile names are rewritten. Media titles, search terms, and subtitle text are never written at all. What remains includes ratingKeys — server-local item numbers used to diagnose playback bugs. Someone with access to the same server could map one back to an item, so still think before posting a log publicly. [`PRIVACY.md`](https://github.com/plyn-tv/plyn/blob/main/PRIVACY.md) is the full contract.
 - Your signed-in session (mode `0600`), as `<id>-auth.json` under `/media/developer` or `/media/internal` — one access token per server your account can reach. PlxNative capability-probes the documented `com.webos.service.keymanager3` service (TV 24+) and uses its AES-GCM operation when LS2 policy permits it. The older `com.palm.keymanager` AES-CFB service is deliberately not used because it cannot authenticate ciphertext. webOS TV 4.10.2 has neither usable service, so the compatible result there is an atomically replaced, app-owned mode-0600 file. A protected file is never silently downgraded during a temporary service failure. The probe is an ordinary application-service call and the fallback needs no root service or root-only HAL API; store entitlement for Key Manager is still capability-tested at runtime rather than assumed from the OS version.
 
 The app does not persist the last screen: an authenticated cold launch starts on Home. Upgrades remove the retired `<id>-lastplace.json` bookmark written by older builds.
@@ -199,15 +199,23 @@ The television's codec table at `/etc/umediaserver/device_codec_capability_confi
 
 `plex.tv` and `discover.provider.plex.tv` over TLS, and the Plex Media Servers your account can reach — your own and any shared with you — over HTTPS whenever a token is present, except the home-network exception below.
 
+While signed in with Settings → Playback → **Remote control** set to **On** (the default), the app also connects over TLS WebSocket to Plex Cloud PubSub (`wss://pubsub.plex.tv`) and polls your owned Plex Media Servers (`/player/proxy/poll`) so Plex apps can cast to and control the television. Switching **Remote control** to **Off** closes those connections.
+
+**Only when you open or join a Watch Party** (after accepting the on-screen Watch Party notice), the app connects to public [Open Watch Party](https://openwatch.party) relays listed at `https://openwatch.party/relays.json`.
+
 Stable builds refuse token-bearing plaintext HTTP, with one exception that is yours to make: when a server answers only unencrypted on your home network — every secure route to it, Plex's relay included, failed — the app asks **Connect without encryption?**: on the sign-in screen, on the Home or library read-out that reports the failure, or when you switch the server on in Settings → **Unencrypted connections**. It is offered only for a numeric private address plex.tv lists as local and on the same network as the television, never for a remote address or the relay, and never for a server set to require secure connections. The answer is remembered per server for the Plex account that gave it, so another account signing in is asked again. The permission it grants is never stored: it holds only while each fresh check of that server still reaches the same address, and it ends when you sign in or out, switch to a profile that does not use that server at that address, or bring the app back from the background — the app cannot see the television change network, so those are the points where it proves eligibility again. While it is in use the app keeps retrying HTTPS and switches back as soon as a secure route verifies, and Settings → **Unencrypted connections** turns it off at once. Developer-trigger builds may enable plaintext for a local lab and log that exception.
 
-**Only if you switch them on**, the app also reaches Sentry and PostHog in the European Union. They have separate switches, both are off by default, and both are reversible. [`PRIVACY.md`](https://github.com/plxnative/plx-native/blob/main/PRIVACY.md) describes them in full.
+**Only if you switch them on**, the app also reaches Sentry and PostHog in the European Union. They have separate switches, both are off by default, and both are reversible. [`PRIVACY.md`](https://github.com/plyn-tv/plyn/blob/main/PRIVACY.md) describes them in full.
+
+**On direct installs of stable and release-candidate builds**, the app checks for a newer release by fetching `https://plyn.tv/releases/latest.json` over HTTPS (hosted on GitHub Pages) at most once every 12 hours at launch (including before sign-in) and when returning from the background. That request carries only `User-Agent: Plyn/<version> (LG webOS TV)` — no Plex tokens, profile names, account data, or device identifiers — and Settings → **Check for updates** turns it off at any time; builds installed through the LG Content Store keep update checks off and never connect.
 
 Nothing is sent anywhere else. A build carries an endpoint only if one was compiled into it, so `strings` on the binary answers the question directly, and each release audit reports what it found there.
 
 ### What listens
 
-Nothing. A release build compiles out the whole `/tmp` trigger surface, the remote-control FIFO, and the TCP capture listener that exist in a development build. Each audit measures this on the shipped bytes rather than asserting it.
+While signed in with Settings → Playback → **Remote control** set to **On** (the default), the app runs Plex Companion listeners on the local network so Plex apps on your LAN can discover and control playback: a TCP HTTP receiver (preferred port `32500` on stable and Store installs, `32501` on debug, `32502` on nightly, falling back to an OS-assigned ephemeral port) and UDP multicast discovery (`239.0.0.250`, ports `32412` and `32414`). Switching **Remote control** to **Off** closes those sockets.
+
+No developer inbound surface ships in a release build: `RELEASE=1` compiles out the whole `/tmp` trigger surface, the remote-control FIFO, and the `:8910` TCP capture listener that exist in a development build. Each audit measures this on the shipped bytes rather than asserting it.
 
 ## Scope
 
@@ -220,7 +228,7 @@ There is deliberately nowhere on the television to type a server address — con
 
 The package contains three FFmpeg shared libraries — `libavformat-plx.so.63`, `libavcodec-plx.so.63`, and `libavutil-plx.so.61` — built from **FFmpeg 9.0**, unmodified, and licensed **LGPL-2.1-or-later**.
 
-They contain demuxers, parsers, bitstream filters, subtitle decoders, and audio decoders only: video is decoded by the television's own hardware, and so is audio except FLAC, ALAC and LPCM, and the DTS core where Force Direct Play or a refused open asks the app for it, which are decoded in the app and fed to the television as PCM, and any audio while a playback speed other than 1x is chosen, which the app decodes and time-stretches.
+They contain demuxers, parsers, bitstream filters, subtitle decoders, and audio decoders only: video is decoded by the television's own hardware, and so is audio except FLAC, ALAC and LPCM, and the DTS core where Force Direct Play or a refused open asks the app for it, which are decoded in the app and fed to the television as PCM, any audio while a playback speed other than 1x is chosen, which the app decodes and time-stretches, and when `Settings` > `System` > `Detail page autoplay` is set to `Theme music`, short Plex theme MP3s, which the app decodes with `libavcodec-plx`'s `mp3` decoder to 48 kHz stereo S16LE PCM and plays via SDL2 audio.
 
 The complete corresponding source accompanies every release, as LGPL-2.1 §6 requires and not as a courtesy: `ffmpeg-<version>.tar.xz` (the tarball `ci/dependencies.json` pins) is the pristine upstream tarball with no patches applied, and `build-ffmpeg.sh` is the complete configure invocation that produced the libraries.
 

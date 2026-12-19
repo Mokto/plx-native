@@ -182,8 +182,6 @@ pub struct OpenStream {
     pub video_codec: String,
     pub audio_codec: String,
     pub pcm_is_lossy: bool,
-    pub receiver_core: bool,
-    pub receiver_hbr: bool,
     pub audio_channels: i64,
     pub feed_payload: PayloadFacts,
     pub payload_options: PayloadOptions,
@@ -833,6 +831,7 @@ pub enum FeedCommand {
     /// a node it can take out): the Dolby Vision guard never acts again for this Engine and the held
     /// landing feeds.
     DvStandDown,
+    ViewerHoldsStartup,
 }
 
 // ---------------------------------------------------------------------------------------------

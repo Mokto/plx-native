@@ -318,7 +318,7 @@ gh run view <id> --json jobs --jq '.jobs[] | "\(.name): \(.conclusion)"'
 be `github-actions[bot]`, never a person:
 
 ```sh
-gh api repos/plxnative/plx-native/releases/tags/vX.Y.Z --jq '.assets[] | "\(.name) \(.uploader.login)"'
+gh api repos/plyn-tv/plyn/releases/tags/vX.Y.Z --jq '.assets[] | "\(.name) \(.uploader.login)"'
 ```
 
 ### 5. Verify what the public can actually download
@@ -341,11 +341,20 @@ Two things are worth reading rather than assuming:
 
 ```sh
 git -C . fetch origin main && git show origin/main:docs/release-audits/vX.Y.Z.md | head -40
-gh api repos/plxnative/plx-native/releases/tags/vX.Y.Z --jq '.assets[]|"\(.name) \(.uploader.login)"'
+gh api repos/plyn-tv/plyn/releases/tags/vX.Y.Z --jq '.assets[]|"\(.name) \(.uploader.login)"'
 ```
 
 An audit whose generated block is still the template's placeholder means the release did not go
 through `release.yml`, which is the same defect as v0.2.1 wearing different clothes.
+
+**Confirm the static update feed refreshed.** `release.yml`'s `pages` job dispatches `pages.yml`
+on `main` (`docs/update-check.md`); once `pages.yml` finishes, verify that `latest.json` shows
+the new version when this release is the highest numeric `vX.Y.Z` (or keeps the newer release
+line when cutting a maintenance-line patch):
+
+```sh
+curl -fsS https://plyn.tv/releases/latest.json
+```
 
 ### 6. Install it the way a user would
 

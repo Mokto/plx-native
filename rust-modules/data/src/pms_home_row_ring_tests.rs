@@ -50,7 +50,7 @@ fn ring_home(rows: usize, make: fn(u16, usize) -> Shelf) -> (Owner, ServerId) {
     o.state.srcs = srcs;
     remember_roster(&mut o.state, &scope);
     o.state.seen_facts = facts_key(&scope);
-    commit(&mut o.state, build);
+    commit(&mut o.state, build, None);
     (o, id)
 }
 
@@ -370,7 +370,7 @@ fn merge_held_equals_a_merge_of_the_settled_ring_across_sources_the_deck_pins_an
         src(b.raw(), "", HubState::Ready, Some(built(b.raw(), &deck[..3], shelves(b)))),
     ];
     settle_deck(&mut srcs, true);
-    let scope = BrowseScope { verdicts: &[], order: crate::pms::HomeOrder::Natural, sections_gen: 1, pins: &[(a, 5, false)], clients: Default::default() };
+    let scope = BrowseScope { verdicts: &[], order: crate::pms::HomeOrder::Natural, sections_gen: 1, pins: &[(a, 5, false)], live_tv_pinned: true, clients: Default::default() };
     let keys = |build: &HubBuild| build.0.iter().map(|m| (m.sid, m.rk.clone(), m.art.clone())).collect::<Vec<_>>();
     let rows = |build: &HubBuild| build.1.iter().map(|h| (h.title.clone(), h.hub_id.clone(), h.key.clone(),
         h.source.clone(), h.total, h.start, h.len, h.offset, h.more, h.epoch)).collect::<Vec<_>>();
@@ -402,5 +402,94 @@ fn merge_held_equals_a_merge_of_the_settled_ring_across_sources_the_deck_pins_an
     // (no reads land here, so a row released by one band stays released: only the first two bands
     // hold cards to give up, and the later ones check that a patch with nothing to do is the merge too)
     assert_eq!(&patches[..2], &[true; 2], "the first bands release rows, so each is a patch and not a no-op: {patches:?}");
+    plx_plex::plex::reset_servers_for_test();
+}
+
+/// Regression: a released shelf (its cards were given up to the row ring) must still honour the
+/// profile's library pin filter — on cold load, after unpinning, and when re-pinned — while a
+/// `ShelfLibrary::Mixed` released shelf remains visible.
+#[test]
+fn released_unpinned_shelf_is_excluded_on_cold_load_after_unpinning_and_restored_on_repinning() {
+    let _guard = plx_base::testlock::serial();
+    plx_plex::plex::reset_servers_for_test();
+    let id = plx_plex::plex::register_for_test("ring-pins", "127.0.0.1", 9, "synthetic", "cid-pins");
+
+    let make_shelf = |row: usize, sec: i64, library: ShelfLibrary, released: bool| {
+        let mut sh = pageable_shelf(id.raw(), row);
+        sh.hub_id = format!("movie.row{row}");
+        sh.key = format!("/hubs/sections/{sec}/row{row}");
+        for item in &mut sh.items { Arc::make_mut(item).sec = sec; }
+        sh.library = library;
+        if released {
+            sh.shown = sh.items.len();
+            sh.items.clear();
+            sh.positions.clear();
+        }
+        sh
+    };
+
+    // Cold load: released shelf in unpinned section 5 must be excluded, while released shelf in
+    // pinned section 1 and a released ShelfLibrary::Mixed shelf stay visible.
+    let mut mixed_released = make_shelf(3, 0, ShelfLibrary::Mixed, true);
+    mixed_released.hub_id = "home.playlists".into();
+    mixed_released.key = "/playlists/all".into();
+    let cold_shelves = vec![
+        make_shelf(0, 1, ShelfLibrary::One(1), false), // held, pinned
+        make_shelf(1, 1, ShelfLibrary::One(1), true),  // released, pinned
+        make_shelf(2, 5, ShelfLibrary::One(5), true),  // released, unpinned
+        mixed_released,                                // released, Mixed
+    ];
+    let cold_srcs = vec![src(id.raw(), "", HubState::Ready, Some(built(id.raw(), &[], cold_shelves)))];
+    let scope_unpinned = BrowseScope {
+        verdicts: &[],
+        order: crate::pms::HomeOrder::Natural,
+        sections_gen: 1,
+        pins: &[(id, 1, true), (id, 5, false)],
+        live_tv_pinned: true,
+        clients: Default::default(),
+    };
+    let cold_build = merge_with_scope(&cold_srcs, &scope_unpinned);
+    let cold_ids: Vec<&str> = cold_build.1.iter().map(|h| h.hub_id.as_str()).collect();
+    assert_eq!(
+        cold_ids,
+        vec!["movie.row0", "movie.row1", "home.playlists"],
+        "cold load must exclude released shelf from unpinned section 5 while keeping pinned and Mixed released shelves"
+    );
+
+    // Unpinning after release, then re-pinning: start with both sections pinned, release section 5's
+    // shelf via merge_held outside the band, then unpin section 5 and verify it disappears, then
+    // re-pin section 5 and verify it returns.
+    let mut mixed_row = make_shelf(20, 0, ShelfLibrary::Mixed, false);
+    mixed_row.hub_id = "home.playlists".into();
+    mixed_row.key = "/playlists/all".into();
+    let mut live_shelves: Vec<Shelf> = (0..20)
+        .map(|row| {
+            let sec = if row == 18 { 5 } else { 1 };
+            make_shelf(row, sec, ShelfLibrary::One(sec), false)
+        })
+        .collect();
+    live_shelves.push(mixed_row);
+    let mut live_srcs = vec![src(id.raw(), "", HubState::Ready, Some(built(id.raw(), &[], live_shelves)))];
+    let scope_pinned = BrowseScope {
+        verdicts: &[],
+        order: crate::pms::HomeOrder::Natural,
+        sections_gen: 1,
+        pins: &[(id, 1, true), (id, 5, true)],
+        live_tv_pinned: true,
+        clients: Default::default(),
+    };
+    let (initial, _) = merge_held(&mut live_srcs, &scope_pinned, (0, 5));
+    assert!(initial.1.iter().any(|h| h.hub_id == "movie.row18"), "premise: pinned row 18 is published");
+    assert!(live_srcs[0].last.as_ref().unwrap().shelves[18].released(), "premise: row 18 is released outside the band");
+    assert!(live_srcs[0].last.as_ref().unwrap().shelves[20].released(), "premise: Mixed row 20 is released outside the band");
+
+    let (after_unpin, _) = merge_held(&mut live_srcs, &scope_unpinned, (0, 5));
+    assert!(!after_unpin.1.iter().any(|h| h.hub_id == "movie.row18"), "unpinning section 5 hides its released row");
+    assert!(after_unpin.1.iter().any(|h| h.hub_id == "movie.row19"), "pinned released row 19 stays visible");
+    assert!(after_unpin.1.iter().any(|h| h.hub_id == "home.playlists"), "Mixed released row stays visible");
+
+    let (after_repin, _) = merge_held(&mut live_srcs, &scope_pinned, (0, 5));
+    assert!(after_repin.1.iter().any(|h| h.hub_id == "movie.row18"), "re-pinning section 5 restores its released row");
+
     plx_plex::plex::reset_servers_for_test();
 }

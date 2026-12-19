@@ -1,8 +1,0 @@
-{
-  "settings.playback.receiver_audio": "Hangtovábbítás erősítőre",
-  "settings.playback.receiver_audio.copy": "Csak kompatibilis erősítőkhöz. A DTS mag ARC vagy optikai kimeneten működik. A HBR-hez eARC és a külső earc_route modul kell webOS 6-on. Kimenetváltás előtt állítsa le a lejátszást.",
-  "settings.playback.receiver_audio.off": "Ki",
-  "settings.playback.receiver_audio.core": "DTS 5.1 mag",
-  "settings.playback.receiver_audio.hbr": "HBR eARC-on",
-  "settings.playback.receiver_audio.both": "DTS mag és HBR"
-}

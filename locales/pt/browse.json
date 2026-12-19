@@ -186,7 +186,7 @@
   "browse.auth.insecure": "Servidor Plex encontrado, mas sem ligação segura (HTTPS). Verifique se o servidor permite ligações seguras e tente novamente.",
   "browse.auth.no_access": "{profile} não tem acesso a servidores",
   "browse.auth.no_source_access": "{profile} não tem acesso a este servidor",
-  "browse.auth.tls_untrusted": "Este televisor não confia no certificado de segurança do seu servidor. Atualize o PlxNative e tente novamente.",
+  "browse.auth.tls_untrusted": "Este televisor não confia no certificado de segurança do seu servidor. Atualize o Plyn e tente novamente.",
   "browse.kind.episodes": "Episódios",
   "browse.kind.collections": "Coleções",
   "browse.kind.films": "Filmes",
@@ -304,5 +304,22 @@
   "browse.detail.mark_episode_watched": "Marcar episódio como visto",
   "browse.detail.mark_episode_unwatched": "Marcar episódio como não visto",
   "browse.detail.minutes_left": "Faltam {minutes} min",
-  "browse.server_security.notice": "Atualize o servidor Plex {name} por segurança."
+  "browse.server_security.notice": "Atualize o servidor Plex {name} por segurança.",
+  "browse.delete.action": "Eliminar…",
+  "browse.delete.question": "Eliminar este item?",
+  "browse.delete.leaf": "Elimina o item e todas as versões dos ficheiros do servidor Plex. Esta ação não pode ser anulada.",
+  "browse.delete.season": "Elimina todos os episódios e versões dos ficheiros desta temporada do servidor Plex. Esta ação não pode ser anulada.",
+  "browse.delete.show": "Elimina todas as temporadas, episódios e versões dos ficheiros desta série do servidor Plex. Esta ação não pode ser anulada.",
+  "browse.delete.working": "A eliminar…",
+  "browse.delete.wait": "A aguardar pelo servidor. Fechar esta janela não cancela a eliminação.",
+  "browse.delete.failed": "Não foi possível eliminar o item",
+  "browse.delete.forbidden": "O servidor recusou a eliminação. Inicia sessão como proprietário e verifica se a eliminação de conteúdos está ativada.",
+  "browse.delete.missing": "O item já não existe no servidor. Atualiza a biblioteca.",
+  "browse.delete.uncertain": "O servidor não confirmou a eliminação. Atualiza a biblioteca antes de tentares novamente.",
+  "browse.delete.changed": "O teu perfil ou a ligação mudou. Reabre o menu do item antes de o eliminares.",
+  "browse.livetv.channel_count": {
+    "one": "{count} canal",
+    "many": "{count} de canais",
+    "other": "{count} canais"
+  }
 }

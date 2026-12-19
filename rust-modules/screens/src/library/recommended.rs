@@ -692,7 +692,10 @@ impl RecommendedScreen {
                     .unwrap_or(0);
                 let seat = self.shelves.first().and_then(|row| row.elems.get(column.min(row.elems.len().saturating_sub(1))));
                 match seat {
-                    Some(&elem) => self.reseat(FocusTarget::Elem(self.key(elem)), fx),
+                    Some(&elem) => {
+                        self.shelves[0].cards.arrive(); // the first row's card rises from rest as on UP
+                        self.reseat(FocusTarget::Elem(self.key(elem)), fx);
+                    }
                     None => self.reseat_first(fx),
                 }
             }
@@ -895,7 +898,12 @@ impl RecommendedScreen {
     /// changed key on every loop iteration, and the film's frames depended on how many iterations
     /// a frame took.
     fn send_hold<H: LibraryLike>(&mut self, target: SectionAddress, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) {
-        if self.shelves.is_empty() { return; }
+        if self.shelves.is_empty() {
+            if let Some((_, band)) = &mut self.hold_sent {
+                band.forget();
+            }
+            return;
+        }
         let origin = run_top(self.scroll.pos);
         let seen = self.run.window(-origin, SCR_H - origin);
         let focused = cx.focus.current.filter(|key| key.entry == self.entry)
@@ -956,6 +964,10 @@ impl RecommendedScreen {
                 LibraryReq::Play { sid: item.sid, rk: item.rk.clone(), resume_ns: plx_data::metadata::resume_ns(item.resume_ms, item.dur_ns / 1_000_000) }
             } else { LibraryReq::Detail { sid: item.sid, rk: item.rk.clone(), from_deck } };
             fx.push(Fx::App(AppFx::Library(req)));
+            return Handled::Yes;
+        }
+        if let Some(req) = crate::registry::room_press(elem) {
+            fx.push(Fx::App(AppFx::Loop(req)));
             return Handled::Yes;
         }
         use plx_ui::widgets::{TAB_KEY_CHIP, TAB_KEY_HOME, TAB_KEY_MOVIES, TAB_KEY_SEARCH, TAB_KEY_SHOWS, TAB_KEY_WATCHLIST};
@@ -1061,7 +1073,7 @@ impl RecommendedScreen {
                     self.scroll.step(self.scroll_target, K_SCROLL, dt);
                     self.relayout(focused);
                     let hint = self.hint_input(cx);
-                    if let Some(event) = self.hold_hint.step(hint, tick.ms, dt, &mut |ev| fx.note(ev), cx.hold_hint) {
+                    if let Some(event) = self.hold_hint.step(hint, tick.ms, dt, &mut |ev| fx.note(ev), cx.hold_hint, cx.modal) {
                         fx.push(Fx::HoldHint(event));
                     }
                     // The page's own first seat: the first row, once there is one.
@@ -1459,6 +1471,7 @@ impl<H: LibraryLike> Screen<H> for RecommendedScreen {
     // The heartbeat's `route=` word and the focus probe's screen both read this: it is the
     // library family's word, so a scene that greps `route=library` keeps matching.
     fn glides(&self) -> bool { true }
+    fn held_step_ms(&self) -> Option<u32> { Some(crate::registry::CARD_REPEAT_MS) }
     fn name(&self) -> &'static str { "library" }
     /// Its own id namespace: `name()` is the word the Library shares, and an id names its owner.
     fn a11y_ns(&self) -> &'static str { "recommended" }

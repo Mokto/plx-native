@@ -334,6 +334,7 @@ impl FeedControl for FeedBackend {
             FeedCommand::SelectAudio { idx } => feed_pump::select_audio(idx),
             FeedCommand::BeginPlayback => crate::seek::set_native_seek_refused(false),
             FeedCommand::DvStandDown => feed_pump::dv_stand_down(&mut self.resources),
+            FeedCommand::ViewerHoldsStartup => feed_pump::viewer_holds_startup(&mut self.resources),
             FeedCommand::SyncSideReader(want) => crate::side_reader::sync(
                 want.map(|spec| (*spec).clone()), self.resources.hooks().prepare.side_reader_job),
         }
@@ -888,7 +889,7 @@ pub(crate) mod tests {
             &self, _: &plx_playback_contract::subtitle::ReadCfg, _: &std::sync::Arc<crate::side_reader::SideStop>,
             _: &plx_playback_contract::subtitle::Anchor, _: &mut Option<i64>, _: &dyn Fn(i64) -> i64,
             _: &dyn Fn() -> i64, _: &dyn Fn() -> (i64, i64),
-            _: &dyn Fn() -> plx_playback_contract::subtitle::CaptionRetention, _: &dyn Fn(i64),
+            _: &dyn Fn() -> plx_playback_contract::subtitle::CaptionRetention, _: &dyn Fn(i64), _: &dyn Fn(i64),
         ) -> crate::side_reader::RunEnd { crate::side_reader::RunEnd::Stopped }
         fn desired_sub_idx(&self) -> i32 { -1 }
         fn request_subtitle(&self, _: i32) {}

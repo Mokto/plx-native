@@ -1,8 +1,0 @@
-{
-  "settings.playback.receiver_audio": "Përcjellja e audios te marrësi",
-  "settings.playback.receiver_audio.copy": "Vetëm për marrës të pajtueshëm. Bërthama DTS përdor ARC ose dalje optike. Audioja me shpejtësi të lartë bitesh kërkon eARC dhe modulin e jashtëm earc_route në webOS 6. Ndalo luajtjen para se të ndryshosh daljen e zërit të televizorit.",
-  "settings.playback.receiver_audio.off": "Joaktiv",
-  "settings.playback.receiver_audio.core": "Bërthama DTS 5.1",
-  "settings.playback.receiver_audio.hbr": "eARC me shpejtësi të lartë bitesh",
-  "settings.playback.receiver_audio.both": "Bërthama DTS dhe eARC me shpejtësi të lartë bitesh"
-}

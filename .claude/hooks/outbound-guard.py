@@ -13,7 +13,7 @@ friend's, not the maintainer's, and they were not a party to any of it.
 
 That is the shape this guards: not malice and not carelessness, but an agent being helpful with a
 value it can read. A memory file is not in the loop at the moment a PR body is composed; a
-PreToolUse hook is. github.com/plxnative/plx-native is PUBLIC.
+PreToolUse hook is. github.com/plyn-tv/plyn is PUBLIC.
 
 WHAT IT COSTS. Classification is pure string work over the command line, and nothing is opened —
 not the gitignored files, not even the repo root — unless a segment is first graded outbound, so
@@ -890,7 +890,7 @@ def load_alphabet(root):
 # Independent public boundary, not an import of the source-only mutator/check tool.
 # Only the producer-verified V13 profile gets typed slots; historical artifacts keep
 # the existing alphabet-only rule. Tests pin the exact producer anchor's raw hash.
-CURRENT_FP = 9368468189897822625  # Current V13 producer fingerprint.
+CURRENT_FP = 3772608885829533727  # Current V13 producer fingerprint.
 CURRENT_MANIFEST_SHAPE = '59120bd99cf7687b732343385c8623508aa21f86e3268fae175987a3f6a773fc'
 CURRENT_ENUMS = {
     'playback_quality': ('auto', 'original', '1080p_20_mbps', '1080p_8_mbps', '720p_4_mbps', '720p_2_mbps', '480p_720_kbps'),
@@ -1369,7 +1369,7 @@ def main():
     lines.append("  (the value itself is not printed — putting it in this transcript is the same "
                  "leak by a shorter route)")
     sys.stderr.write("\n".join(lines) + "\n\n" + (
-        "github.com/plxnative/plx-native is PUBLIC. On 2026-08-14 four PR bodies (#28-31) carried a\n"
+        "github.com/plyn-tv/plyn is PUBLIC. On 2026-08-14 four PR bodies (#28-31) carried a\n"
         "third party's Plex server address, port, machineIdentifier and handle. All four were\n"
         "redacted, but GitHub keeps PR-body edit history, so those values are permanently public —\n"
         "and they were the FRIEND's, not this project's to publish.\n"

@@ -65,6 +65,10 @@ pub fn is_dp_subtitle(codec: &str) -> bool {
     DP_SUBTITLE_CODECS.split(',').any(|c| c == codec)
 }
 
+/// Tells PMS (whose built-in `Generic.xml` carries no `<Settings>`) that this client selects
+/// non-first audio and embedded subtitle streams natively during direct play (#1663).
+const DIRECT_PLAY_STREAM_SELECTION: &str = "add-settings(DirectPlayStreamSelection=true)";
+
 // ---- the relay policy: what the LINK to a server allows a plan to ask for -------------------
 
 /// What the connection tier a server is reached over lets a playback plan ask for. Both fields
@@ -358,6 +362,7 @@ fn profile_with(caps: &plx_os::devcaps::Caps, delivery: TranscodeDelivery, dts_f
     format!(
         "add-direct-play-profile(type=videoProfile&container=mkv,mp4&videoCodec={dp_video}\
          &audioCodec={dp_audio}&subtitleCodec={DP_SUBTITLE_CODECS})\
+         +{DIRECT_PLAY_STREAM_SELECTION}\
          +add-limitation(scope=videoCodec&scopeName=*&type=upperBound&name=video.width&value={w}&replace=true)\
          +add-limitation(scope=videoCodec&scopeName=*&type=upperBound&name=video.height&value={h}&replace=true)\
          +add-limitation(scope=videoCodec&scopeName=*&type=upperBound&name=video.bitDepth&value=10&replace=true)\
@@ -402,7 +407,9 @@ fn forced_direct_profile_for(caps: &plx_os::devcaps::Caps) -> String {
         .map(profile_codec_name)
         .collect::<Vec<_>>()
         .join(",");
-    format!("add-direct-play-profile(type=videoProfile&container=mkv,mp4&videoCodec={video}&audioCodec={audio}&subtitleCodec={DP_SUBTITLE_CODECS})")
+    format!(
+        "add-direct-play-profile(type=videoProfile&container=mkv,mp4&videoCodec={video}&audioCodec={audio}&subtitleCodec={DP_SUBTITLE_CODECS})+{DIRECT_PLAY_STREAM_SELECTION}"
+    )
 }
 
 /// The spelling PMS reads for an audio codec in a profile: the direct-play list, the transcode
@@ -416,11 +423,29 @@ fn profile_codec_name(codec: &str) -> &str {
     }
 }
 
+/// Does a plex.tv avatar URL already carry a size (`s` or `size`)?
+fn avatar_names_a_size(source: &str) -> bool {
+    source.split_once('?').is_some_and(|(_, query)| {
+        query.split('&').any(|pair| matches!(pair.split_once('=').map_or(pair, |(k, _)| k), "s" | "size"))
+    })
+}
+
 impl Client {
     /// GET /photo/:/transcode?width&height&minSize=1&url=…[&format=png]&X-Plex-Token — returns
     /// the built PATH (the sole path-returning method): posters uses it as the LRU key AND the
     /// http_get path. `src_path` is the raw thumb/art path; encoding is centralized in enc().
     pub fn image_transcode_path(&self, src_path: &str, w: i64, h: i64, png: bool) -> String {
+        // A profile with no picture gets plex.tv's generated letter avatar, which is 80x80 unless
+        // the request names a size (`s`), and the photo transcoder never upscales: the 80 px
+        // letter reached a 220 px circle and the panel stretched it. Ask for the box.
+        let sized;
+        let src_path = if plx_os::imgcache::is_avatar(src_path) && !avatar_names_a_size(src_path) {
+            let sep = if src_path.contains('?') { '&' } else { '?' };
+            sized = format!("{src_path}{sep}s={}", w.max(h));
+            &sized
+        } else {
+            src_path
+        };
         let mut q = QueryBuilder::new("/photo/:/transcode")
             .int("width", w)
             .int("height", h)
@@ -583,8 +608,11 @@ impl Client {
     }
 
     /// Strict Original override: advertise the software feed formats without device limits.
-    /// No transcode target or direct-stream alternative is offered. The caller must still reject
-    /// any verdict other than directplay; a server refusal is not permission to transcode.
+    /// No transcode target or direct-stream alternative is offered. The caller must still never
+    /// transcode, admitting direct play only when `Part.decision == "directplay"` or when
+    /// `generalDecisionCode == 2000` with `directPlayDecisionCode == 1000` and
+    /// `transcodeDecisionCode == 4005` (no conversion profile); any other verdict or server refusal
+    /// must be rejected.
     pub fn mde_decision_forced(
         &self,
         rating_key: &str,
@@ -816,6 +844,21 @@ mod tests {
             "tok",
             "cid",
         )
+    }
+
+    /// plex.tv draws a pictureless profile's letter avatar at 80x80 unless told a size, and the
+    /// photo transcoder never upscales, so the avatar's own URL has to carry the box.
+    #[test]
+    fn a_plex_avatar_is_requested_at_the_size_it_is_drawn() {
+        let c = a_client();
+        let stamped = c.image_transcode_path("https://plex.tv/users/abc/avatar?c=1", 300, 300, false);
+        assert!(stamped.contains("avatar%3Fc%3D1%26s%3D300"), "{stamped}");
+        let bare = c.image_transcode_path("https://plex.tv/users/abc/avatar", 220, 440, false);
+        assert!(bare.contains("avatar%3Fs%3D440"), "{bare}");
+        let sized = c.image_transcode_path("https://plex.tv/users/abc/avatar?s=96", 300, 300, false);
+        assert!(sized.contains("avatar%3Fs%3D96") && !sized.contains("s%3D300"), "{sized}");
+        let poster = c.image_transcode_path("/library/metadata/1/thumb/2", 300, 300, false);
+        assert!(!poster.contains("s%3D"), "{poster}");
     }
 
     /// The caps every fixture spec carries: the assumed panel, which is what the process-wide
@@ -1275,6 +1318,7 @@ mod tests {
             app_lossy_in_force: Default::default(),
             dv_first_picture: plx_os::devcaps::DvFirstPicture::AnyIrap,
             dv_matroska: false,
+            dts_restored: false,
             },
             s.contract.delivery,
         );
@@ -1709,6 +1753,7 @@ mod tests {
             app_lossy_in_force: Default::default(),
             dv_first_picture: plx_os::devcaps::DvFirstPicture::AnyIrap,
             dv_matroska: false,
+            dts_restored: false,
         };
         let p = super::profile_for(&caps);
         assert!(!p.contains("hevc"), "hevc must not appear anywhere in {p}");
@@ -1746,6 +1791,7 @@ mod tests {
                 app_lossy_in_force: Default::default(),
                 dv_first_picture: plx_os::devcaps::DvFirstPicture::AnyIrap,
                 dv_matroska: false,
+                dts_restored: false,
             },
         ] {
             let p = super::profile_for(&caps);
@@ -1780,6 +1826,7 @@ mod tests {
             app_lossy_in_force: Default::default(),
             dv_first_picture: plx_os::devcaps::DvFirstPicture::AnyIrap,
             dv_matroska: false,
+            dts_restored: false,
         };
         let p = super::profile_for(&caps);
         let dp = p.split("add-transcode-target").next().unwrap();
@@ -1817,6 +1864,7 @@ mod tests {
             super::profile_for(&Caps::assumed()),
             "add-direct-play-profile(type=videoProfile&container=mkv,mp4&videoCodec=h264,hevc\
              &audioCodec=aac,ac3,eac3&subtitleCodec=srt,subrip,ass,ssa,mov_text,movtext,webvtt,text,pgs,hdmv_pgs_subtitle,vobsub,dvd,dvd_subtitle,dvdsub,dvb_subtitle,dvbsub)\
+             +add-settings(DirectPlayStreamSelection=true)\
              +add-limitation(scope=videoCodec&scopeName=*&type=upperBound&name=video.width&value=3840&replace=true)\
              +add-limitation(scope=videoCodec&scopeName=*&type=upperBound&name=video.height&value=2176&replace=true)\
              +add-limitation(scope=videoCodec&scopeName=*&type=upperBound&name=video.bitDepth&value=10&replace=true)\
@@ -1937,7 +1985,7 @@ mod tests {
         assert_eq!(
             super::forced_direct_profile_for(&Caps::assumed()),
             format!(
-                "add-direct-play-profile(type=videoProfile&container=mkv,mp4&videoCodec=h264,hevc&audioCodec={}&subtitleCodec={})",
+                "add-direct-play-profile(type=videoProfile&container=mkv,mp4&videoCodec=h264,hevc&audioCodec={}&subtitleCodec={})+add-settings(DirectPlayStreamSelection=true)",
                 "aac,ac3,eac3",
                 super::DP_SUBTITLE_CODECS,
             )
@@ -2161,6 +2209,22 @@ mod tests {
             assert_eq!(with_none, bare);
             assert!(!with_none.contains("boostDialog"), "{with_none}");
             assert!(!with_none.contains("normalizeLoudness"), "{with_none}");
+        }
+    }
+
+    /// Both normal and forced profiles must advertise `DirectPlayStreamSelection=true` because
+    /// PMS's built-in `Generic` profile has no `<Settings>` and otherwise refuses Direct Play
+    /// on non-first audio or embedded subtitle streams (#1663).
+    #[test]
+    fn both_profiles_advertise_direct_play_stream_selection() {
+        let auto = super::profile_for(&Caps::assumed());
+        let forced = super::forced_direct_profile_for(&Caps::assumed());
+        let hls = super::profile_for_delivery(
+            &Caps::assumed(),
+            super::TranscodeDelivery::FixedHls { seconds_per_segment: 4 },
+        );
+        for p in [auto, forced, hls] {
+            assert!(p.contains("+add-settings(DirectPlayStreamSelection=true)"), "{p}");
         }
     }
 }

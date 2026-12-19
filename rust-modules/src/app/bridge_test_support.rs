@@ -93,6 +93,7 @@ pub(crate) struct TestCommandResources {
         ptr: crate::app::input::Pointer,
         rec: crate::app::recorder::Recplay,
         boot_initial: Option<crate::app::bootstrap::Initial>,
+        theme_music: crate::app::theme_music::ThemeMusicController,
 }
 
 impl TestCommandResources {
@@ -103,7 +104,8 @@ impl TestCommandResources {
             player: plx_media::player::adapter::PlayerAdapter::new(mt),
         }, menu_play_await: None, playback: crate::app::playback::LivePlaybackResources,
                     repause_at: 0, refresh_hubs: false, ptr: crate::app::input::Pointer::IDLE,
-                    rec: crate::app::recorder::Recplay::Off, boot_initial: None }
+                    rec: crate::app::recorder::Recplay::Off, boot_initial: None,
+                    theme_music: crate::app::theme_music::ThemeMusicController::stub() }
     }
     /// The session the commands in this fixture act on.
     pub(crate) fn session(&self) -> &plx_media::route::PlaybackSession { &self.player.session }
@@ -112,7 +114,8 @@ impl TestCommandResources {
         crate::app::content::CommandResources { player: &mut self.player,
             adapters: &mut self.adapters, menu_play_await: &mut self.menu_play_await, playback: &mut self.playback,
                         repause_at: &mut self.repause_at, refresh_hubs: &mut self.refresh_hubs, ptr: &mut self.ptr,
-                        rec: &mut self.rec, boot_initial: &mut self.boot_initial }
+                        rec: &mut self.rec, boot_initial: &mut self.boot_initial,
+                        theme_music: &mut self.theme_music }
     }
 }
 
@@ -264,7 +267,7 @@ impl World {
         // "Film Club" beside "Movies": the header then names two libraries (one library draws no
         // names, no plate and no scroll capsule).
         if two_libraries {
-            bridge.browse_run(plx_data::stores::browse::BrowseCmd::ApplyPins(vec![(FILM_CLUB, true)]));
+            bridge.browse_run(plx_data::stores::browse::BrowseCmd::ApplyPins { libs: vec![(FILM_CLUB, true)], live_tv: None });
         }
         bridge.refresh_browse_directory();
         bridge.seed_collections_for_test(plx_plex::plex::collections::CollectionsCount::Count(RIG_COLLECTIONS));
@@ -634,6 +637,10 @@ impl World {
     pub(super) fn click(&mut self, x: f32, y: f32) {
         self.step(vec![click_input(x, y, tick(self.frame + 1))]);
         self.frames(40);
+    }
+
+    pub(super) fn hover(&mut self, x: f32, y: f32) {
+        self.step(vec![pointer_input(x, y, tick(self.frame + 1))]);
     }
 
     /// Is the page on top `arg`'s kind of page? (A library page's `section` is the store's business.)

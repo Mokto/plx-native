@@ -319,14 +319,21 @@ fn run_retranscode_claim_worker(
         ClaimWork::EncodeRecovery(_, id) => Some(*id),
         _ => None,
     };
+    let mut primary_stream_limit = false;
     match work {
         ClaimWork::Rebase(_) | ClaimWork::AutoHls(_) => unreachable!("handled above"),
         ClaimWork::Encode(primary_contract) | ClaimWork::EncodeRecovery(primary_contract, _) => {
             let inputs = claim_inputs();
             puts.note(select_streams_for_encode(off, inputs));
-            if let RetranscodeWorkerOutcome::Applied(mut applied) = try_retranscode(off, inputs, primary_contract) {
-                applied.recovery_offer = recovery_recipe;
-                return RetranscodeClaimResult::Retranscode(applied);
+            match try_retranscode(off, inputs, primary_contract) {
+                RetranscodeWorkerOutcome::Applied(mut applied) => {
+                    applied.recovery_offer = recovery_recipe;
+                    return RetranscodeClaimResult::Retranscode(applied);
+                }
+                RetranscodeWorkerOutcome::Refused(RetranscodeRefusal::StreamLimit) => {
+                    primary_stream_limit = true;
+                }
+                RetranscodeWorkerOutcome::Refused(RetranscodeRefusal::Other) => {}
             }
         }
         ClaimWork::RecoverOriginal(plan) => {
@@ -345,9 +352,13 @@ fn run_retranscode_claim_worker(
         RetranscodeFallback::Native { ordinal, codec } => {
             RetranscodeClaimResult::NativeAudio { ordinal, codec }
         }
+        RetranscodeFallback::Retranscode(_) if primary_stream_limit => {
+            // A 2007 stream limit applies to any new encode session; skip the Legacy retry.
+            RetranscodeClaimResult::Rejected(LEGACY_REJECTED)
+        }
         RetranscodeFallback::Retranscode(contract) => match try_retranscode(off, claim_inputs(), contract) {
             RetranscodeWorkerOutcome::Applied(applied) => RetranscodeClaimResult::Retranscode(applied),
-            RetranscodeWorkerOutcome::Refused => RetranscodeClaimResult::Rejected(LEGACY_REJECTED),
+            RetranscodeWorkerOutcome::Refused(_) => RetranscodeClaimResult::Rejected(LEGACY_REJECTED),
         },
     }
 }
@@ -504,10 +515,12 @@ pub(super) fn stop_encoder_session(client: &'static plx_plex::plex::Client, sess
     if session.is_empty() {
         return;
     }
+    let _token_hold = client.hold_token_for_teardown();
     plx_base::task::spawn_small_or_inline(
         "retransc-stop",
         const { &plx_base::task::BlockingLabel::new("encoder stop (worker thread refused)") },
         move || {
+            let _token_hold = _token_hold;
             let _ = client.transcode_stop(&session);
         },
     );

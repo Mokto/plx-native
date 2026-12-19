@@ -147,6 +147,14 @@ pub enum Ground {
     /// Everything else that stands on a panel (alerts, About, Tracks, the person bio, the decision
     /// alert): the pre-DS6 ground, the latched underlay field under the frost. Never glass.
     Sheet,
+    /// A panel standing IN a page whose own picture is under it (`ui::menu`'s `Host::Page`: Settings > Subtitle
+    /// style's list beside the sample frame the page draws). There is no host snapshot to freeze, the page IS
+    /// the ground, so it is LIVE glass over the page (`Glass::DYNAMIC_BACKDROP` from the page's own draw, the
+    /// hold hint's path) wearing the panel material's frost (`page_glass_face`). The picture
+    /// under it changes only when the viewer steps a value, so its source is re-taken once a step and costs
+    /// nothing at rest; the rows drawn over it are above it in the walk and never re-source it. With the walk
+    /// refusing glass (no live blur) it is the flat sheet. Only `ui::menu` names it.
+    Page,
 }
 
 /// **A popover panel's GROUND — the page under it, carried into it, WHERE it is.**
@@ -180,7 +188,8 @@ pub enum Ground {
 /// body's fallback, and the host snapshot for its rim) and reads no framebuffer either. Everything described above is the ground of [`Ground::Sheet`]
 /// (alerts, About, Tracks, the person bio, the decision alert) and the FALLBACK ground of a menu
 /// with nothing frozen to stand on. The chrome (the top bar's track, the profile chip's capsule,
-/// the hold hint) is the only live-blur user.
+/// the hold hint) is the only live-blur user, with one panel beside it: [`Ground::Page`], a
+/// list standing in a page over the page's own picture (Settings > Subtitle style), where nothing frozen exists to stand on.
 pub fn panel_ground(
     p: Painter,
     r: Rect,
@@ -209,6 +218,27 @@ pub fn panel_ground_shadowed(
     // fallback when there is nothing frozen to stand on. A sheet never takes this branch.
     if ground == Ground::Menu
         && crate::profile::phase("panel.glass", || crate::popover_glass::draw_shadowed(p, r, settled, radius, field, shadow, morph))
+    {
+        return;
+    }
+    // A page's panel: live glass over the page it stands in, BOTH halves of the panel material (its wider
+    // sample and its frost, `theme::Material`): the live blur has no ceiling the way a menu's frozen frost has
+    // (`theme::FROST_BODY_CEILING`), so the frost the inks are graded against over a white ground is the face.
+    // Only the tint rides the painter's cascade, so the face fades with the page's dip by hand, as the hold
+    // hint's does.
+    if ground == Ground::Page
+        && crate::profile::phase("panel.glass", || {
+            Glass::DYNAMIC_BACKDROP.backdrop(
+                p,
+                r,
+                0.0,
+                radius,
+                [1.0, 1.0, 1.0, 1.0],
+                plx_gfx::gfx::GlassRim::Standing,
+                chip_face(page_glass_face(), p.opacity()),
+                panel_material(),
+            )
+        })
     {
         return;
     }
@@ -258,6 +288,14 @@ fn panel_tint_sweep() -> Option<f32> {
 /// and `/tmp/plxnative-panelfrost=<a>` still overrides the density alone for a finer sweep.
 fn panel_material() -> theme::Material {
     material_sweep().unwrap_or(theme::PANEL_MATERIAL)
+}
+
+/// The face of a [`Ground::Page`] panel's live glass: the frosted sheet's gradient at the panel material's
+/// frost ([`panel_frost`], the pair `underlay_tests` grades the inks against over a white and a black ground)
+/// with the menu glass's rim and lit edge.
+fn page_glass_face() -> plx_gfx::gfx::GlassFace {
+    let (scrim_top, scrim_bot) = panel_frost();
+    plx_gfx::gfx::GlassFace { scrim_top, scrim_bot, ..crate::popover_glass::FROST_FACE }
 }
 
 fn panel_frost() -> ([f32; 4], [f32; 4]) {
@@ -398,11 +436,20 @@ impl Art<'_> {
         Art::Thumb { sid: crate::tex::CONTENT_SOURCE, key: url, res: (1920, 1080) }
     }
 
-    fn motion_identity(&self) -> Option<crate::card_motion::Identity> {
+    /// A picture shipped in the app's own install directory, named by its full key
+    /// ([`crate::tex::BUNDLED_PREFIX`] and the filename). Resolved by the shared image cache from disk.
+    pub fn bundled(key: &str) -> Art<'_> {
+        Art::Thumb { sid: crate::tex::CONTENT_SOURCE, key, res: (1920, 1080) }
+    }
+
+    fn motion_identity_for(&self, resolved: Option<(u16, &str)>) -> Option<crate::card_motion::Identity> {
         use std::hash::{Hash, Hasher};
         let (owner, sid, key, kind) = match self {
             Self::Poster(Some(m)) => (m.owner, m.src, m.thumb, 0u8),
-            Self::Still(Some(m)) => (m.owner, m.src, still_key(m), 1),
+            Self::Still(Some(m)) => {
+                let (srv, path) = resolved.unwrap_or_else(|| (m.src, still_key(m)));
+                (m.owner, srv, path, 1)
+            }
             Self::Thumb { sid, key, .. } => (key.as_ptr() as usize, *sid, *key, 2),
             Self::Person { sid, key, .. } => (key.as_ptr() as usize, *sid, *key, 3),
             Self::Channel { sid, logo, .. } => (logo.as_ptr() as usize, *sid, *logo, 4),
@@ -414,8 +461,8 @@ impl Art<'_> {
     }
 }
 
-/// A display-only cycle of equivalent, content-addressed PNGs. The owner supplies the frames
-/// and Tick time; image requests still use the shared card source. Holds are quiet, hidden
+/// A display-only cycle of equivalent pictures: content-addressed PNGs, or pictures shipped in the app (an
+/// [`Art::bundled`] key names the same art). The owner supplies the frames and Tick time; image requests still use the shared card source. Holds are quiet, hidden
 /// owners pause, and a slow next image never replaces the current picture with a skeleton.
 #[derive(Default)]
 pub struct ArtCycle {
@@ -970,14 +1017,15 @@ pub fn resolve_card_art(p: Painter, rect: Rect, art: &Art<'_>) -> ArtImage {
 /// that fit contains over ([`ArtFit::derive_request`]), and the answer carries it ([`ArtImage::backdrop`]).
 pub fn resolve_card_art_fitted(p: Painter, rect: Rect, art: &Art<'_>, fit: ArtFit) -> ArtImage {
     if p.is_recording() { return ArtImage::NONE; }
-    let admission = art.motion_identity()
+    let req = card_art_request_fitted(art, fit);
+    let admission = art.motion_identity_for(req.as_ref().map(|q| (q.srv, q.path)))
         .map(|id| crate::card_motion::Scope::card(id, p.to_screen(rect).0));
-    let crate::tex::ArtTex { id: tex, w, h, backdrop, ink } = card_art_request_fitted(art, fit)
+    let crate::tex::ArtTex { id: tex, w, h, backdrop, ink } = req
         .map_or(crate::tex::ArtTex::default(), |q| crate::tex::resolve_art_on(q.srv, q.path, q.w, q.h, q.png, q.derive));
     #[cfg(feature = "devtriggers")]
     {
         crate::card_motion_metrics::draw(tex != 0);
-        if let Some(q) = card_art_request_fitted(art, fit) {
+        if let Some(q) = req {
             crate::card_probe::art(q.srv, q.path, q.w, q.h, tex != 0);
         }
     }
@@ -1982,20 +2030,20 @@ pub fn keyline_chip(p: Painter, x: f32, cy: f32, text: &str, col: [f32; 4], meas
 /// its column.
 /// Returns the width drawn, from `r.x` to the last chip's edge.
 pub fn hero_identity(p: Painter, r: Rect, parts: &[&str], resolution: Option<&str>, chips: &[&str], measure: &dyn plx_machine::machine::Measure) -> f32 {
-    identity_row(Some(p), r, parts, resolution, chips, theme::TEXT_SECONDARY, measure)
+    identity_row(Some(p), r, parts, resolution, chips, theme::hero::INK_SECONDARY, measure)
 }
 
 /// The width [`hero_identity`] draws in `r`, asking the same measurements and drawing nothing: the
 /// extent the hero shade stands behind ([`crate::hero_shade::HeroShade::add_ink`]).
 pub fn hero_identity_w(r: Rect, parts: &[&str], resolution: Option<&str>, chips: &[&str], measure: &dyn plx_machine::machine::Measure) -> f32 {
-    identity_row(None, r, parts, resolution, chips, theme::TEXT_SECONDARY, measure)
+    identity_row(None, r, parts, resolution, chips, theme::hero::INK_SECONDARY, measure)
 }
 
 /// Home's metadata band uses brighter reading ink over the hero art and reserves room for the rating.
 pub fn hero_metadata(p: Painter, r: Rect, parts: &[&str], quality: Option<&str>, range: Option<&str>, rating: &str, measure: &dyn plx_machine::machine::Measure) {
     let rating = (!rating.is_empty() && keyline_chip_w(rating, measure) <= r.w * 0.5).then_some(rating);
     let chips: Vec<&str> = range.into_iter().chain(rating).collect();
-    identity_row(Some(p), r, parts, quality, &chips, theme::TEXT_READING, measure);
+    identity_row(Some(p), r, parts, quality, &chips, theme::hero::INK_READING, measure);
 }
 
 /// The one layout of the identity band, painted with `paint` or only measured without it.
@@ -2979,28 +3027,60 @@ pub const CHIP_FRAME: Rect = Rect::new(
 /// with no name (`name_w == 0`) has nothing to unfurl for: it stays the closed circle at every
 /// `e`**, the gap and the tail being the name's air and not the capsule's own width — which is what
 /// a bar too wide to leave the name any room asks of it ([`chip_name_budget`]).
+/// Corner badge overhang past a closed band capsule's right edge, shared by the Watch Party count
+/// plate (`room_button::count_plate`) and the profile chip update `notice_dot`.
+pub const BAND_BADGE_OUT: f32 = 4.0;
+/// Diameter of the update notification dot on the closed profile chip.
+pub const NOTICE_DOT_D: f32 = 14.0;
+
+/// Position a corner badge at a closed band capsule's upper-right corner (`y = cap.y`, right edge
+/// extending [`BAND_BADGE_OUT`] past the closed capsule).
+pub const fn band_corner_badge(cap: Rect, w: f32, h: f32) -> Rect {
+    Rect::new(cap.x + BAND_CAP_CLOSED + BAND_BADGE_OUT - w, cap.y, w, h)
+}
+
+/// Geometry of [`notice_dot`] on a band capsule `cap`.
+pub const fn notice_dot_rect(cap: Rect) -> Rect {
+    band_corner_badge(cap, NOTICE_DOT_D, NOTICE_DOT_D)
+}
+
+/// Small white `ACCENT` disc (no rim, no glyph) at the upper-right corner of a band capsule.
+pub fn notice_dot(p: Painter, cap: Rect, alpha: f32) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.004 {
+        return;
+    }
+    let r = notice_dot_rect(cap);
+    p.alpha(a).rrect(r, r.h * 0.5, r.h * 0.5, theme::ACCENT);
+}
+
 pub const fn chip_cap(e: f32, name_w: f32) -> Rect {
-    let closed = CHIP_D + 2.0 * TAB_TRACK_PAD;
-    let open = if name_w > 0.0 {
-        closed + CHIP_NAME_GAP + name_w + CHIP_NAME_TAIL
-    } else {
-        closed
-    };
     Rect::new(
         CHIP_FRAME.x - TAB_TRACK_PAD,
         CHIP_FRAME.y - TAB_TRACK_PAD,
-        closed + (open - closed) * e,
-        CHIP_D + 2.0 * TAB_TRACK_PAD,
+        band_cap_w(e, name_w),
+        BAND_CAP_CLOSED,
     )
+}
+
+const BAND_CAP_CLOSED: f32 = CHIP_D + 2.0 * TAB_TRACK_PAD;
+
+const fn band_cap_w(e: f32, label_w: f32) -> f32 {
+    let open = if label_w > 0.0 {
+        BAND_CAP_CLOSED + CHIP_NAME_GAP + label_w + CHIP_NAME_TAIL
+    } else {
+        BAND_CAP_CLOSED
+    };
+    BAND_CAP_CLOSED + (open - BAND_CAP_CLOSED) * e
 }
 
 /// The chip unfurl's stiffness — brisk, a touch stiffer than the hero slide.
 const K_CHIP: f32 = 300.0;
 
 /// **What in the shared top bar holds the remote.** The bar is ONE control across Home, the Library
-/// and Search, and it has exactly two kinds of stop — the chip at the margin and a pill of the
-/// centred strip — so a screen answers with one value instead of with two booleans that could both
-/// say yes. [`StripRender::update`] takes it, which is what makes every screen animate both stops
+/// and Search, and it has three kinds of stop — the chip at the margin, the room button beside it
+/// in a Watch Party room, and a pill of the centred strip — so a screen answers with one value
+/// instead of with booleans that could all say yes. [`StripRender::update`] takes it, which is what makes every screen animate every stop
 /// by construction (the same argument that put the strip's scroll and its capsules there).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TopFocus {
@@ -3008,6 +3088,7 @@ pub enum TopFocus {
     Away,
     /// the profile chip
     Chip,
+    Room,
     /// a pill of the strip, by index (0 = Home)
     Pill(usize),
 }
@@ -3193,6 +3274,7 @@ pub struct ProfileChipRead<'a> {
     pub initial: &'a CStr,
     pub name: &'a CStr,
     pub name_w: f32,
+    pub notice: bool,
 }
 
 /// The bar's clock as the application captured it: the wall-clock face already worded in the
@@ -3215,6 +3297,9 @@ pub struct ChromeRead<'a> {
     pub labels: TabLabels<'a>,
     pub chip_expand: f32,
     pub clock: Option<ClockRead<'a>>,
+    pub room: Option<room_button::RoomRead<'a>>,
+    pub room_expand: f32,
+    pub room_ride: f32,
 }
 
 /// Measure and own the chip's two glyph runs when the application's captured profile changes, **or
@@ -3257,6 +3342,21 @@ pub fn profile_chip_with(p: Painter, data: ProfileChipRead<'_>, chip_expand: f32
     profile_chip_on(p, data, chip_expand, bar_material, None);
 }
 
+fn band_capsule(p: Painter, cap: Rect, bar_material: Option<plx_gfx::gfx::GlassFace>, stand: Option<LiftGround>) {
+    if !glass_capsule(p, cap, 1.0, bar_material, stand) {
+        p.rect_sheened(
+            cap,
+            cap.h * 0.5,
+            theme::scrim_black(theme::TAB_TRACK_A_TOP),
+            theme::scrim_black(theme::TAB_TRACK_A_BOT),
+        );
+    }
+}
+
+fn band_label_alpha(e: f32) -> f32 {
+    ((e - 0.55) / 0.45).clamp(0.0, 1.0)
+}
+
 /// [`profile_chip_with`] on a chosen ground for its capsule: `stand` is what the chip is lifted over
 /// ([`lift_profile_chip`]), `None` the live tab-strip glass.
 fn profile_chip_on(
@@ -3288,17 +3388,10 @@ fn profile_chip_on(
         let cap = chip_cap(e, name_w);
         // the tab track's own material — literally the same material: glass when the track
         // resolved glass this frame, the flat capsule when it did not.
-        if !glass_capsule(p, cap, 1.0, bar_material, stand) {
-            p.rect_sheened(
-                cap,
-                cap.h * 0.5,
-                theme::scrim_black(theme::TAB_TRACK_A_TOP),
-                theme::scrim_black(theme::TAB_TRACK_A_BOT),
-            );
-        }
+        band_capsule(p, cap, bar_material, stand);
         // the name rides in on the TAIL of the widening, so the glyphs land in a capsule that has
         // already made room for them instead of smearing across the grow
-        let na = ((e - 0.55) / 0.45).clamp(0.0, 1.0);
+        let na = band_label_alpha(e);
         if na > 0.004 {
             let ty = plx_gfx::text::text_vcenter_y(theme::size::BODY, 1, r.cy());
             p.alpha(na).text(
@@ -3360,6 +3453,9 @@ fn profile_chip_on(
                 1,
             );
         }
+    }
+    if data.notice {
+        notice_dot(p, chip_cap(0.0, 0.0), 1.0 - e);
     }
 }
 
@@ -4254,10 +4350,12 @@ impl AmbientWash {
     ///
     /// **The `scrim`** ([`WashScrim`]: a hero's shade over its content rects, a field a ramp cannot
     /// describe) is carried the same way and on the same conditions, evaluated per vertex of the one
-    /// pass. Because a vertex-evaluated field is linear inside a mesh triangle, a ground that carries
-    /// one is cut into cells of at most [`SCRIM_CELL_W`] x [`SCRIM_CELL_H`] (the mesh is 16 x 16 a
-    /// cell), which is what bounds how far the painted field stands from the closed form the
-    /// legibility contract is graded on ([`HeroShade::at`](crate::hero_shade::HeroShade::at)).
+    /// pass. Because a vertex-evaluated field is linear inside a mesh triangle, a scrimmed ground is
+    /// cut into cells of at most [`SCRIM_CELL_W`] x [`SCRIM_CELL_H`] (`480 x 270`), which `gfx`
+    /// draws as `16x16` `GL_TRIANGLE_STRIP` grids for block scrims (or oversized rects) and coarsens
+    /// to `4x12` for reached `EdgeShade` cells or `4x4` for unreached scrim cells (`draw_scrim_layer`
+    /// also uses `1x12` or a 4-vertex `Quad` where `edge_invariance` holds), bounding how far the
+    /// painted field stands from the closed form ([`HeroShade::at`](crate::hero_shade::HeroShade::at)).
     /// Returns whether it took the ramp and the scrim — both or
     /// neither: they ride the same pass under the same conditions — and a caller that gets `false`
     /// with either given draws it over all of this ([`scrim_layer`] for the scrim).
@@ -4446,11 +4544,13 @@ impl WashScrim {
     }
 }
 
-/// The widest and tallest a scrimmed ground draws as ONE mesh (a 16 x 16 grid of triangles):
-/// 480 x 270 is the panel in a 4 x 4. The vertex-evaluated field is linear inside a triangle, so
-/// this is what bounds its distance from the closed form:
-/// `the_painted_field_is_the_closed_form_under_content_and_close_elsewhere` holds the bound for the hero
-/// shade's own field.
+/// The widest and tallest cell (`480 x 270`, the panel in a `4 x 4`) a scrimmed ground is cut into:
+/// `gfx` draws each cell as a `16 x 16` `GL_TRIANGLE_STRIP` grid for block scrims (or oversized
+/// rects) and coarsens to `4 x 12`, `4 x 4`, `1 x 12`, or a 4-vertex `Quad` for `EdgeShade` /
+/// unreached cells. The vertex-evaluated field is linear inside a triangle, so this cut bounds its
+/// distance from the closed form:
+/// `the_painted_field_is_the_closed_form_under_content_and_close_elsewhere` holds the bound for the
+/// block-scrim hero shade's own field.
 pub const SCRIM_CELL_W: f32 = 480.0;
 pub const SCRIM_CELL_H: f32 = 270.0;
 
@@ -4542,6 +4642,10 @@ pub fn art_wash_split(r: Rect, art: Rect) -> Option<(Rect, [Option<Rect>; 4])> {
 /// A Live TV channel's tile face (a plate, a contained logo, the number): [`Art::Channel`]'s draw.
 #[path = "widgets_channel_tile.rs"]
 pub mod channel_tile;
+
+/// The Watch Party room button beside the profile chip, drawn only while the party is in a room.
+#[path = "widgets_room_button.rs"]
+pub mod room_button;
 
 // ---- PageGround: the item-keyed ground a BROWSING screen stands on. ----
 
@@ -7079,6 +7183,7 @@ pub const TAB_KEY_WATCHLIST: u32 = crate::dispatch::STRIP_BASE + 5;
 /// The Live TV pill, `+6`: appended after the Watchlist's `+5`, so no existing key moves; drawn
 /// after the library type pills (`app::chrome::strip_keys`).
 pub const TAB_KEY_LIVETV: u32 = crate::dispatch::STRIP_BASE + 6;
+pub const TAB_KEY_ROOM: u32 = crate::dispatch::STRIP_BASE + 7;
 /// The top chrome band's y — the chip and the pills sit on it (Home and Library alike).
 ///
 /// **Derived from the overscan safe area, not chosen.** It was a bare `44.0` until 2026-08-23, which
@@ -7108,12 +7213,13 @@ pub const TOP_BAR_BOTTOM: f32 = TOP_BAR_Y + TAB_PILL_H + TAB_TRACK_PAD; // 130
 /// context margin, exactly as the season tabs use their advance.
 const TAB_GAP: f32 = 16.0;
 /// How wide the pill strip may grow before it starts scrolling. The row stays CENTERED, but it
-/// must never reach the profile chip (a focus stop of its own at `MARGIN_X`) NOR the bar's clock
+/// must never reach the profile chip (a focus stop of its own at `MARGIN_X`) or the room button's
+/// rest after it, which it clears in and out of a room so a room never moves it, NOR the bar's clock
 /// at the other end, so the viewport is the screen less a symmetric clearing margin (the wider of
 /// the two ends' needs, [`TAB_SIDE_CLEAR`]), less the track's own inset on both ends. The
 /// track stays glass while the pills scroll inside it ([`tab_glass_on`]): the width never decides
 /// the material.
-const TAB_CHIP_CLEAR: f32 = CHIP_FRAME.x + CHIP_D + theme::space::MD;
+const TAB_CHIP_CLEAR: f32 = room_button::ROOM_CAP_REST.x + room_button::ROOM_CAP_REST.w + BAND_AIR;
 /// What the right end needs, from the screen's edge: the margin the clock's right edge stands on, the
 /// widest face it can wear ([`TOP_BAR_CLOCK_MAX_W`]) and [`BAND_AIR`] between it and the track. The strip
 /// yields to the clock (it scrolls past [`TAB_VIEW_MAX`]); the clock is never left out for the strip.
@@ -7132,9 +7238,10 @@ pub const TOP_BAR_CLOCK_SIZE: c_int = theme::size::BODY;
 /// language that words it longest, Spanish and Catalan "12:00 p. m." (U+202F around the "p. m."),
 /// measured at 146 with the shipped `appfont.ttf` across all 13 shipped languages (English 129,
 /// Portuguese 141; a 24-hour face is 80). Digits share one advance, so the hour and minute never
-/// change it. The strip's viewport is solved against this ([`TAB_CLOCK_CLEAR`]): the face is never
+/// change it. The strip's viewport keeps clear of this ([`TAB_CLOCK_CLEAR`]): the face is never
 /// elided and never left out. A face measured wider than this in a future language moves this
-/// constant and, with it, where the strip starts to scroll.
+/// constant and, once the clock's end is the wider one ([`TAB_SIDE_CLEAR`]), where the strip starts
+/// to scroll.
 pub const TOP_BAR_CLOCK_MAX_W: f32 = 146.0;
 
 /// **The clock's layout box** for a face `w` wide: its right edge on [`TOP_BAR_CLOCK_RIGHT`] and its
@@ -7189,6 +7296,8 @@ pub fn overscan_rects(out: &mut Vec<(&'static str, Rect)>) {
     ));
     out.push(("profile chip", CHIP_FRAME));
     out.push(("profile chip, focused capsule", CHIP_CAP_MAX));
+    out.push(("room button, focused capsule", room_button::ROOM_CAP_MAX));
+    out.push(("room button, count plate", room_button::count_plate(room_button::ROOM_CAP_REST, 2.0 * room_button::COUNT_PLATE_H)));
 }
 
 /// The overscan rect and the strip's real geometry agree at the widest the strip is shown: six
@@ -7254,6 +7363,11 @@ pub struct StripRender {
     /// Home↔Library↔Search route flip rather than restart on the far side. It lived in `home.rs`
     /// while Home was the only screen the chip could be focused on.
     chip_expand: crate::Spring,
+    room_expand: crate::Spring,
+    room_wait: Option<f32>,
+    room_stand: Option<RoomStand>,
+    room_focused: bool,
+    pointer: bool,
     /// A running tab pulse (see [`TAB_PULSE_S`]): the pill's index in the captured faces and how
     /// long it has run. Time-driven rather than a spring on purpose: it is a one-shot ornament
     /// that must start and end at exactly rest, and it asks for its frames as motion
@@ -7277,6 +7391,13 @@ pub const TAB_PULSE_GLOW_BLUR: f32 = 14.0;
 struct TabPulse {
     idx: usize,
     age: f32,
+}
+
+#[derive(Clone, Copy)]
+struct RoomStand {
+    ride: crate::Spring,
+    reach: f32,
+    held: bool,
 }
 
 /// The pulse's envelope at `age` seconds: 0 at both ends, 1 at the peak (a half sine, so the
@@ -7340,8 +7461,65 @@ impl StripRender {
             tab_scroll: crate::Spring::at(0.0),
             top_strip: TabStrip::new(),
             chip_expand: crate::Spring::at(0.0),
+            room_expand: crate::Spring::at(0.0),
+            room_wait: None,
+            room_stand: None,
+            room_focused: false,
+            pointer: false,
             pulse: None,
         }
+    }
+
+    pub fn pointer_mode(&mut self, on: bool) {
+        self.pointer = on;
+    }
+
+    pub fn pointer_mode_on(&self) -> bool {
+        self.pointer
+    }
+
+    pub fn room_ride(&self) -> room_button::RoomRide {
+        match self.room_stand {
+            Some(stand) => room_button::RoomRide { pos: stand.ride.pos.max(self.chip_expand.pos), reach: Some(stand.reach) },
+            None => room_button::RoomRide::on_chip(self.chip_expand.pos),
+        }
+    }
+
+    fn stand_room(&mut self, on_room: bool, dt: f32) {
+        let ride = self.room_ride().pos;
+        if on_room && !self.room_focused && self.pointer && plx_machine::motion::moving(ride, 0.0, 0.0, dt) {
+            let reach = self.room_stand.map_or(ride, |stand| stand.reach.max(ride));
+            self.room_stand = Some(RoomStand { ride: crate::Spring::at(ride), reach, held: true });
+        }
+        self.room_focused = on_room;
+        if let Some(stand) = self.room_stand.as_mut() {
+            stand.held &= on_room;
+        }
+    }
+
+    fn return_room(&mut self, dt: f32) {
+        let chip = self.chip_expand.pos;
+        let folded = !plx_machine::motion::moving(self.room_expand.pos, 0.0, self.room_expand.vel, dt);
+        let Some(stand) = self.room_stand.as_mut() else { return };
+        if stand.held {
+            return;
+        }
+        stand.ride.step(chip, K_CHIP, dt);
+        if folded && !plx_machine::motion::moving(stand.ride.pos, chip, stand.ride.vel, dt) {
+            self.room_stand = None;
+        }
+    }
+
+    pub fn room_waiting(&mut self, waiting: bool) {
+        if !waiting {
+            self.room_wait = None;
+        } else if self.room_wait.is_none() {
+            self.room_wait = Some(0.0);
+        }
+    }
+
+    pub fn room_wait_age(&self) -> f32 {
+        self.room_wait.unwrap_or(0.0)
     }
 
     /// Start a pulse on pill `idx` (a restart if one is running). The application asks for it
@@ -7366,6 +7544,10 @@ impl StripRender {
     /// [`ChromeRead`] the rig lends the lift pass — see [`lift_profile_chip`].
     pub fn chip_expand_pos(&self) -> f32 {
         self.chip_expand.pos
+    }
+
+    pub fn room_expand_pos(&self) -> f32 {
+        self.room_expand.pos
     }
 
 }
@@ -7973,7 +8155,9 @@ pub const CHIP_CAP_MAX: Rect = chip_cap(1.0, CHIP_NAME_MAX);
 /// **How wide a profile name the bar leaves room for — the one function that keeps the unfurled
 /// chip and the track apart.** `track_w` is the strip's track ([`tab_track_w`]), centred on the
 /// screen, so its left edge is `(SCR_W - track_w) / 2`; the capsule's right edge, [`chip_cap`] at
-/// full unfurl, is the closed circle's plus the name's gap, the name and the tail. The budget is the
+/// full unfurl, is the closed circle's plus the name's gap, the name and the tail. In a Watch Party
+/// room (`in_room`) the room button rides after the chip, so its rest
+/// ([`room_button::ROOM_CAP_REST`]) stands in for the closed circle. The budget is the
 /// name width that leaves [`BAND_AIR`] between the two, capped at [`CHIP_NAME_MAX`] — and `0` when
 /// that room is under [`CHIP_NAME_MIN`], where the chip shows no name and its capsule stays the
 /// closed circle (see [`chip_cap`]).
@@ -7983,7 +8167,7 @@ pub const CHIP_CAP_MAX: Rect = chip_cap(1.0, CHIP_NAME_MAX);
 /// flat capsule: the owner's Belarusian strip (679 px once the Watchlist mark joined the bar) lost
 /// the glass for 7 px. The bar gains entries and its labels vary by language, so its width must
 /// never decide its material, and the clearance moved to the one party whose width is user data
-/// anyway. A 679 px track leaves 394.5 px of room, so the shipped bar keeps the whole 320; the
+/// anyway. Outside a room, a 679 px track leaves 394.5 px of room, so the shipped bar keeps the whole 320; the
 /// budget bites once the room falls under `CHIP_NAME_MAX`, past an 828 px track, and is `0` under
 /// `CHIP_NAME_MIN`, past 1300 px, both short of [`TAB_VIEW_MAX`]: one more pill wider than 133 px
 /// on today's widest strip is already in that range, so a change to the strip can shorten the
@@ -7992,8 +8176,8 @@ pub const CHIP_CAP_MAX: Rect = chip_cap(1.0, CHIP_NAME_MAX);
 /// The owner of the chip's text re-asks when either input changes (`app::chrome::ChromeSnapshot`:
 /// the strip's widths with `tabs_generation`, the label with the profile), because the elision
 /// belongs to its captured publication and drawing measures nothing.
-pub fn chip_name_budget(track_w: f32) -> f32 {
-    let circle = chip_cap(0.0, 0.0);
+pub fn chip_name_budget(track_w: f32, in_room: bool) -> f32 {
+    let circle = if in_room { room_button::ROOM_CAP_REST } else { chip_cap(0.0, 0.0) };
     let track_left = (crate::consts::SCR_W - track_w) * 0.5;
     let room = track_left - BAND_AIR - (circle.x + circle.w) - (CHIP_NAME_GAP + CHIP_NAME_TAIL);
     if room < CHIP_NAME_MIN {
@@ -8269,11 +8453,15 @@ impl StripRender {
         // screen happens to own the focus this frame — the same reason the capsules and the track's
         // weight are. It is also why [`TopFocus`] is one value: with a separate `chip: bool` beside
         // `focused`, a screen could hand down a lit chip AND a lit pill.
+        let on_room = matches!(focus, TopFocus::Room);
+        self.stand_room(on_room, dt);
         self.chip_expand.step(
             if matches!(focus, TopFocus::Chip) { 1.0 } else { 0.0 },
             K_CHIP,
             dt,
         );
+        self.room_expand.step(if on_room { 1.0 } else { 0.0 }, K_CHIP, dt);
+        self.return_room(dt);
         // The bar is CONTINUOUS chrome across the Home↔Library route change and the capsule has to
         // start travelling on the PRESS frame, before the route flips — so the selection is the
         // NAV's pending one whenever there is one, exactly as `library::view_section` is the
@@ -8304,6 +8492,15 @@ impl StripRender {
                 pulse.age = pulse.age + dt; // the strip's own step, as its springs take
                 if pulse.age < TAB_PULSE_S {
                     self.pulse = Some(pulse);
+                    plx_machine::motion::report::note_motion();
+                }
+            });
+        }
+        if let Some(age) = self.room_wait.as_mut() {
+            plx_machine::motion::report::decorative(|| match plx_machine::motion::held_clock_ms() {
+                Some(held) => *age = (held as f32 / 1000.0) % room_button::WAIT_PULSE_S,
+                None => {
+                    *age = (*age + dt) % room_button::WAIT_PULSE_S;
                     plx_machine::motion::report::note_motion();
                 }
             });
@@ -9866,7 +10063,7 @@ pub fn rating_group(
     // returns is the drawn width, not a second measurement (the host test compares it with
     // rating_group_w).
     rating_walk(x, caption, cells, measure, |part, span| match part {
-        RatingPart::Caption => text(caption, span.x, base, theme::size::MICRO, theme::TEXT_TERTIARY, 0),
+        RatingPart::Caption => text(caption, span.x, base, theme::size::MICRO, theme::hero::INK_TERTIARY, 0),
         RatingPart::Mark(layers) => {
             // every layer rides the SAME rect, so all of them rasterize at one size from one
             // viewBox and register exactly — see `ui/icons.rs`'s note on the layered marks
@@ -9877,9 +10074,9 @@ pub fn rating_group(
         }
         RatingPart::Value(v) => {
             let ty = plx_gfx::text::text_vcenter_y(theme::size::LABEL, 0, cy);
-            text(v, span.x, ty, theme::size::LABEL, theme::TEXT_PRIMARY, 0);
+            text(v, span.x, ty, theme::size::LABEL, theme::hero::INK_PRIMARY, 0);
         }
-        RatingPart::Suffix(s) => text(s, span.x, base, theme::size::MICRO, theme::TEXT_TERTIARY, 0),
+        RatingPart::Suffix(s) => text(s, span.x, base, theme::size::MICRO, theme::hero::INK_TERTIARY, 0),
     })
 }
 
@@ -10185,4 +10382,62 @@ fn a_channel_logo_is_requested_as_a_png_and_every_other_card_art_as_a_jpeg() {
     let thumb = card_art_request(&Art::Thumb { sid: 3, key: "/t/1", res: (10, 10) }).unwrap();
     assert!(!thumb.png);
     assert_eq!(card_art_request(&Art::Poster(None)), None);
+}
+
+#[cfg(test)]
+#[test]
+fn profile_chip_notice_dot_sits_on_top_right_corner_and_fades_with_unfurl() {
+    let cap = chip_cap(0.0, 0.0);
+    let dot_rect = notice_dot_rect(cap);
+    assert_eq!(dot_rect.y, crate::consts::MARGIN_Y);
+    assert_eq!(dot_rect.x + dot_rect.w, cap.x + cap.w + BAND_BADGE_OUT);
+    assert_eq!((dot_rect.w, dot_rect.h), (NOTICE_DOT_D, NOTICE_DOT_D));
+
+    let chip = |notice: bool| ProfileChipRead {
+        src: 0,
+        thumb: "",
+        initial: c"G",
+        name: c"Guest",
+        name_w: 60.0,
+        notice,
+    };
+
+    let off = crate::draw_census::capture_rrects(|| {
+        profile_chip_with(Painter::recording(), chip(false), 0.0, None);
+    });
+    assert!(
+        off.iter().all(|f| f.rect != dot_rect),
+        "no dot when notice is false"
+    );
+
+    let rest = crate::draw_census::capture_rrects(|| {
+        profile_chip_with(Painter::recording(), chip(true), 0.0, None);
+    });
+    let fill = rest
+        .iter()
+        .find(|f| f.rect == dot_rect)
+        .expect("dot drawn on resting chip");
+    assert_eq!(fill.col, theme::ACCENT);
+
+    let open = crate::draw_census::capture_rrects(|| {
+        profile_chip_with(Painter::recording(), chip(true), 1.0, None);
+    });
+    assert!(
+        open.iter().all(|f| f.rect != dot_rect),
+        "dot fades out once chip unfurls"
+    );
+
+    let lifted = crate::draw_census::capture_rrects(|| {
+        lift_profile_chip_on(
+            Painter::recording(),
+            chip(true),
+            0.0,
+            None,
+            LiftGround::Flat,
+        );
+    });
+    assert!(
+        lifted.iter().any(|f| f.rect == dot_rect && f.col == theme::ACCENT),
+        "lifted opener chip keeps the same dot"
+    );
 }

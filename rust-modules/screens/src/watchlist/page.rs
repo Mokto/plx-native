@@ -1262,7 +1262,11 @@ impl WatchlistScreen {
             BackStep::Top => {
                 let column = focus.and_then(|key| self.page.cell_of(key.elem)).map_or(0, |index| index % COLS);
                 match self.page.cells.get(column).or_else(|| self.page.cells.last()) {
-                    Some(cell) => self.seat_own(FocusTarget::Elem(FocusKey { entry: self.page.entry, elem: cell.elem }), fx),
+                    Some(cell) => {
+                        let to = FocusKey { entry: self.page.entry, elem: cell.elem };
+                        self.stack.arrive(Sec::Items); // the first-row card rises from rest as on UP
+                        self.seat_own(FocusTarget::Elem(to), fx);
+                    }
                     None => self.seat_own(FocusTarget::ContainerGroup(HEADER_GROUP), fx),
                 }
             }
@@ -1277,6 +1281,10 @@ impl WatchlistScreen {
     /// A non-card element activated, by an `Activate` (a `Bare` element, a pointer) or by a committed
     /// press on it (the strip's `Control` elements): Try again, the Sort & Filter pill, the strip.
     fn activate<H: ContentLike>(&mut self, elem: u32, fx: &mut Effects<'_, H>) -> Handled {
+        if let Some(req) = crate::registry::room_press(elem) {
+            fx.push(Fx::App(crate::registry::AppFx::Loop(req)));
+            return Handled::Yes;
+        }
         match elem {
             RETRY_ELEM => self.route(WatchlistOut::Retry, fx),
             PILL_ELEM => self.route(WatchlistOut::OpenOptions, fx),
@@ -1657,6 +1665,7 @@ impl<H: ContentLike> Screen<H> for WatchlistScreen {
         self.stack.view(&self.page).opener_departing::<H>(key)
     }
     fn glides(&self) -> bool { true }
+    fn held_step_ms(&self) -> Option<u32> { Some(crate::registry::CARD_REPEAT_MS) }
     fn name(&self) -> &'static str {
         Self::WORD
     }

@@ -93,6 +93,10 @@ fn every_field_readout_and_detail_fits_its_column_in_every_language() {
             let local = captured(ProfilePrefs { dolby_vision_mode: Some(mode), ..Default::default() });
             check_field_section(&format!("{tag} dolby_vision={mode:?}"), &FieldListInputs { local: &local, ..playback(Quality::Original, DirectPlayMode::Auto) }, &mut out);
         }
+        for mode in plx_plex::plex::session::RemoteControl::LADDER {
+            let local = captured(ProfilePrefs { remote_control: Some(mode), ..Default::default() });
+            check_field_section(&format!("{tag} remote_control={mode:?}"), &FieldListInputs { local: &local, ..playback(Quality::Original, DirectPlayMode::Auto) }, &mut out);
+        }
 
         for mode in MarkerSkipMode::LADDER {
             let mut inputs = playback(Quality::Original, DirectPlayMode::Auto);
@@ -143,12 +147,14 @@ fn every_picker_level_fits_its_column_in_every_language() {
         for kind in [Kind::Playback, Kind::AudioSubtitles] {
             let prefs = AudioPreferences::default();
             let fields: &[PickerKind] = match kind {
-                Kind::Playback => &[PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleColor, PickerKind::NextEpisode, PickerKind::DeckPress, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::UriEngine, PickerKind::DolbyVision, PickerKind::IntroSkip, PickerKind::CreditsSkip],
+                Kind::Playback => &[PickerKind::Quality, PickerKind::DirectPlay, PickerKind::NextEpisode, PickerKind::DeckPress, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::RemoteControl, PickerKind::UriEngine, PickerKind::DolbyVision, PickerKind::IntroSkip, PickerKind::CreditsSkip],
                 Kind::AudioSubtitles => &[PickerKind::AudioLanguage, PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::ForcedSubtitles],
             };
-            // The Interface resolution picker is opened from the Settings root, not a field list.
+            // The Interface resolution and Detail page autoplay pickers open from the Settings root, not a field list.
             let fields: Vec<PickerKind> = fields.iter().copied()
-                .chain((kind == Kind::Playback).then_some(PickerKind::UiResolution)).collect();
+                .chain((kind == Kind::Playback).then_some(PickerKind::UiResolution))
+                .chain((kind == Kind::Playback).then_some(PickerKind::DetailAutoplay))
+                .collect();
             for field in fields {
                 let current = resolve_with_marker(field, Quality::Original, DirectPlayMode::Auto, Some(&prefs), marker_grants(), UiResolution::default(), crate::registry::empty_fixture());
                 let section = options_with_marker(field, Quality::Original, DirectPlayMode::Auto, Some(&prefs), marker_grants()).into_iter()
@@ -215,6 +221,7 @@ fn the_subtitle_mode_readouts_are_pinned_in_every_language() {
         ("ca", "Àudio en un altre idioma"),
         ("hr", "Kada zvuk nije na jeziku titlova"),
         ("sq", "Audio në gjuhë tjetër"),
+        ("zh", "音频非字幕语言时"),
     ];
     for (tag, _) in WANT {
         assert!(SHIPPED.iter().any(|p| p.tag() == *tag), "{tag} is pinned but no longer shipped");
@@ -258,8 +265,8 @@ fn every_explanation_under_a_title_fits_the_column_in_every_language() {
     const MAX_COPY_LINES: usize = 5;
     let _serial = plx_base::testlock::serial();
     let layout = RouteLayout::screen();
-    let all_fields = [PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleColor,
-        PickerKind::NextEpisode, PickerKind::DeckPress, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::UriEngine, PickerKind::DolbyVision, PickerKind::IntroSkip, PickerKind::CreditsSkip, PickerKind::UiResolution, PickerKind::AudioLanguage, PickerKind::SubtitleMode,
+    let all_fields = [PickerKind::Quality, PickerKind::DirectPlay,
+        PickerKind::NextEpisode, PickerKind::DeckPress, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::RemoteControl, PickerKind::UriEngine, PickerKind::DolbyVision, PickerKind::DetailAutoplay, PickerKind::IntroSkip, PickerKind::CreditsSkip, PickerKind::UiResolution, PickerKind::AudioLanguage, PickerKind::SubtitleMode,
         PickerKind::SubtitleLanguage, PickerKind::ForcedSubtitles];
     let mut out = Vec::new();
     for language in SHIPPED {
@@ -315,7 +322,8 @@ fn the_playback_page_names_its_profile_or_asks_for_one_in_every_language() {
         // line is a full sentence, and the Force note follows it in the same paragraph.
         let force_note = plx_os::i18n::msg::settings_playback_force_note();
         let profile_line = named_forced.strip_suffix(force_note).unwrap_or(&named_forced).trim_end();
-        assert!(!named_forced.contains('\n') && profile_line.ends_with('.'), "{tag}: {named_forced:?}");
+        // The sentence keeps its OWN full stop: Chinese writes U+3002, not U+002E.
+        assert!(!named_forced.contains('\n') && (profile_line.ends_with('.') || profile_line.ends_with('。')), "{tag}: {named_forced:?}");
         let unseated_forced = copy_text(Subject::Page(Kind::Playback), "", DirectPlayMode::Forced, &Whose::Nobody).into_owned();
         assert_eq!(unseated_forced, unseated, "{tag}");
     }
@@ -328,8 +336,8 @@ fn the_playback_page_names_its_profile_or_asks_for_one_in_every_language() {
 #[test]
 fn each_local_picker_has_its_own_explanation_in_every_language() {
     let _serial = plx_base::testlock::serial();
-    let fields = [PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleColor,
-        PickerKind::NextEpisode, PickerKind::DeckPress, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::UriEngine, PickerKind::DolbyVision, PickerKind::IntroSkip, PickerKind::CreditsSkip];
+    let fields = [PickerKind::Quality, PickerKind::DirectPlay,
+        PickerKind::NextEpisode, PickerKind::DeckPress, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::RemoteControl, PickerKind::UriEngine, PickerKind::DolbyVision, PickerKind::IntroSkip, PickerKind::CreditsSkip];
     for language in SHIPPED {
         let _guard = language_on_this_thread_for_test(language);
         let tag = language.tag();

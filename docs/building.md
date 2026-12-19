@@ -18,6 +18,13 @@ Windows and needs no webOS NDK; run `tools/sim.ps1 setup` there.
 - The **pinned stable Rust toolchain** (`channel` in `rust-modules/rust-toolchain.toml`) with the `armv7-unknown-linux-gnueabi` rust-std and `clippy` (the lint gate). No nightly, no `rust-src`.
 - **CMake** — the normal build cross-compiles Sentry Native, and `ci/build-sentry-native.sh` stops
   with an explicit error without it.
+- OpenSSH, for the tools that connect to the TV. Before the first connection, obtain the
+  TV's SSH host public key through a trusted channel, such as a trusted console, and add it
+  to your OpenSSH known hosts file (normally `~/.ssh/known_hosts`) under the address used by
+  the tools. If you collect a candidate key with `ssh-keyscan`, compare its fingerprint with
+  one obtained independently from the TV before adding it. Unknown and changed keys are
+  refused. If the TV legitimately changes keys, verify the replacement before updating the
+  record.
 - `sshpass`, for the deploy/run targets that talk to a television. Optional if your ssh key is
   authorized on it: `tools/tv-ssh` tries the key first and falls back to the password only when the
   key is refused.
@@ -107,9 +114,13 @@ Several simulators run side by side, which the television cannot — prefer it f
 data-layer work. It **cannot** answer frame rate (different GPU), text rasterization, or anything
 about LG's decoder and video plane. Those need the set.
 
-`.github/workflows/simulators.yml` links and launches the Linux and macOS variants when shared
-simulator inputs change. Linux runs a 1920x1080 screenshot smoke test under Xvfb; macOS performs
-the same smoke test through its native window server. The Windows job parses `tools/sim.ps1` with
+`.github/workflows/simulators.yml` runs on `ubuntu-latest` for every PR that touches shared
+simulator inputs: it builds and launches the Linux simulator under Xvfb (with the desktop
+`--no-default-features --features sim,play-feed` link check, all committed replay fixtures, and a
+1920x1080 screenshot smoke test) alongside the bundled FFmpeg/ASS host tests. The macOS job runs on
+every push to `main`/`release/v*` (and `workflow_dispatch`), and on PRs only when a path in
+`ci/macos-paths.txt` changes, performing the macOS build, app-feature link, and native window-server
+smoke test. The Windows job parses `tools/sim.ps1` with
 Windows PowerShell 5.1 and PowerShell 7. Hosted Windows runners cannot boot WSLg, so Linux runtime
 coverage is the runtime half of the Windows/WSLg path until a native Windows binary exists.
 The workflow is path-filtered, so do not make `Simulator CI` a required status check: GitHub leaves

@@ -303,10 +303,15 @@ info() { printf '  · %s\n' "$*"; }
 
 # ---------------------------------------------------------------- wake -------
 ensure_awake() {
-  if tvq true; then ok "TV reachable"; return 0; fi
+  local rc
+  tvq true; rc=$?
+  if [ "$rc" -eq 0 ]; then ok "TV reachable"; return 0; fi
+  if [ "$rc" -eq 78 ]; then bad "TV SSH host key not verified — verify the TV host key and update known_hosts (see docs/building.md)"; return 78; fi
   info "TV asleep — waking"
   "$REPO/.agents/skills/wake-tv/wake-tv.sh" >/dev/null 2>&1
-  if tvq true; then ok "TV woken"; return 0; fi
+  tvq true; rc=$?
+  if [ "$rc" -eq 0 ]; then ok "TV woken"; return 0; fi
+  if [ "$rc" -eq 78 ]; then bad "TV SSH host key not verified — verify the TV host key and update known_hosts (see docs/building.md)"; return 78; fi
   bad "TV unreachable (see the wake-tv skill)"; return 1
 }
 
@@ -1150,7 +1155,7 @@ selftest_key_doors_in() {  # $1 = scratch file
     "cmd_press player.control.5" "cmd_press player.section.0" "cmd_press player.failure.try_again"
     "cmd_press player.failure.play_automatically" "cmd_press more.fold.next" "cmd_press more.fold.from_beginning"
     "cmd_press more.rung.auto" "cmd_press menu.audio.0" "cmd_press menu.sub.1" "cmd_press menu.off"
-    "cmd_press menu.forced" "cmd_press menu.hit.2"
+    "cmd_press menu.forced" "cmd_press menu.hit.2" "cmd_press watch-party.watch" "cmd_press player.room.play_anyway"
   )
   local door
   for door in "${refused[@]}"; do
@@ -1254,7 +1259,8 @@ nav.home"; do
              player.control.next player.control.previous player.control.next_episode player.control.from_beginning \
              player.control.skip player.control.5 player.section.0 player.section.1 player.failure.try_again \
              player.failure.play_automatically more.fold.previous more.fold.next more.fold.from_beginning more.rung.auto \
-             more.rung.p720 menu.audio.0 menu.sub.1 menu.off menu.forced menu.hit.2; do
+             more.rung.p720 menu.audio.0 menu.sub.1 menu.off menu.forced menu.hit.2 watch-party.watch \
+             player.room.play_anyway; do
     if a11y_token press "$aid" >/dev/null 2>&1; then bad "a press of $aid without --rk was accepted"; return 1; fi
     [ "$(a11y_token press "$aid" 4321)" = "press:$aid@4321" ] || { bad "press of $aid with --rk was not sent as press:<id>@<rk>"; return 1; }
     [ "$(a11y_token focus "$aid")" = "focus:$aid" ] || { bad "focus of $aid was refused"; return 1; }
@@ -1516,7 +1522,7 @@ a11y_subject_ok() {  # $1 = a ratingKey / subject
 # so `press` cannot name them and refuses them (a Watchlist title no server holds: the safe side).
 a11y_subject_bearing() {  # $1 = a full accessibility id
   case "$1" in
-    *.card.*|detail.episodes.*|detail.season.*|filmography.row.*|livetv.guide.*|catalog.primary|home.hero.play|home.hero.info|home.hero.watchlist|detail.hero.play|detail.hero.restart|detail.hero.trailer|detail.hero.mark_watched|detail.hero.mark_unwatched|detail.hero.watchlist|itemmenu.*|versions.row.*|player.control.previous|player.control.next|player.control.next_episode|player.control.from_beginning|player.control.skip|player.control.[0-9]*|player.section.*|player.failure.try_again|player.failure.play_automatically|more.fold.previous|more.fold.next|more.fold.from_beginning|more.rung.*|menu.audio.*|menu.sub.*|menu.off|menu.forced|menu.hit.*) return 0 ;;
+    *.card.*|detail.episodes.*|detail.season.*|filmography.row.*|livetv.guide.*|catalog.primary|home.hero.play|home.hero.info|home.hero.watchlist|detail.hero.play|detail.hero.restart|detail.hero.trailer|detail.hero.mark_watched|detail.hero.mark_unwatched|detail.hero.watchlist|itemmenu.*|versions.row.*|player.control.previous|player.control.next|player.control.next_episode|player.control.from_beginning|player.control.skip|player.control.[0-9]*|player.section.*|player.failure.try_again|player.failure.play_automatically|more.fold.previous|more.fold.next|more.fold.from_beginning|more.rung.*|menu.audio.*|menu.sub.*|menu.off|menu.forced|menu.hit.*|watch-party.watch|player.room.play_anyway) return 0 ;;
   esac
   return 1
 }
@@ -1664,7 +1670,7 @@ cmd_screen() {
   # match it with grep on the collapsed text rather than a shell glob over embedded newlines --
   # the glob form silently took the failure branch on a reply that was in fact successful.
   local reply flat
-  reply=$(tv "script -qc \"luna-send -n 1 -f luna://com.webos.service.tvpower/power/$method '{}'\" /dev/null" 2>/dev/null)
+  reply=$(tv "sleep 6 | script -qc \"luna-send -n 1 -f luna://com.webos.service.tvpower/power/$method '{}'\" /dev/null" 2>/dev/null)
   flat=$(printf '%s' "$reply" | tr -d '\r\n' | tr -s ' ')
   if printf '%s' "$flat" | grep -q '"returnValue": *true'; then
     ok "panel $want ($(printf '%s' "$flat" | sed -n 's/.*"state": *"\([^"]*\)".*/\1/p'))"
@@ -1697,7 +1703,7 @@ cmd_screen() {
 # changed and nothing is injected; `fg` only reads the foreground app (read-only: advisory lock, no lease,
 # and an asleep set is never woken: it reports that nothing was read, which is not "idle").
 fg_app() {
-  tvq "script -qc \"luna-send -n 1 -f luna://com.webos.applicationManager/getForegroundAppInfo '{}'\" /dev/null" \
+  tvq "sleep 6 | script -qc \"luna-send -n 1 -f luna://com.webos.applicationManager/getForegroundAppInfo '{}'\" /dev/null" \
     | tr -d '\r\n' | tr -s ' ' | sed -En 's/.*"appId": *"([^"]*)".*/\1/p'
 }
 launch_app() {  # $1 = app id. -i keeps the subscriber open for the launch to take (see relaunch).
@@ -1762,14 +1768,37 @@ cmd_sound() {
   else require_lock "tv-session sound $want"; fi
   ensure_awake || exit 1
 
+  # The audio service's name is firmware-dependent: newer sets answer
+  # `com.webos.service.audio`, Rockhopper 3.9.3 answers `com.webos.audio` and reports the
+  # older name as "Service does not exist". Decided here so `status` (which skips the
+  # setter block below) resolves the same door.
+  local AUDIO_SERVICE=com.webos.service.audio
+  if ! tv "sleep 6 | script -qc \"luna-send -n 1 -f luna://$AUDIO_SERVICE/getVolume '{}'\" /dev/null" 2>/dev/null |
+       tr -d '\r\n' | tr -s ' ' | grep -q '"returnValue": *true'; then
+    AUDIO_SERVICE=com.webos.audio
+  fi
+
   if [ "$want" != status ]; then
     # `luna-send` silently no-ops without a controlling TTY -- the house `script -qc` wrapper,
     # same as every other luna call against this television.
     local reply flat
-    reply=$(tv "script -qc \"luna-send -n 1 -f luna://com.webos.service.audio/setMuted '{\\\"muted\\\":$muted}'\" /dev/null" 2>/dev/null)
+    reply=$(tv "sleep 6 | script -qc \"luna-send -n 1 -f luna://$AUDIO_SERVICE/setMuted '{\\\"muted\\\":$muted}'\" /dev/null" 2>/dev/null)
     flat=$(printf '%s' "$reply" | tr -d '\r\n' | tr -s ' ')
     if ! printf '%s' "$flat" | grep -q '"returnValue": *true'; then
-      bad "sound $want refused: $flat"; return 1
+      # Rockhopper 3.9.3 answers the older name with an explicit missing-service verdict
+      # ("Service does not exist: com.webos.service.audio.") and carries the same verbs on
+      # `com.webos.audio`. Fall back ONLY for that verdict: a timeout, an empty reply or any
+      # other refusal stays a failure, or a wedged set would read as "muted".
+      case "$flat" in
+        *"Service does not exist: com.webos.service.audio."*)
+          AUDIO_SERVICE=com.webos.audio
+          reply=$(tv "sleep 6 | script -qc \"luna-send -n 1 -f luna://$AUDIO_SERVICE/setMuted '{\\\"muted\\\":$muted}'\" /dev/null" 2>/dev/null)
+          flat=$(printf '%s' "$reply" | tr -d '\r\n' | tr -s ' ')
+          ;;
+      esac
+      if ! printf '%s' "$flat" | grep -q '"returnValue": *true'; then
+        bad "sound $want refused: $flat"; return 1
+      fi
     fi
   fi
 
@@ -1777,7 +1806,7 @@ cmd_sound() {
   # match it with grep/sed on the collapsed text rather than a shell glob over embedded newlines --
   # see cmd_screen's own note on the same trap.
   local vreply vflat seen_muted vol
-  vreply=$(tv "script -qc \"luna-send -n 1 -f luna://com.webos.service.audio/getVolume '{}'\" /dev/null" 2>/dev/null)
+  vreply=$(tv "sleep 6 | script -qc \"luna-send -n 1 -f luna://$AUDIO_SERVICE/getVolume '{}'\" /dev/null" 2>/dev/null)
   vflat=$(printf '%s' "$vreply" | tr -d '\r\n' | tr -s ' ')
   if ! printf '%s' "$vflat" | grep -q '"returnValue": *true'; then
     bad "sound $want: getVolume refused: $vflat"; return 1

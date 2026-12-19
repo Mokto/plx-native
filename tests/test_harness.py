@@ -24,6 +24,7 @@ tomorrow that breaks one of them should fail here rather than on the television.
 """
 import array
 import concurrent.futures
+import contextlib
 import functools
 import hashlib
 import http.client
@@ -462,15 +463,15 @@ class ReplayFixtures(unittest.TestCase):
         """Actual CLI and actual guard, without executing any outbound operation."""
         source = os.path.join(self.FIXTURES, 'v13-owned-input-content')
         expected = {
-            'manifest.json': 'f9adabb20df57e315ddc8fd0867b9db39c300ca4aeaeb2a3a94d1f1c3b071f06',
-            'rec-0000.jsonl': '547a2bc225dd1ece202640e96d39d9cd18f7c9010df978e390ea6ee1dd8ec041',
+            'manifest.json': '0da8c0fe38f6df5b29ea7d0f2c2dd922dd7ea39a6b74b6c88c4f035d49dcefc2',
+            'rec-0000.jsonl': '2cc1408d932e129d57dac35f0828cbcf9a4b0e117039a95d07d97d3652a7de39',
         }
         for name, digest in expected.items():
             with open(os.path.join(source, name), 'rb') as f:
                 self.assertEqual(hashlib.sha256(f.read()).hexdigest(), digest)
         with open(os.path.join(source, 'manifest.json'), encoding='utf-8') as f:
             original = json.load(f)
-        self.assertEqual((original['schema'], original['state_fp']), (3, 9368468189897822625))
+        self.assertEqual((original['schema'], original['state_fp']), (3, 3772608885829533727))
         with tempfile.TemporaryDirectory() as root:
             subprocess.run(['git', 'init', '-q', root], check=True)
             fixtures = os.path.join(root, 'tests', 'fixtures', 'replay')
@@ -486,6 +487,8 @@ class ReplayFixtures(unittest.TestCase):
                      ('raw-producer', ('anchor',), 'DELETE', True),
                      ('legal-enum', ('init', 'data', 'ui_preferences', 'subtitle_size'), 'large', True),
                      ('unknown-fp', ('state_fp',), 15567541324829359260, False),
+                     ('pre-update-panel-v13-fp', ('state_fp',), 1498487601443044761, False),
+                     ('pre-media-delete-v13-fp', ('state_fp',), 9368468189897822625, False),
                      ('pre-whats-on-v13-fp', ('state_fp',), 8363262880582770195, False),
                      ('pre-channels-shelf-v13-fp', ('state_fp',), 2884821880834123965, False),
                      ('pre-hero-row-v13-fp', ('state_fp',), 13368307521658900119, False),
@@ -705,8 +708,8 @@ class ReplayFixtures(unittest.TestCase):
             '6-settings-family': 4239819007634745513,
             '12-filmography-detail-return': 4239819007634745513,
             '12-filmography-detail-return-current': 13512213413816145485,
-            'v13-owned-input-content': 9368468189897822625,
-            '13-by-id-filmography': 9368468189897822625,
+            'v13-owned-input-content': 3772608885829533727,
+            '13-by-id-filmography': 3772608885829533727,
         })
 
     def _tool(self, *args):
@@ -810,6 +813,15 @@ class ReplayFixtures(unittest.TestCase):
                     changed = copy.deepcopy(header)
                     changed['init']['data']['ui_preferences'][key] = variant
                     check(changed, 0)
+            # Size and position may also be numbers inside their domains (a profile's own pick).
+            for key, (low, high, step) in tool['UI_NUMBERS'].items():
+                for number, expected in ((low, 0), (low + step, 0), (high, 0), (low - step, 1), (high + step, 1), (str(low), 1)):
+                    changed = copy.deepcopy(header)
+                    changed['init']['data']['ui_preferences'][key] = number
+                    check(changed, expected)
+            changed = copy.deepcopy(header)
+            changed['init']['data']['ui_preferences']['subtitle_position'] = 105
+            check(changed, 1)
             for key in ('install_language', 'running_language'):
                 for language in tool['LANGUAGE_ENUM']:
                     changed = copy.deepcopy(header)
@@ -832,6 +844,9 @@ class ReplayFixtures(unittest.TestCase):
             check(changed, 0)
             for key in prefs:
                 for invalid in ('PrivateCredentialSentinel', 'unknown', 'ORIGINAL', None, True, 42, [], {}):
+                    low, high, step = tool['UI_NUMBERS'].get(key, (1, 0, 1))
+                    if type(invalid) is int and low <= invalid <= high and invalid % step == 0:
+                        continue  # a number in the setting's own domain (42 px is a size) is admitted above
                     changed = copy.deepcopy(header)
                     changed['init']['data']['ui_preferences'][key] = invalid
                     check(changed, 1)
@@ -866,14 +881,22 @@ class ReplayFixtures(unittest.TestCase):
         session = (root / 'rust-modules/plex/src/plex/session.rs').read_text()
         options = (root / 'rust-modules/plex/src/plex/session/playback_options.rs').read_text()
         # Read only the reviewed fieldless enum declarations: no soft-parse aliases or labels.
-        types = dict(playback_quality='PlaybackQuality', subtitle_tone='SubtitleTone', subtitle_size='SubtitleSize',
-                     subtitle_position='SubtitlePosition', hdr_overlay_brightness='HdrOverlayBrightness',
+        types = dict(playback_quality='PlaybackQuality', subtitle_tone='SubtitleTone', hdr_overlay_brightness='HdrOverlayBrightness',
                      next_episode_mode='NextEpisodeMode', skip_interval='SkipInterval', deck_press='DeckPress',
                      instant_dpad_seeking='InstantDpadSeeking', uri_engine='UriEngine', dolby_vision_mode='DolbyVisionMode')
         for key, name in types.items():
             source = options if key in ('instant_dpad_seeking', 'uri_engine', 'dolby_vision_mode') else session
             body = re.search(r'pub enum ' + name + r' \{(.*?)\n\}', source, re.S).group(1)
             self.assertEqual(tuple(re.findall(r'#\[serde\(rename = "([^"]+)"\)\]', body)), tool['UI_ENUMS'][key])
+        # Size and position are numbers with named presets: the names are the deserializer's own list,
+        # the numeric domain its consts.
+        for key, name, low, high, step in (('subtitle_size', 'SubtitleSize', 'MIN_PX', 'MAX_PX', None),
+                                           ('subtitle_position', 'SubtitlePosition', 'MIN_PX', 'MAX_PX', 'STEP_PX')):
+            de = re.search(r"impl<'de> Deserialize<'de> for " + name + r" \{.*?unknown_variant\(&name, &\[(.*?)\]\)", session, re.S).group(1)
+            self.assertEqual(tuple(re.findall(r'"([^"]+)"', de)), tool['UI_ENUMS'][key])
+            impl = re.search(r'impl ' + name + r' \{(.*?)\n\}', session, re.S).group(1)
+            const = lambda c: int(re.search(r'pub const ' + c + r': u16 = (\d+);', impl).group(1))
+            self.assertEqual(tool['UI_NUMBERS'][key], (const(low), const(high), const(step) if step else 1))
         direct = re.search(r'pub enum DirectPlayMode \{(.*?)\n\}', session, re.S).group(1)
         self.assertEqual(tuple(v.lower() for v in re.findall(r'^    (\w+),', direct, re.M)), tool['UI_ENUMS']['direct_play_mode'])
         ladder = re.search(r'pub enum UnderPostersLadder \{(.*?)\n\}', session, re.S).group(1)
@@ -3467,6 +3490,72 @@ class FixtureKeepAlive(unittest.TestCase):
             )
 
 
+class NetcondControl(unittest.TestCase):
+    def test_cli_default_creates_and_cleans_up_a_private_control(self):
+        def start(_listen, _target, mode, **_kwargs):
+            self.assertEqual(os.stat(os.path.dirname(mode.path)).st_mode & 0o777, 0o700)
+            self.assertEqual(mode.read(), "stall")
+            return mock.Mock(), 0
+
+        with mock.patch.object(sys, "argv", ["netcond", "--mode", "stall"]), \
+             mock.patch.object(netcond, "start_proxy", side_effect=start) as proxy, \
+             mock.patch.object(netcond.threading, "Event"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(netcond.main(), 0)
+        self.assertFalse(os.path.exists(proxy.call_args.args[2].path))
+
+    def test_control_requires_a_private_parent(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "mode")
+            os.chmod(d, 0o755)
+            with self.assertRaises(PermissionError):
+                netcond._create_control(path, "pass")
+            self.assertFalse(os.path.lexists(path))
+
+    def test_cli_refuses_existing_control_without_overwriting_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "mode")
+            with open(path, "w") as f:
+                f.write("previous")
+            with mock.patch.object(sys, "argv", ["netcond", "--control", path]), \
+                 contextlib.redirect_stderr(io.StringIO()) as stderr, \
+                 mock.patch.object(netcond, "start_proxy") as start:
+                with self.assertRaises(SystemExit) as result:
+                    netcond.main()
+            self.assertEqual(result.exception.code, 2)
+            self.assertIn("cannot create control file", stderr.getvalue())
+            start.assert_not_called()
+            with open(path) as f:
+                self.assertEqual(f.read(), "previous")
+
+    def test_control_stays_private_and_ignores_unsafe_replacements(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "mode")
+            netcond._create_control(path, "pass")
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+            mode = netcond.Mode(path, "reject")
+            self.assertEqual(mode.read(), "pass")
+            target = os.path.join(d, "other")
+            netcond._create_control(target, "stall")
+            os.unlink(path)
+            os.symlink(target, path)
+            with self.assertRaises(FileExistsError):
+                netcond._create_control(path, "reject")
+            self.assertEqual(mode.read(), "pass")
+            with open(target) as f:
+                self.assertEqual(f.read(), "stall")
+            os.unlink(path)
+            os.mkfifo(path, 0o600)
+            self.assertEqual(mode.read(), "pass")
+            os.unlink(path)
+            os.link(target, path)
+            self.assertEqual(mode.read(), "pass")
+            os.unlink(path)
+            os.chmod(target, 0o644)
+            os.replace(target, path)
+            self.assertEqual(mode.read(), "pass")
+
+
 class NetcondRate(unittest.TestCase):
     """`tools/netcond.py`'s `rate:<kbps>` — the mode LG #43 CASE1's legs are produced with.
 
@@ -3501,7 +3590,7 @@ class NetcondRate(unittest.TestCase):
         self.origin, oport = netcond.start_origin(self.N)
         self.addCleanup(self.origin.close)
         self.mode = netcond.Mode(self.ctl, "pass")
-        self._set("pass")
+        netcond._create_control(self.ctl, "pass")
         self.proxy, self.port = netcond.start_proxy(
             0,
             ("127.0.0.1", oport),
@@ -10000,6 +10089,21 @@ impl PersonOwnerGateFixture {
         self.assertIn(base + "alias.rs:1", out)
 
     @_grades("globals")
+    def test_globals_ledger_sees_the_television_face_reader(self):
+        """The television face's boot reading is a process-global: a machine takes it from `ScreenInputs`."""
+        r = self._plant_many({
+            "_check_deps_tv_face_direct.rs": "fn read() { plx_media::player::text_style::system_face_letters(); }\n",
+            "_check_deps_tv_face_bare.rs": "use plx_media::player::text_style::system_face_letters;\nfn read() { system_face_letters(); }\n",
+            "_check_deps_tv_face_alias.rs": "use plx_media::player::text_style::system_face_letters as hidden;\nfn read() { hidden(); }\n",
+        }, "screens")
+        out = r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0, out)
+        base = "rust-modules/screens/src/_check_deps_tv_face_"
+        self.assertIn(base + "direct.rs::read::", out)
+        self.assertIn(base + "bare.rs::read::system_face_letters", out)
+        self.assertIn(base + "alias.rs:1", out)
+
+    @_grades("globals")
     def test_globals_ledger_sees_the_registry_readers_the_old_closed_list_missed(self):
         """RED: the server registry's roster readers (`server_ids`, `server_roster_gen`, `server_facts_gen`,
         `server_probe_result`), the session cache's two readers (`session::peek_settled`, `session::current_gen`)
@@ -11543,7 +11647,6 @@ unittest.TextTestRunner(stream=io.StringIO()).run(suite)
                 self.assertNotIn("ran-after-stop", os.listdir(probe))
 
 
-import contextlib
 import copy
 import urllib.request
 
@@ -12954,6 +13057,44 @@ class MockRouteSideReader(unittest.TestCase):
             run._resolve_mock_route([c], root, flavour="debug", config=cfg.name)
             self.assertNotIn("skip", c)
             self.assertEqual(c["transcode_path"], os.path.join(root, "pipe_side_reader_remux.mkv"))
+
+
+class TheImageCueLineMatchesTheHarnessRegex(unittest.TestCase):
+    """Pin `subtitle_cue.rs`'s `image cue` log lines against `run.RE_IMGCUE` / `op_image_subtitle`.
+
+    PR #1651 changed `[<ms>ms]` to `[<ms>ms..<end>]`, breaking `RE_IMGCUE`. Reading the
+    Rust test module's `// wire-example` literals back out of source ensures the emitter and
+    the harness regex stay coupled for both timed (`until=1234ms`) and open-ended (`until=open`)
+    bitmap cues.
+    """
+
+    SUBTITLE_CUE_RS = os.path.join(
+        REPO_ROOT, "rust-modules", "media", "src", "player", "subtitle_cue.rs",
+    )
+
+    @classmethod
+    def wire_examples(cls):
+        with open(cls.SUBTITLE_CUE_RS, encoding="utf-8") as fh:
+            source = fh.read()
+        pattern = r'// wire-example\n\s*"((?:[^"\\]|\\[\s\S])*)"'
+        return [re.sub(r"\\\n\s*", "", body) for body in re.findall(pattern, source)]
+
+    def test_timed_and_open_examples_match_re_imgcue_and_op_image_subtitle(self):
+        examples = self.wire_examples()
+        self.assertGreaterEqual(len(examples), 2, f"no wire examples found in {self.SUBTITLE_CUE_RS}")
+        self.assertTrue(any("until=" in ln and ln.endswith("ms") for ln in examples), examples)
+        self.assertTrue(any(ln.endswith("until=open") for ln in examples), examples)
+        for line in examples:
+            with self.subTest(line=line):
+                self.assertIsNotNone(run.RE_IMGCUE.search(line), f"RE_IMGCUE missed {line!r}")
+                ok, why = run.op_image_subtitle([line])
+                self.assertTrue(ok, why)
+
+    def test_range_inside_brackets_is_rejected_by_op_image_subtitle(self):
+        broken = "image cue [1000ms..1234ms] 320x48 at 200,400 rects=2 canvas=720x480"
+        self.assertIsNone(run.RE_IMGCUE.search(broken))
+        ok, _ = run.op_image_subtitle([broken])
+        self.assertFalse(ok)
 
 
 def load_tests(loader, tests, pattern):

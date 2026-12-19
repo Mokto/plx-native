@@ -17,7 +17,7 @@ describe a control themselves — they defer to this one:
 |---|---|---|
 | **#2** | main page behaviour | §4 (Home) |
 | **#10** | every UI button works | §3 and §4 — every focusable control on every screen, with what OK does to it |
-| **#42** | sound | **§7** — and the answer is that the item is N/A on its own precondition |
+| **#42** | sound | **§7** — no UI audio; SDL audio opens lazily only for Detail-page theme music when opted in (`Theme music`), with volume/mute owned by the TV |
 | **#45** | playback control, with the remark *"refer to UX scenario for movement details"* | **§6** — the transport model, in full |
 
 Item 45 is the reason this file is written carefully rather than as a formality. Its remark makes
@@ -65,7 +65,7 @@ that date, where they had never once fired.
 | **Stop** | 120, 260, also 413 | leave the player (§6.4) |
 | **Fast-forward** | 451 | seek forward |
 | **Rewind** | 452 | seek backward |
-| **CH ▲ / CH ▼** | 300 / 301 (also `SDLK_PAGEUP`/`PAGEDOWN`) | page the Library grid |
+| **CH ▲ / CH ▼** | 480 / 481 (Magic Remote, device-measured 2026-11-30), 300 / 301, `SDLK_PAGEUP`/`PAGEDOWN` | page the Library and Live TV Guide grids; zap channels on live TV |
 | anything else | — | swallowed as `Key::Other`; no screen acts on it |
 
 **LEFT/RIGHT carry a flag.** A press that arrived as the plain direction sym is
@@ -175,7 +175,8 @@ The strip is uncapped and scrolls once it outgrows the bar, so every discovered 
 focusable. At the left margin, outside the group, sits the **profile chip** (§5.7).
 
 **UP from the hero reaches the bar**, landing on the Home pill (UP from any page that wears the bar
-lands on that page's own pill); LEFT and RIGHT then walk the whole band — **chip → Home → Movies →
+lands on that page's own pill); LEFT and RIGHT then walk the whole band — **chip → (in a Watch Party
+room, the room button) → Home → Movies →
 TV Shows → … → Search**. DOWN leaves the bar: back to the hero action row from the chip, or into the
 shelves from a pill. The bar is worn by Home, the Library family (the grid, its Collections page and
 its Recommended page), the Watchlist and Search, and by nothing else — the detail, person, player and
@@ -323,7 +324,7 @@ as ordinary keys, so every button on it does something.
 Results arrive as you type and are grouped into one shelf per kind (*Movies*, *TV Shows*, …) with a
 result count beside each heading. UP/DOWN moves between the zones and between shelves, LEFT/RIGHT
 walks a shelf, OK opens the item's detail page. ▲ from the field reaches the top strip; ◀ off the
-first pill reaches the profile chip. **BACK returns to Home** — Search is a peer, not a page (§2.2).
+first pill reaches the profile chip, or the room button in a Watch Party room. **BACK returns to Home** — Search is a peer, not a page (§2.2).
 
 The line beside the field names the **scope** — which server or servers are being searched. Search
 covers the user's own servers and any shared with the account; Plex Discover / Watchlist catalog
@@ -680,7 +681,8 @@ full-screen sheet. All three are modal while open: they take every key, and BACK
   statistics, plus **Send diagnostics** when that row is enabled. LEFT/RIGHT are deliberately
   swallowed here: it is one column.
 
-The player's Subtitles menu has a **Style** page (size, position and color; `docs/player-submenus.md`):
+The player's Subtitles menu has a **Style** page (size, position, color, font, edge and background, and a Style editor row
+that opens Settings' Subtitle style page; `docs/player-submenus.md`):
 a color the active subtitle cannot take (a picture subtitle, or a styled script with no white text) is
 shown dimmed with its reason, never as a checked choice that does nothing. Those are the app's own
 settings: its client-rendered subtitles do not read the television's own subtitle settings — stated
@@ -719,8 +721,8 @@ Up Next deliberately outranks Skip Credits: with somewhere to go, "next episode"
 offer.
 
 **Credits detection is a Plex Pass server feature, and where the server has none the app synthesizes
-a 30 s tail — but only when there is a next episode to offer, and only in the default Up Next
-countdown mode.** So the synthesized tail always
+a 10 s tail (one countdown, so it ends with the item) — but only when there is a next episode to
+offer, and only in the default Up Next countdown mode.** So the synthesized tail always
 raises Up Next and can never raise a Skip pill: a movie's tail must not grow a *Skip Credits* button
 pointing nowhere. The practical consequence for a bench test is that on a Pass-less server **Skip
 Credits is unreachable**, and only *Skip Intro* and *Up Next* can be exercised.
@@ -746,38 +748,11 @@ which is the way out without BACK.
 
 ## 7. Sound — the answer to checklist #42
 
-**The application produces no audio of its own.** Not reduced, not muted by default, not switched
-off in a setting — none exists. This was checked five independent ways across the whole tree:
+**The application has no UI sound effects.** There are no navigation clicks, focus ticks, alert tones, `SDL_mixer` links, bundled audio assets, or webOS sound-service (`com.webos.service.audio`) calls anywhere in the package.
 
-- the app initialises SDL with **`SDL_INIT_VIDEO` alone** — it is the only flag and the only
-  `SDL_Init` call in the program (`rust-modules/src/app.rs`). SDL's audio subsystem is never
-  started, so there is no path by which the app could emit a sound;
-- **no SDL audio call exists anywhere** — no `SDL_OpenAudio`, `SDL_OpenAudioDevice`, `SDL_QueueAudio`,
-  `SDL_LoadWAV` or `SDL_MixAudio`. The vendored `SDL_audio.h` header is never included;
-- **`SDL_mixer` is not present at all** — no `Mix_*` symbol, no header, and it is not linked. The
-  link line is SDL2, SDL2_ttf, GLESv2, luna-service2, glib, wayland-client and LG's two media
-  libraries, and nothing else (`Makefile`, `LIBS_REAL`);
-- **there are no audio assets** — no `.wav`, `.mp3`, `.ogg`, `.aac` or `.m4a` anywhere in the
-  shipped tree. `assets/` holds a logo, a splash and the UI's SVG icon set, and nothing that decodes
-  as audio;
-- **no webOS sound service is called** — no `playSound`, no `com.webos.service.audio`, no key-tone
-  or feedback Luna request.
+When `Settings` → `System` → `Detail page autoplay` (`RootId::DetailAutoplay`) is set to `Theme music` (the choices are `Trailers`, `Theme music`, and `Off`, defaulting to `Trailers`), entering a Detail page with a Plex theme URL decodes that MP3 with `libavcodec-plx` (`mp3`) to 48 kHz stereo S16LE PCM and plays it lazily via `SDL_OpenAudioDevice` (`ThemeAudioSink` in `rust-modules/shell-sdl/src/audio.rs`, using `SDL_AudioInit("pulseaudio")` / `SDL_InitSubSystem(SDL_INIT_AUDIO)` and tearing down the device/subsystem on fade-out, stop, or completion). Choosing `Off` disables both autoplaying trailers and theme music.
 
-So there is no background music, no navigation click, no focus tick and no alert tone, and no build
-configuration in which one could appear.
-
-**The only audio the television produces while this app is running is the audio track of the video
-being played**, decoded by the TV's own media pipeline and mixed by the TV.
-
-Consequently:
-
-- there is **no in-app sound on/off control**, because there is nothing for it to switch;
-- volume, mute and every audio output setting are the **television's**, reached with the remote's
-  own volume keys, and the app neither intercepts nor overrides them;
-- **item #42 is N/A on its own precondition.** It asks about the app's sound; the app has none.
-
-Audio *of the video* is in scope and works: the app selects the audio track, declares its codec to
-the television's decoder, and offers the track menu in §6.7.
+Volume, mute, and audio output routing remain the **television's** alone (controlled by the remote's volume keys; there is no separate app volume/mute slider). Audio *of the video* is in scope and works: the app selects the audio track, declares its codec to the television's decoder, and offers the track menu in §6.7.
 
 ---
 
@@ -794,10 +769,11 @@ Where the four deferring items are answered, and the neighbouring items this doc
 | #10 all UI buttons work | §3, §4, §5, §6.3 |
 | #11 / #12 BACK and EXIT *UI buttons* | N/A — the app draws neither; the **keys** are §2.2 and §2.3 |
 | #21 sign out | §5.7 (account menu) and §5.3 (the picker's own *Sign out* pill) |
+| **#24 / #25 payment, trial & store licensing** | **§11** (Official Store `STORE=1` `tv.plyn.webos` only; free `com.beb.plxnative` builds carry no paywall or billing code) |
 | #26–33 remote, pointer, OK, wheel, navigation | §1 |
 | #37 BACK key | §2.2, §5.9 |
 | #38 EXIT key | §2.3 |
-| **#42 sound** | **§7 — N/A on its own precondition** |
+| **#42 sound** | **§7 — no UI sound; lazy SDL audio for optional Detail theme music (`DetailAutoplay`), TV owns volume** |
 | #44 full/original screen toggle | N/A — no such control; video is always full-panel |
 | **#45 playback control** | **§6** |
 | #46 replay after completion | partly §6.7 (Up Next / end of item). **Not fully answered here** — see `docs/lg-self-checklist.md`, where it is a runnable case as of 2026-08-23 (`pipe_replay_after_eos`) awaiting its device run, rather than the untested item this row used to point at |
@@ -845,9 +821,70 @@ The needed captures are all reachable on the bench with the boot triggers docume
 - Transport state-mark rule: `rust-modules/appkit/src/player_hud/state.rs::transport_mark`.
 - Key dispatch: `rust-modules/src/ui/consts.rs::classify` and `rust-modules/src/app.rs`'s ladder.
 - Screen map: the `Route` enum in `rust-modules/src/app.rs` and `ui::trail`.
-- Audio: `Makefile` `LIBS_REAL`, and `SDL_Init(SDL_INIT_VIDEO)` in `rust-modules/src/app.rs`.
+- Audio: `Makefile` `LIBS_REAL`, `SDL_Init(SDL_INIT_VIDEO)`, and lazy `ThemeAudioSink` (`SDL_INIT_AUDIO` / `SDL_OpenAudioDevice` in `rust-modules/shell-sdl/src/audio.rs`).
 - Figures: `make screenshots` (the simulator against `tests/mock_pms.py`'s demo library), at
   1920×1080, dev counter compiled out; the scene manifest is `tests/screenshots/scenes.json`.
 
 **No figure is edited.** Each is the app's own capture of a settled screen, scaled and encoded by
 `tools/screenshots.py` and nothing else.
+
+---
+
+## 11. Official Store Paywall & Licensing UX (`STORE=1`, `tv.plyn.webos`)
+
+Free Developer Mode and Homebrew Channel builds (`com.beb.plxnative`) omit all Store licensing code and
+remain unrestricted. Official LG Content Store builds (`STORE=1`, `tv.plyn.webos`) add a
+media-server-agnostic, television-bound trial and licensing flow:
+
+1. **First-play `LGUDID` consent notice.** The app never reads `LGUDID` at launch or while browsing.
+   When a user attempts to start playback for the first time without an active trial or license, a
+   consent notice explains that starting the 14-day free trial reads the TV hardware identifier and
+   computes a one-way cryptographic hash (`tv_tag = SHA-256("plyn-tv-v1:" || LGUDID)`) locally so
+   trials are bound per TV without touching Plex accounts or viewing history.
+   - **Accept:** fetches `LGUDID` off-frame via `com.webos.service.sm/deviceid/getIDs`, claims the
+     14-day trial from `POST /v1/trial/claim`, persists the signed `EntitlementLease`, dismisses the
+     notice, and resumes the parked playback request (`PendingExtensionPlay`).
+   - **Decline:** never calls `deviceid/getIDs`. The user can continue browsing Settings and
+     libraries freely, or unlock via **Buy / Restore** on the Paywall using only the TV's random
+     Ed25519 `device_pubkey`.
+2. **14-day free trial & status row.** While entitled, the Profile menu and Settings display the
+   current status row (`Free Trial · Xd left`, `Monthly`, `Annual`, `Lifetime`, `Supporter ★`, or
+   `Trial ended`). Ambient trailer previews on Detail pages play normally during an active trial or
+   license and are suppressed (`allow_preview: false`) when expired so dwell timers do not loop.
+3. **Trial expiry Paywall (`Paywall · PŁYŃ`).** Once the 14-day trial ends (or a subscription
+   expires past its 7-day grace window or is revoked), every playback launch door — card Play, hero
+   Play, item context menu, hardware Play key, Companion adoption/skip, launch links, Live TV channel
+   zap, Up Next / queue advance, recovery on expired sessions, and Detail ambient previews — checks
+   `admit_play` before issuing any PMS `/decision`, transcode, or tuner call and opens `Paywall`.
+   - Left column shows the `PŁYŃ` wordmark, `"Your 14-day trial has ended"`, benefits, **`Already
+     have a license?`** (switches the right-column guidance to license restore), **`Back to Settings`**
+     (closes Paywall and cancels `PendingExtensionPlay`), and an LG-QA-safe footnote (`"Plyn is
+     open-source — source code is available on GitHub."`).
+   - Right column shows a single static `QrCode` for `https://plyn.tv/go?c=XXXXXX`, the 6-character
+     pairing code (e.g. `A7K-92M`), and a live polling spinner waiting on `GET /v1/pair/poll`.
+4. **Phone checkout & unlock (`plyn.tv/go`).** Scanning the QR or visiting `plyn.tv/go` lets the user
+   pick from the dynamic `1..=4` server-driven plans (or restore an existing `PLYN-XXXX-XXXX` key /
+   6-digit Resend email OTP), complete payment via Stripe Checkout (or an alternate server-side
+   `BillingProvider`), and receive a `PLYN-XXXX-XXXX` receipt and Manage Devices portal.
+5. **`TV Unlocked` & `Origin` preservation.** As soon as pairing completes, the TV transitions to
+   `TV Unlocked` (`"You're all set"`) with focus on **`Start Watching`**.
+   - Pressing **OK** on **`Start Watching`** pops/replaces both `TV Unlocked` and `Paywall` on
+     `NavStack` **first**, then drains `PendingExtensionPlay`, so `Player`'s `Origin` points back
+     to `Detail` or `Home` (never `"You're all set"`).
+   - Pressing **BACK** on `TV Unlocked` closes the screen and cancels `PendingExtensionPlay` without
+     starting playback.
+6. **`Settings → Subscription` & `Deactivate this TV`.** Displays current status, masked license hint,
+   `Unlock / Upgrade`, `Refresh License`, and **`Deactivate this TV`**. Confirming deactivation
+   synchronously signs `POST /v1/device/deactivate` with `device_secret` before wiping local keys,
+   clears in-memory extension state and deletes DB8 `"plyn.ent"`, `keymanager3` `"plyn.store.v1"`,
+   `entitlement.json`, and `device-key.json` immediately (even if offline), and dispatches the HTTP
+   request off-frame to free the TV's slot in D1.
+7. **Offline grace & anti-rollback.** On launch, a non-blocking background `POST /v1/lease/refresh`
+   checks for updates: offline launches preserve any locally valid lease (`Lifetime` / `Supporter`
+   upgrade to permanent `lease_expires_at: None` after day 14; `Monthly` / `Annual` retain a 7-day
+   post-period grace window), while a signed `status: "revoked"` lease immediately returns playback
+   admission to `Paywall` on the next transition and monotonic `seq` + `clock_floor` reject older
+   cached leases.
+8. **`Settings → Privacy & data → Delete all local data`.** Runs the same synchronous pre-wipe
+   `/v1/device/deactivate` signature and immediate local Store wipe alongside signing out of Plex and
+   clearing local telemetry/app state.

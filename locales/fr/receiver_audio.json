@@ -1,8 +1,0 @@
-{
-  "settings.playback.receiver_audio": "Transmission audio au récepteur",
-  "settings.playback.receiver_audio.copy": "Récepteurs compatibles uniquement. Le noyau DTS passe par ARC ou optique. Le HBR nécessite eARC et le module externe earc_route sous webOS 6. Arrêtez la lecture avant de changer de sortie.",
-  "settings.playback.receiver_audio.off": "Désactivé",
-  "settings.playback.receiver_audio.core": "Noyau DTS 5.1",
-  "settings.playback.receiver_audio.hbr": "HBR par eARC",
-  "settings.playback.receiver_audio.both": "Noyau DTS et HBR"
-}

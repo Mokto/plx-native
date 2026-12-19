@@ -29,7 +29,7 @@ use crate::egl::Egl;
 use crate::hosted::Hosted;
 use plx_base::eventlog::log;
 use plxnative_modules::host::{
-    EventSink, Exit, FrameProbe, FrameSeam, GlProfile, InitHooks, InitSteps, MainThread, OpenAsk, Placement, SdlFlavor, Shell,
+    EventSink, Exit, FrameProbe, FrameSeam, GlProfile, InitHooks, InitSteps, MainThread, OpenAsk, Placement, SdlFlavor, SdlQuit, Shell,
     Surface, WindowPlan,
 };
 use std::cell::RefCell;
@@ -77,7 +77,7 @@ impl Shell for TizenShell {
     /// layout, an ES 2.0 context and the nothing-to-do steps: the `not(sim)` arms every build without
     /// the simulator took), and the ES2 context is the one [`crate::egl::Egl`] makes.
     fn sdl(&self) -> InitHooks {
-        InitHooks { steps: InitSteps::NONE, flavor: SdlFlavor::Lg, gl: GlProfile::Es2 }
+        InitHooks { steps: InitSteps::NONE, flavor: SdlFlavor::Lg, gl: GlProfile::Es2, quit: SdlQuit::App }
     }
 
     /// What Tizen asks for, which [`open`](Shell::open) ignores (the window is the host's, and the screen's
@@ -85,7 +85,7 @@ impl Shell for TizenShell {
     /// webOS Interface resolution setting does not exist here, so it is the canvas, with no retry).
     fn window(&self, _stored: Option<(std::os::raw::c_int, std::os::raw::c_int)>) -> WindowPlan {
         WindowPlan {
-            title: c"plxnative",
+            title: c"Plyn",
             placement: Placement::Panel {
                 size: (plx_base::surface::LOGICAL_W as std::os::raw::c_int, plx_base::surface::LOGICAL_H as std::os::raw::c_int),
                 fallback: None,
@@ -153,6 +153,9 @@ impl Shell for TizenShell {
         if !self.hosted.on_host(Box::new(crate::ime::hide)) {
             log("surface: the keyboard hide was not queued (the host is stopping or refused it)");
         }
+    }
+    fn uses_sdl_audio(&self) -> bool {
+        false
     }
 }
 

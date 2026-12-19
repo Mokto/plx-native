@@ -40,12 +40,14 @@ pub struct ScreenInputs {
     pub session: Arc<Session>,
     pub settled: bool,
     pub visible_generation: u64,
-    /// Advances only when the host publishes different screen-visible facts.
+    /// Advances only when the host publishes different screen-visible facts, except `watch_party`, which pages read each tick.
     pub revision: u64,
     pub profile: Arc<CurrentProfile>,
     pub current_server: ServerId,
     /// Stable machine-to-slot identities captured from the host's S4 client keys.
     pub servers: Arc<Vec<(String, ServerId)>>,
+    /// Server and credential pairs permitted to delete under the captured owner profile.
+    pub deletable: Arc<Vec<(ServerId, plx_plex::plex::ClientKey)>>,
     pub grants: Arc<GrantInputs>,
     /// A host-local semantic revision, independent of server-roster changes.
     pub grant_generation: u64,
@@ -54,14 +56,31 @@ pub struct ScreenInputs {
     /// that never publishes the set (a cold or controlled one) keeps today's `FEED`, so nothing a
     /// screen draws changes unless a live host says no driver is composed.
     pub backends: plx_media::route::BackendSet,
+    /// Whether ambient hero preview autoplay on Detail is permitted (defaults `true`).
+    pub allow_preview: bool,
+    /// Optional host-extension row to display in Account menu and Settings root.
+    pub extension_menu_row: Option<crate::registry::ExtensionMenuRow>,
+    /// What the television's own subtitle face draws, as the app read it at boot
+    /// (`plx_media::player::text_style::system_face_letters`): what the subtitle style page and the
+    /// player's Style menu say of LG Display. `None` on a host, a controlled one and before the read, and
+    /// then nothing is said of that face.
+    pub system_face: Option<plx_media::player::text_style::Drawn>,
+    pub watch_party: Arc<plx_appkit::watch_party::PartyView>,
+    /// Current update-check view (toggle state + optional offer/dot) pushed by `UpdateDriver`.
+    pub update: plx_data::update_check::UpdateView,
+    /// Whether the platform/install offers automatic update checks (false on store builds and inert hosts).
+    pub update_check_offered: bool,
 }
 impl Default for ScreenInputs {
     fn default() -> Self {
         Self { session: Arc::new(Session::default()), settled: false, visible_generation: 0, revision: 0,
             profile: Arc::new(CurrentProfile { user: None, generation: 0, stamp: String::new() }),
-            current_server: ServerId::UNSET, servers: Default::default(), grants: Arc::new(GrantInputs::default()),
+            current_server: ServerId::UNSET, servers: Default::default(), deletable: Default::default(), grants: Arc::new(GrantInputs::default()),
             grant_generation: 0, resolution_offered: false, backends: plx_media::route::BackendSet::FEED, runtime_policy: RuntimePolicy::default(), preferences: None,
-            install_language: Default::default(), running_language: Default::default(), player_presentation: Default::default() }
+            install_language: Default::default(), running_language: Default::default(), player_presentation: Default::default(),
+            allow_preview: true, extension_menu_row: None,
+            system_face: None, watch_party: Default::default(),
+            update: Default::default(), update_check_offered: false }
     }
 }
 /// **Did a setting a page draws from move since the page last held it?** Settings changes a
@@ -99,9 +118,15 @@ impl ScreenInputs {
             && self.session.ui_resolution() == other.session.ui_resolution()
             && self.current_server == other.current_server
             && self.servers == other.servers
+            && self.deletable == other.deletable
             && self.resolution_offered == other.resolution_offered
             && self.backends == other.backends
+            && self.allow_preview == other.allow_preview
+            && self.extension_menu_row == other.extension_menu_row
+            && self.system_face == other.system_face
             && self.grant_generation == other.grant_generation
+            && self.update == other.update
+            && self.update_check_offered == other.update_check_offered
             && self.profile.generation == other.profile.generation
             && self.profile.stamp == other.profile.stamp
             && match (&self.profile.user, &other.profile.user) {
@@ -134,15 +159,21 @@ pub(crate) fn capture_fixture() -> ScreenInputs {
     let settled = session::peek_settled();
     let stored = settled.clone().unwrap_or_else(session::peek);
     ScreenInputs { grants: Arc::new(GrantInputs { offers: grant::offers(),
-        choices: grant::choices(&stored.prefs.plaintext_consent, &stored.account_token),
+        choices: grant::choices_of(&stored),
         connected: grant::granted_machines() }), session: stored, settled: settled.is_some(),
         visible_generation: session::visible_generation(),
         revision: { let (cache, profile) = session::screen_input_revision(); cache.wrapping_add(profile) },
         profile: session::current_snapshot(),
-        current_server: plx_plex::plex::current_server(), servers: Arc::new(servers), grant_generation: grant::revision(),
+        current_server: plx_plex::plex::current_server(), servers: Arc::new(servers), deletable: Default::default(), grant_generation: grant::revision(),
         resolution_offered: plx_os::tv::device::ui_resolution_offered(), runtime_policy: RuntimePolicy::default(),
         install_language: plx_os::i18n::saved_preference(), running_language: plx_os::i18n::current().preference(), player_presentation: Default::default(),
         backends: plx_media::route::BackendSet::FEED,
+        allow_preview: true,
+        extension_menu_row: None,
+        system_face: None,
+        watch_party: Default::default(),
+        update: Default::default(),
+        update_check_offered: !plx_base::paths::is_store_install(),
         preferences: crate::registry::captions::TEST_UNDER_POSTERS.with(|cell| cell.get()).map(|setting|
             session::ProfilePrefs { under_posters: Some(setting), ..Default::default() }) }
 }
@@ -169,4 +200,18 @@ pub(crate) fn no_driver_fixture() -> &'static ScreenInputs {
 #[cfg(test)]
 pub(crate) fn publication_fixture() -> &'static ScreenInputs {
     Box::leak(Box::new(capture_fixture()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_room_event_is_not_a_fact_the_settings_pages_rebuild_on() {
+        let quiet = ScreenInputs::default();
+        let party = plx_appkit::watch_party::PartyView { code: "K7M-Q2X".to_owned(), ..Default::default() };
+        let room = ScreenInputs { watch_party: Arc::new(party), ..ScreenInputs::default() };
+        assert_eq!(quiet.session_key(), room.session_key());
+        assert!(quiet.same_facts(&room), "Preferences and the pickers rebuild, and snap their scroll, on same_facts");
+    }
 }

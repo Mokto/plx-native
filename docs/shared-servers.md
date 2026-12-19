@@ -376,8 +376,9 @@ machine name (`nas-home`) only in the Sources list and the failure read-out.
 - **F — a first-run route** (new): after the profile picker, before Home, asked of EVERY profile
   once — the account holder and a Plex Home managed one, one server or several (owner decision,
   2026-10-07; the canvas drew it for more than one source only, and RC.1 found a managed profile,
-  whose roster is the household's server alone, never met it). A first run with one source and one
-  library has nothing to choose and skips itself. Two columns, own libraries `On` and a friend's
+  whose roster is the household's server alone, never met it). A first run with one source, one
+  library and no Live TV has nothing to choose and skips itself (one library plus Live TV is a real
+  choice and shows the screen). Two columns, own libraries `On` and a friend's
   `Off`, focus on *Start watching*, BACK skips. **LANDED — see §12, which also records the one place the OWNER's ruling
   overrides this canvas: the selection is per Plex Home PROFILE, not per install.**
 
@@ -527,9 +528,8 @@ publish old credentials. Historical test totals below are snapshots; re-derive t
   the rest of the session with nothing on screen admitting it. An EMPTY answer is `Ready`, never
   `Failed`. Section discovery now has its own Loading/Empty/Failed state and Retry path.
 - **The harness can hand the TV a second server** — `/tmp/plxnative-servers`, a JSON array of
-  additional servers beside the unchanged token file, deliberately **not** DIAG-exempt (it must
-  suppress the who's-watching picker like the token file, or a headless run grades the wrong
-  screen). Its own connection ranking does **not** copy the app's sign-in rule, for the reason §2(a)
+  additional servers beside the unchanged token file, deliberately **not** DIAG-exempt (like the token
+  file, it marks the boot automated for onboarding prompts, though stored multi-user sessions still show the who's-watching picker). Its own connection ranking does **not** copy the app's sign-in rule, for the reason §2(a)
   gives: public wins for a non-owned server, dotted quads beat hostnames, relay last.
 
 Three tests are worth knowing about, because each was written after a mutation showed the suite
@@ -555,13 +555,17 @@ Step 1's registry now has its first real consumer, and deliverable A of the desi
   from, and `BrowseSource` is the granted roster projected out of `plex::server_ids()` — the §3 table's
   verified collision (both servers have a section `1`) is what the address closes. Every fetch goes
   through `client_for(sid)` **captured at the spawn site**; nothing reads `client()` inside a worker.
-- **It grows by APPEND while the roster is stable; grant removal uses the existing whole-store
-  identity reset.** A page landing is blamed on a section INDEX, so compacting the table under an
-  in-flight fetch would splice one library's items into another's store. New sources therefore
-  append, while an exact active-id change supersedes every landing before rebuilding.
-  Two generations now, each with a crisp job: `SECTIONS_GEN` (shape — bumped by an append, what the
-  label caches key on) and `EPOCH` (identity — bumped by `reset` alone, what index-blamed landings
-  gate on, so one source's append cannot discard another's answer).
+- **Frame-0 catalog seeding reconciles live landings; grant removal uses whole-store identity reset.**
+  Returning sessions seed Frame 0 from `CachedServerCatalog`, after which live section discovery
+  runs `BrowseState::reconcile_sections_with` (`append_sections_with` is `test-support`-only).
+  Purely additive landings still append without discarding another source's in-flight fetch; when
+  reconciliation prunes stale seeded rows or a section changes kind, it compacts
+  `sections`/`states`, remaps `left`/`cur`, re-arms surviving `SecHubs`, and bumps `EPOCH` +
+  `query_gen` (`bump_gen()`) so pre-shift index-blamed landings are discarded instead of splicing
+  into shifted indices, while an unchanged landing leaves `SECTIONS_GEN` unbumped. Two
+  generations with distinct jobs: `SECTIONS_GEN` (shape — bumped on seed, mutating reconciliation,
+  or `reset`, what label caches key on) and `EPOCH` (identity — bumped on `reset` and on prune or
+  kind-change reconciliation, what index-blamed landings gate on).
 - **Every source is discovered off the main thread.** Home, Library, Search and Onboard drive the
   same worker/mailbox pump — sections, then the server's own `friendlyName`, then a `size=0` count
   probe per library — with a 10 s per-source backoff. Entering Library only selects a type and view
@@ -791,8 +795,8 @@ or action coordinates.
 
 **`/tmp/plxnative-firstrun` forces the route.** A screen asked once per profile is otherwise
 unreachable the moment you have answered it, and the two-source roster it needs comes from
-`/tmp/plxnative-servers`, which marks the boot automated — and an automated boot is exempt from the
-question, exactly as it is from the who's-watching picker. Both halves are why looking at this
+`/tmp/plxnative-servers`, which marks the boot automated — and an automated boot skips this onboarding
+question (though stored multi-user sessions still show the who's-watching picker). Both halves are why looking at this
 screen headlessly needs a trigger of its own.
 
 One fix fell out of building it and applies to the Sources PANEL too: the counts and the machine
@@ -1021,9 +1025,12 @@ Then, per cache:
   behaviour so the follow-up has a red test waiting for it.
 - **A session file written by an earlier build** has the raw handle already persisted in
   `SourceRef::shared_by`. It is corrected the first time the roster is re-derived — a sign-in, a
-  `refresh_roster` (every boot, for the account owner) or any profile switch that is not the
-  no-network "same profile" fast path — because `refreshed_sources` now *assigns* the credit rather
-  than merging it, and `describe` now publishes that assignment. There is no offline migration for
+  `refresh_roster` on boot (for an unselected single-user session whose `user.uuid` is empty, or a
+  seated admin whose record already carries `UserRef::plex_tv_token`; a legacy Plex Home session
+  written before `UserRef::plex_tv_token` existed runs probe-only on boot and is repaired by a
+  sign-in or an online profile switch) or any profile switch that is not the no-network "same
+  profile" fast path — because `refreshed_sources` now *assigns* the credit rather than merging it,
+  and `describe` now publishes that assignment. There is no offline migration for
   a file that old, and there cannot be a good one: the evidence that would grade a stored entry
   (`ownerId`, `home`) was not written down at the time, and nothing offline can reconstruct it.
   **New records do carry it** — `SourceRef` and `CandidateActivation` persist all three fields,

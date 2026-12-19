@@ -21,6 +21,8 @@
 //! is the only writer of either.
 
 mod ass_subtitles;
+mod room_ask;
+pub mod room_panel;
 mod seek_jump;
 mod live;
 #[cfg(test)]
@@ -144,6 +146,7 @@ impl BackMotion {
 }
 
 pub struct PlayerScreen {
+    room_line: plx_appkit::watch_party::LineShown,
     auto_skip: plx_appkit::skip_policy::OfferTimer,
     drawn_watch: Option<plx_appkit::skip_policy::OfferId>,
     declined_pair: Option<plx_appkit::skip_policy::OfferId>,
@@ -195,6 +198,10 @@ pub struct PlayerScreen {
     /// The page's one decision card: the sandbox repair's confirmation.
     repair_alert: plx_ui::decision_alert::DecisionAlert,
     repair_scroll: u32,
+    room_ask: Option<plx_appkit::watch_party::RoomAsk>,
+    room_asks: plx_appkit::watch_party::AskWatch,
+    room_waiting: Option<plx_appkit::watch_party::RoomAsk>,
+    room_view: std::sync::Arc<plx_appkit::watch_party::PartyView>,
     /// Which control of the failure read-out's row holds focus — an index into
     /// `player_hud::FailureReadout::actions`, reset to the primary each time a failure takes the
     /// frame. The screen owns it the way `HudNav` owns the transport's highlight.
@@ -235,6 +242,11 @@ impl PlayerScreen {
             row: HudMotion::new(),
             up_next: Countdown::default(),
             auto_skip: Default::default(), drawn_watch: None, declined_pair: None,
+            room_line: Default::default(),
+            room_ask: None,
+            room_asks: Default::default(),
+            room_waiting: None,
+            room_view: Default::default(),
             slot: ControlSlot::Discs(player_hud::Controls::NONE),
             busy: plx_appkit::player_hud::Busy::None,
             presentation: Default::default(),
@@ -404,7 +416,7 @@ impl PlayerScreen {
             up: &self.up_next,
             open: self.hud.sections.bits(),
             slot: self.draw_slot(),
-            busy: self.busy,
+            busy: self.room_line.busy(self.busy),
             focus: self.hud.nav.focus,
             btn: self.hud.nav.btn,
             tab: self.hud.nav.tab,
@@ -412,6 +424,7 @@ impl PlayerScreen {
             transport: self.middle_up(),
             measure,
             meta,
+            room_line: self.room_line.shown(now),
         };
         let receipt = plx_appkit::player_hud::render::draw_with_receipt(&self.compiled, &frame, df, &mut self.row, plx_ui::Painter::root());
         let watch = if receipt.offer_drawn && self.watch_visible() {
@@ -753,6 +766,20 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
     /// was a field of the loop's pointer machine whose producer had become unreachable.
     fn step(&mut self, ev: &Self::Ev, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) -> Handled {
         self.set_presentation(H::screen_inputs(cx).player_presentation.clone());
+        if self.room_line.follow(&H::screen_inputs(cx).watch_party, cx.tick.ms) {
+            self.hud.extend(cx.tick.ms, input::HUD_LINGER_MS);
+            fx.invalidate(plx_machine::present::Provenance::Input);
+        }
+        let room = std::sync::Arc::clone(&H::screen_inputs(cx).watch_party);
+        if let Some(ask) = self.room_asks.follow(&room) {
+            self.raise_room(ask, &room, fx);
+        }
+        if !self.repair_alert.visible() {
+            if let Some(ask) = self.room_waiting.take() {
+                self.raise_room(ask, &room, fx);
+            }
+        }
+        self.room_view = room;
         if self.repair_alert.visible() {
             match ev {
                 ScreenEvent::FocusMoved { to, .. } => {
@@ -833,6 +860,12 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                 self.row.drop_strip();
                 self.hud.extend(*now, *hud_ms);
                 Self::repair_focus(fx, self.rest_group());
+                self.publish();
+                Handled::Yes
+            }
+            ScreenEvent::App(AppMsg::PlayerAskRoom(ask)) => {
+                let view = std::sync::Arc::clone(&self.room_view);
+                self.raise_room(ask.clone(), &view, fx);
                 self.publish();
                 Handled::Yes
             }
@@ -919,6 +952,20 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
             }
             ScreenEvent::App(AppMsg::PlayerExtendHud { now, duration_ms }) => {
                 self.hud.extend(*now, *duration_ms);
+                self.publish();
+                Handled::Yes
+            }
+            ScreenEvent::App(AppMsg::PlayerToggleHud { now, duration_ms }) => {
+                let ps = H::session(cx);
+                if !self.hud.sections.any() && !self.scrub.is_live() && self.hud.visible(ps, *now, self.model.paused) {
+                    self.hud.hide(false);
+                    self.scrub.cancel();
+                    self.back_cursor(crate::registry::BackCursorChange::Hide, fx);
+                } else {
+                    self.hud.dismissed = false;
+                    self.hud.exit_armed = false;
+                    self.hud.extend(*now, *duration_ms);
+                }
                 self.publish();
                 Handled::Yes
             }
@@ -1021,8 +1068,9 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                     Self::repair_focus(fx, self.rest_group());
                 }
                 let stale = !H::session(cx).jail_load_blocked;
-                if self.repair_alert.visible() && stale { self.repair_alert.close(); }
+                if self.repair_alert.visible() && stale && self.room_ask.is_none() { self.repair_alert.close(); }
                 self.repair_alert.update(tick.dt());
+                if !self.repair_alert.visible() { self.room_ask = None; }
                 // The control row's springs and the resume clock are stepped once per FRAME and
                 // never from `draw_hud` — this row is not drawn on every frame of the route, so a
                 // spring advanced in the draw would run at a rate that depended on which overlay
@@ -1246,12 +1294,12 @@ impl PlayerScreen {
     }
     fn step_auto_skip<H: AppLike>(&mut self, meta: plx_data::metadata::MetadataView<'_>, tick: plx_machine::machine::Tick, fx: &mut Effects<'_, H>) {
         let marker = meta.active_marker(plx_data::metadata::Playhead { playing: true,
-            pos_ns: self.model.playpos_ns, dur_ns: self.model.duration_ns });
+            pos_ns: self.model.reported_pos_ns(), dur_ns: self.model.duration_ns });
         if self.declined_pair.is_some_and(|id| id.scope != self.model.marker_prefs.scope
             || id.playback != self.model.playback_id || self.model.seeking || self.scrub.ns >= 0
             || marker.is_some_and(|m| m.kind != id.marker.kind || m.start_ms != id.marker.start_ms)
             || (marker.is_none() && self.model.advancing && !self.model.loading
-                && !(id.marker.start_ms..id.marker.end_ms).contains(&(self.model.playpos_ns / 1_000_000)))) {
+                && self.model.reported_pos_ns().is_some_and(|ns| !(id.marker.start_ms..id.marker.end_ms).contains(&(ns / 1_000_000))))) {
             self.declined_pair = None;
             self.up_next.reset();
         }
@@ -1345,6 +1393,8 @@ impl PlayerScreen {
             A::Repair => {
                 if ps.repair_status == plx_os::tv::native_video::State::Idle && !self.repair_alert.visible() {
                     self.repair_scroll = 0;
+                    self.room_ask = None;
+                    self.repair_alert.set_last_is_note(false);
                     self.repair_alert.open_with_body(plx_os::i18n::msg::widgets_repair_question_c(), plx_os::i18n::msg::widgets_repair_body());
                     Self::repair_focus(fx, GROUP_REPAIR);
                 }
@@ -1355,15 +1405,54 @@ impl PlayerScreen {
     fn repair_answer<H: AppLike>(&mut self, confirm: bool, fx: &mut Effects<'_, H>) {
         if !self.repair_alert.is_open() { return; }
         self.repair_alert.dismiss();
+        if let Some(ask) = self.room_ask.clone() {
+            for reply in room_ask::replies(ask, confirm) {
+                match reply {
+                    room_ask::Reply::Exit => Self::ask(fx, PlayerReq::Exit),
+                    room_ask::Reply::Room(request) => fx.push(Fx::App(AppFx::WatchParty(request))),
+                    room_ask::Reply::Panel => Self::ask(fx, PlayerReq::OpenOverlay(overlay::OverlayKind::WatchParty)),
+                }
+            }
+            Self::repair_focus(fx, self.rest_group());
+            return;
+        }
         if confirm { Self::ask(fx, PlayerReq::RepairSandbox); }
         Self::repair_focus(fx, GROUP_FAILURE);
+    }
+    fn raise_room<H: AppLike>(
+        &mut self, ask: plx_appkit::watch_party::RoomAsk, view: &plx_appkit::watch_party::PartyView, fx: &mut Effects<'_, H>,
+    ) {
+        if self.repair_alert.visible() && self.room_ask.is_none() {
+            self.room_waiting = Some(ask);
+            return;
+        }
+        let card = room_ask::card(&ask, view, self.model.playpos_ns / 1_000_000);
+        if matches!(ask, plx_appkit::watch_party::RoomAsk::Ended { .. }) {
+            Self::ask(fx, PlayerReq::Transport(Some(false)));
+        }
+        self.repair_scroll = 0;
+        self.repair_alert.set_last_is_note(card.note);
+        self.repair_alert.open_card(card.title, card.paragraphs, card.answers);
+        self.room_ask = Some(ask);
+        Self::repair_focus(fx, GROUP_REPAIR);
+        fx.invalidate(plx_machine::present::Provenance::Input);
+    }
+    fn leave<H: AppLike>(&mut self, fx: &mut Effects<'_, H>) {
+        if self.room_view.leaving_stops_others() && !self.repair_alert.visible() {
+            let view = std::sync::Arc::clone(&self.room_view);
+            self.raise_room(plx_appkit::watch_party::RoomAsk::StopForEveryone, &view, fx);
+        } else {
+            Self::ask(fx, PlayerReq::Exit);
+        }
     }
     /// The confirmation's answers as an accessibility id names them: `repair.cancel`, and
     /// `repair.confirm` while the alert offers two.
     fn repair_answers(&self) -> plx_ui::decision_alert::AlertAnswers {
-        plx_ui::decision_alert::AlertAnswers::new(GROUP_REPAIR, REPAIR_CANCEL, REPAIR_CONFIRM, "cancel", "confirm")
-            .under("repair")
-            .counted(self.repair_alert.answers())
+        match &self.room_ask {
+            Some(ask) => room_ask::answers(ask, GROUP_REPAIR, REPAIR_CANCEL, REPAIR_CONFIRM),
+            None => plx_ui::decision_alert::AlertAnswers::new(GROUP_REPAIR, REPAIR_CANCEL, REPAIR_CONFIRM, "cancel", "confirm").under("repair"),
+        }
+        .counted(self.repair_alert.answers())
     }
 
     fn repair_rect(&self, confirm: bool, measure: &dyn plx_machine::machine::Measure) -> Rect {
@@ -1661,7 +1750,7 @@ impl PlayerScreen {
                 Handled::Yes
             }
             Key::Back if edge == Edge::Down && self.hud.back_leaves_at_press => {
-                Self::ask(fx, PlayerReq::Exit);
+                self.leave(fx);
                 Handled::Yes
             }
             // **BACK over an offered stand-in dismisses the OFFER, not the transport.** A Skip
@@ -1691,7 +1780,7 @@ impl PlayerScreen {
             }
             Key::Stop | Key::Back => {
                 if edge == Edge::Down {
-                    Self::ask(fx, PlayerReq::Exit);
+                    self.leave(fx);
                 }
                 Handled::Yes
             }
@@ -2930,7 +3019,12 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Focusable<H> for PlayerScree
         use player_hud::{ELEM_CHAPTER_BASE, ELEM_FAILURE_BASE, ELEM_FAILURE_END, ELEM_SCRUB, ELEM_SECTION_BASE, ELEM_SECTION_END, ELEM_TAB_BASE};
         let key = *key;
         if self.repair_alert.visible() {
-            return self.repair_answers().a11y(key);
+            let answer = self.repair_answers().a11y(key)?;
+            let plays = key == REPAIR_CONFIRM && matches!(self.room_ask, Some(plx_appkit::watch_party::RoomAsk::Mismatch { .. }));
+            return Some(match self.room_view.chosen_key.clone().filter(|_| plays) {
+                Some(rating_key) => answer.with_subject(rating_key),
+                None => answer,
+            });
         }
         let chapters = plx_appkit::chapters_panel::has_chapters(H::metadata(cx));
         if key == ELEM_SCRUB {
@@ -3192,7 +3286,11 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Screen<H> for PlayerScreen {
         plx_appkit::player_hud::classic::draw_readout(self.presentation.failure.as_deref(), self.busy, now, self.failure_sel, f.measure);
         if self.repair_alert.visible() {
             self.repair_alert.draw_scrim(f);
-            self.repair_alert.draw(plx_os::i18n::msg::settings_cancel_c(), plx_os::i18n::msg::widgets_repair_action_c(), f.measure, f.route_navigation(), f.press);
+            let (cancel, affirm) = self.room_ask.as_ref().map_or(
+                (plx_os::i18n::msg::settings_cancel_c(), plx_os::i18n::msg::widgets_repair_action_c()),
+                room_ask::labels,
+            );
+            self.repair_alert.draw(cancel, affirm, f.measure, f.route_navigation(), f.press);
         }
         self.record_stops(f, hud_drawn);
     }
@@ -3843,6 +3941,25 @@ pub(crate) mod step_ladder_tests {
         let idle = plx_media::route::idle_session_for_test();
         let (a, b) = (at(&mut page, idle, Some(BEGIN + 20 * 60), 0), at(&mut page, idle, Some(BEGIN + 21 * 60), 0));
         assert_eq!(a, b);
+    }
+
+    /// **A paused playback's finish time ticking a minute owes one frame.** While paused, the HUD
+    /// stays up and the playhead is still; `clock_fingerprint` must stay identical within the
+    /// minute and move when `end_time` advances to the next minute.
+    #[test]
+    fn a_paused_end_time_minute_tick_changes_the_clock_fingerprint() {
+        let _g = plx_base::testlock::serial();
+        let ps = plx_media::route::idle_session_for_test();
+        let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
+        page.set_model(HudModel { paused: true, end_time: Some([21, 35]), ..Default::default() });
+        assert!(page.hud_up(ps, 1_000), "paused transport keeps the HUD up");
+        let first = page.clock_fingerprint(ps, 1_000);
+        // Same minute: no extra frame owed.
+        page.set_model(HudModel { paused: true, end_time: Some([21, 35]), ..Default::default() });
+        assert_eq!(first, page.clock_fingerprint(ps, 1_000), "steady within the minute");
+        // Next minute: one frame owed to update the finish time.
+        page.set_model(HudModel { paused: true, end_time: Some([21, 36]), ..Default::default() });
+        assert_ne!(first, page.clock_fingerprint(ps, 1_000), "minute rollover moves the fingerprint");
     }
 
     /// The wall time arrives on the model the app sends and is what the screen keeps: it has no second
@@ -6291,8 +6408,7 @@ mod repair_confirmation_tests {
         // read `plxnative-failtest` there (`app::player_presentation::capture_failure`), so arming it for the length of this
         // test turned their click on the picture into a click on a failed playback.
         plx_base::devtrig::with_private_triggers(|| {
-            let path = plx_base::devtrig::path("failtest");
-            std::fs::write(&path, "jail").unwrap();
+            plx_base::devtrig::write_test_file("failtest", "jail");
             let mut ps = plx_media::route::PlaybackSession::IDLE;
             plx_media::route::reset_player_control_for_test(&ps);
             let hardware_verdict = plx_os::tv::native_video::blocked();
@@ -6307,7 +6423,7 @@ mod repair_confirmation_tests {
             ps.jail_load_blocked = false;
             deliver(&mut page, &ps, None, ScreenEvent::Tick(Tick { ms: 32, dt_us: 16_000 }));
             assert!(!page.repair_alert.is_open(), "retiring the session still closes its confirmation");
-            std::fs::write(&path, "tv").unwrap();
+            plx_base::devtrig::write_test_file("failtest", "tv");
             plx_media::player::failure_fixture(&mut ps);
             assert!(!ps.jail_load_blocked, "other failure fixtures must not claim a jail refusal");
         });
@@ -6339,6 +6455,272 @@ mod repair_confirmation_tests {
         assert!(deliver(&mut page, &ps, Some(REPAIR_CONFIRM), ScreenEvent::PressCommit(PressId(1))).is_empty());
         page.repair_alert.close();
     }
+    fn deliver_app(page: &mut PlayerScreen, ps: &plx_media::route::PlaybackSession, elem: Option<u32>, ev: ScreenEvent<TestHost>) -> Vec<AppFx> {
+        super::overlay_tests::publish_presentation_fixture(super::overlay_tests::presentation_fixture(ps));
+        let mut out = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        page.step(&ev, &context(ps, elem), &mut Effects::new(&mut out, MachineId::Instance(InstanceId(1)), &mut present));
+        out.into_iter().filter_map(|e| match e.fx { Fx::App(app) => Some(app), _ => None }).collect()
+    }
+    fn room(host: bool) -> plx_appkit::watch_party::PartyView {
+        use plx_appkit::watch_party::{Here, PartyView, Person, Phase, RoomMedia};
+        let person = |name: &str, host: bool| Person { peer: name.to_lowercase(), name: name.to_owned(), you: false, host, status: None };
+        PartyView {
+            phase: Phase::Room,
+            code: "K7M-Q2X".to_owned(),
+            host,
+            people: vec![person("Anna", !host), person("Sam", host)],
+            media: Some(RoomMedia { title: "Sintel".to_owned(), year: None, episode: None, duration_ms: None }),
+            here: Here::Watching,
+            attached: true,
+            ..PartyView::default()
+        }
+    }
+    fn tick(ms: u32) -> ScreenEvent<TestHost> {
+        ScreenEvent::Tick(Tick { ms, dt_us: 16_000 })
+    }
+
+    #[test]
+    fn a_host_watching_with_others_is_asked_before_leaving_and_a_guest_is_not() {
+        let _g = plx_base::testlock::serial();
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        plx_media::route::reset_player_control_for_test(&ps);
+        super::overlay_tests::publish_party_fixture(room(true));
+        let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        deliver(&mut page, &ps, None, tick(16));
+        assert!(deliver(&mut page, &ps, None, key_event(0, consts::WCODE_STOP)).is_empty(), "no exit yet");
+        assert!(page.repair_alert.is_open());
+        assert_eq!(page.room_ask, Some(plx_appkit::watch_party::RoomAsk::StopForEveryone));
+        assert_eq!(page.repair_alert.choice(), plx_ui::decision_alert::Choice::Cancel, "Keep watching is seated");
+        assert!(page.repair_alert.last_is_note(), "the way to keep it playing is the note");
+        let cx = context(&ps, Some(REPAIR_CANCEL));
+        plx_ui::a11y::conformance::<TestHost, _>(&page, &cx);
+        for (id, elem) in [("room.keep_watching", REPAIR_CANCEL), ("room.leave", REPAIR_CONFIRM)] {
+            let path = plx_ui::a11y::A11yPath::parse_relative(id).expect("a well-formed path");
+            assert_eq!(Focusable::<TestHost>::a11y_find(&page, &path, &cx), Some(elem), "{id}");
+        }
+        deliver(&mut page, &ps, None, tick(32));
+        assert!(page.repair_alert.is_open(), "a Tick does not retire a room's question");
+        assert_eq!(deliver(&mut page, &ps, Some(REPAIR_CONFIRM), ScreenEvent::PressCommit(PressId(1))), vec![PlayerReq::Exit]);
+
+        super::overlay_tests::publish_party_fixture(room(false));
+        let mut guest = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        deliver(&mut guest, &ps, None, tick(16));
+        assert_eq!(deliver(&mut guest, &ps, None, key_event(0, consts::WCODE_STOP)), vec![PlayerReq::Exit], "a guest leaves alone");
+        assert!(!guest.repair_alert.is_open());
+    }
+
+    #[test]
+    fn keep_watching_stays_and_back_answers_it() {
+        let _g = plx_base::testlock::serial();
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        plx_media::route::reset_player_control_for_test(&ps);
+        super::overlay_tests::publish_party_fixture(room(true));
+        let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        deliver(&mut page, &ps, None, tick(16));
+        deliver(&mut page, &ps, None, key_event(0, consts::WCODE_STOP));
+        assert!(deliver(&mut page, &ps, Some(REPAIR_CANCEL), ScreenEvent::PressCommit(PressId(1))).is_empty());
+        assert!(!page.repair_alert.is_open());
+        deliver(&mut page, &ps, None, key_event(0, consts::WCODE_STOP));
+        assert!(deliver(&mut page, &ps, Some(REPAIR_CANCEL), key_event(0, consts::WCODE_BACK)).is_empty(), "Back is Keep watching");
+        assert!(!page.repair_alert.is_open());
+        deliver(&mut page, &ps, None, ScreenEvent::Tick(Tick { ms: 2_000, dt_us: 2_000_000 }));
+        assert_eq!(page.room_ask, None, "a closed question is forgotten");
+        for _ in 0..3 {
+            assert!(deliver(&mut page, &ps, None, key_event(0, consts::WCODE_BACK)).iter().all(|req| *req != PlayerReq::Exit), "Back asks too");
+            if page.repair_alert.is_open() { break; }
+        }
+        assert_eq!(page.room_ask, Some(plx_appkit::watch_party::RoomAsk::StopForEveryone));
+        let mut armed = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        deliver(&mut armed, &ps, None, tick(16));
+        armed.hud.exit_armed = true;
+        armed.hud.dismissed = true;
+        assert!(deliver(&mut armed, &ps, None, key_event(0, consts::WCODE_BACK)).iter().all(|req| *req != PlayerReq::Exit), "an armed Back asks too");
+        assert_eq!(armed.room_ask, Some(plx_appkit::watch_party::RoomAsk::StopForEveryone));
+    }
+
+    #[test]
+    fn a_panel_s_question_rises_on_the_player_s_card() {
+        let _g = plx_base::testlock::serial();
+        use plx_appkit::watch_party::{RoomAsk, WatchPartyReq};
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        plx_media::route::reset_player_control_for_test(&ps);
+        super::overlay_tests::publish_party_fixture(room(true));
+        let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        deliver(&mut page, &ps, None, tick(16));
+        let ask = RoomAsk::MakeHost { peer: "anna".to_owned(), name: "Anna".to_owned() };
+        deliver(&mut page, &ps, None, ScreenEvent::App(AppMsg::PlayerAskRoom(ask.clone())));
+        assert_eq!(page.room_ask, Some(ask));
+        assert!(page.repair_alert.is_open());
+        let answered = deliver_app(&mut page, &ps, Some(REPAIR_CONFIRM), ScreenEvent::PressCommit(PressId(1)));
+        assert!(matches!(answered.as_slice(), [AppFx::WatchParty(WatchPartyReq::MakeHost { peer })] if peer == "anna"), "{}", answered.len());
+    }
+
+    #[test]
+    fn a_room_question_waits_behind_the_repair_question() {
+        let _g = plx_base::testlock::serial();
+        let ps = blocked();
+        plx_media::route::reset_player_control_for_test(&ps);
+        super::overlay_tests::publish_party_fixture(room(false));
+        let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        deliver(&mut page, &ps, None, key_event(consts::SDLK_RETURN, 0));
+        assert!(page.repair_alert.is_open());
+        assert!(!page.repair_alert.last_is_note());
+        super::overlay_tests::publish_party_fixture(plx_appkit::watch_party::PartyView { gone: true, ..room(false) });
+        deliver(&mut page, &ps, None, tick(32));
+        assert_eq!(page.room_ask, None, "the repair question stays");
+        assert_eq!(deliver(&mut page, &ps, Some(REPAIR_CONFIRM), ScreenEvent::PressCommit(PressId(1))), vec![PlayerReq::RepairSandbox]);
+        page.repair_alert.close();
+    }
+
+    #[test]
+    fn the_host_ending_the_room_pauses_a_guest_and_says_where() {
+        let _g = plx_base::testlock::serial();
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        plx_media::route::reset_player_control_for_test(&ps);
+        super::overlay_tests::publish_party_fixture(room(false));
+        let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        page.model.playpos_ns = 446_000_000_000;
+        deliver(&mut page, &ps, None, tick(16));
+        let ended = plx_appkit::watch_party::PartyView {
+            phase: plx_appkit::watch_party::Phase::Ended(plx_appkit::watch_party::Ending::Ended),
+            ..plx_appkit::watch_party::PartyView::default()
+        };
+        super::overlay_tests::publish_party_fixture(ended);
+        assert_eq!(deliver(&mut page, &ps, None, tick(32)), vec![PlayerReq::Transport(Some(false))]);
+        assert_eq!(page.room_ask, Some(plx_appkit::watch_party::RoomAsk::Ended { by: "Anna".to_owned() }));
+        assert_eq!(page.repair_alert.answers(), plx_ui::decision_alert::Answers::One);
+        assert!(page.repair_alert.body_for_test()[0].contains("7:26"), "{:?}", page.repair_alert.body_for_test());
+        assert!(deliver(&mut page, &ps, Some(REPAIR_CANCEL), ScreenEvent::PressCommit(PressId(1))).is_empty());
+    }
+
+    fn repaints(page: &mut PlayerScreen, ps: &plx_media::route::PlaybackSession, ev: ScreenEvent<TestHost>) -> bool {
+        super::overlay_tests::publish_presentation_fixture(super::overlay_tests::presentation_fixture(ps));
+        let mut out = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        let before = present.damage_epoch();
+        page.step(&ev, &context(ps, None), &mut Effects::new(&mut out, MachineId::Instance(InstanceId(1)), &mut present));
+        present.damage_epoch() != before
+    }
+
+    #[test]
+    fn a_question_the_room_raises_is_painted_the_frame_it_opens() {
+        let _g = plx_base::testlock::serial();
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        plx_media::route::reset_player_control_for_test(&ps);
+        super::overlay_tests::publish_party_fixture(room(false));
+        let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        deliver(&mut page, &ps, None, tick(16));
+        assert!(!repaints(&mut page, &ps, tick(24)), "a quiet tick paints nothing");
+        super::overlay_tests::publish_party_fixture(plx_appkit::watch_party::PartyView {
+            phase: plx_appkit::watch_party::Phase::Ended(plx_appkit::watch_party::Ending::Ended),
+            ..plx_appkit::watch_party::PartyView::default()
+        });
+        assert!(repaints(&mut page, &ps, tick(32)), "the room's end");
+        assert!(page.repair_alert.visible());
+
+        let mut panel = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        super::overlay_tests::publish_party_fixture(room(true));
+        deliver(&mut panel, &ps, None, tick(16));
+        assert!(!repaints(&mut panel, &ps, tick(24)));
+        let ask = ScreenEvent::App(AppMsg::PlayerAskRoom(plx_appkit::watch_party::RoomAsk::Notice));
+        assert!(repaints(&mut panel, &ps, ask), "a question the room panel hands over");
+        assert!(panel.repair_alert.visible());
+    }
+
+    #[test]
+    fn a_room_question_waits_for_the_repair_question_to_close() {
+        let _g = plx_base::testlock::serial();
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        plx_media::route::reset_player_control_for_test(&ps);
+        super::overlay_tests::publish_party_fixture(room(false));
+        let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        page.model.playpos_ns = 446_000_000_000;
+        deliver(&mut page, &ps, None, tick(16));
+        page.repair_alert.open_with_body(plx_os::i18n::msg::widgets_repair_question_c(), plx_os::i18n::msg::widgets_repair_body());
+        super::overlay_tests::publish_party_fixture(plx_appkit::watch_party::PartyView {
+            phase: plx_appkit::watch_party::Phase::Ended(plx_appkit::watch_party::Ending::Ended),
+            ..plx_appkit::watch_party::PartyView::default()
+        });
+        assert!(deliver(&mut page, &ps, None, tick(32)).is_empty(), "the repair question keeps the screen");
+        assert_eq!(page.room_ask, None);
+        page.repair_alert.close();
+        assert_eq!(deliver(&mut page, &ps, None, tick(48)), vec![PlayerReq::Transport(Some(false))]);
+        assert_eq!(page.room_ask, Some(plx_appkit::watch_party::RoomAsk::Ended { by: "Anna".to_owned() }), "then the room's end is told");
+    }
+
+    #[test]
+    fn play_anyway_names_the_copy_it_plays() {
+        let _g = plx_base::testlock::serial();
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        plx_media::route::reset_player_control_for_test(&ps);
+        let mut view = room(false);
+        super::overlay_tests::publish_party_fixture(view.clone());
+        let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        deliver(&mut page, &ps, None, tick(16));
+        view.here = plx_appkit::watch_party::Here::Mismatch { delta_ms: 20_000 };
+        view.chosen_key = Some("11571".to_owned());
+        super::overlay_tests::publish_party_fixture(view);
+        deliver(&mut page, &ps, None, tick(32));
+        assert!(matches!(page.room_ask, Some(plx_appkit::watch_party::RoomAsk::Mismatch { .. })));
+        let cx = context(&ps, None);
+        assert_eq!(Focusable::<TestHost>::a11y(&page, &REPAIR_CONFIRM, &cx).and_then(|a| a.subject).as_deref(), Some("11571"));
+        assert_eq!(Focusable::<TestHost>::a11y(&page, &REPAIR_CANCEL, &cx).and_then(|a| a.subject), None, "Don't play plays nothing");
+    }
+
+    #[test]
+    fn the_notice_s_continue_brings_the_room_panel_back() {
+        let _g = plx_base::testlock::serial();
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        plx_media::route::reset_player_control_for_test(&ps);
+        super::overlay_tests::publish_party_fixture(plx_appkit::watch_party::PartyView::default());
+        let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        deliver(&mut page, &ps, None, tick(16));
+        deliver(&mut page, &ps, None, ScreenEvent::App(AppMsg::PlayerAskRoom(plx_appkit::watch_party::RoomAsk::Notice)));
+        let answered = deliver(&mut page, &ps, Some(REPAIR_CONFIRM), ScreenEvent::PressCommit(PressId(1)));
+        assert_eq!(answered, vec![PlayerReq::OpenOverlay(overlay::OverlayKind::WatchParty)]);
+    }
+
+    #[test]
+    fn a_mismatch_in_the_player_accepts_and_leaves_the_opening_to_the_room() {
+        let _g = plx_base::testlock::serial();
+        use plx_appkit::watch_party::{Here, WatchPartyReq};
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        plx_media::route::reset_player_control_for_test(&ps);
+        super::overlay_tests::publish_party_fixture(room(false));
+        let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        deliver(&mut page, &ps, None, tick(16));
+        super::overlay_tests::publish_party_fixture(plx_appkit::watch_party::PartyView { here: Here::Mismatch { delta_ms: -134_000 }, attached: false, ..room(false) });
+        deliver(&mut page, &ps, None, tick(32));
+        assert_eq!(page.room_ask, Some(plx_appkit::watch_party::RoomAsk::Mismatch { delta_ms: -134_000 }));
+        let answered = deliver_app(&mut page, &ps, Some(REPAIR_CONFIRM), ScreenEvent::PressCommit(PressId(1)));
+        assert!(matches!(answered.as_slice(), [AppFx::WatchParty(WatchPartyReq::AcceptMismatch)]), "{}", answered.len());
+        assert!(deliver_app(&mut page, &ps, None, tick(48)).iter().all(|fx| !matches!(fx, AppFx::Loop(_))));
+        super::overlay_tests::publish_party_fixture(plx_appkit::watch_party::PartyView { here: Here::Away, attached: false, ..room(false) });
+        assert!(deliver_app(&mut page, &ps, None, tick(64)).iter().all(|fx| !matches!(fx, AppFx::Loop(_))), "the room's choice opens the copy");
+    }
+
+    #[test]
+    fn a_room_gone_while_away_offers_rejoin_with_its_code() {
+        let _g = plx_base::testlock::serial();
+        use plx_appkit::watch_party::WatchPartyReq;
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        plx_media::route::reset_player_control_for_test(&ps);
+        super::overlay_tests::publish_party_fixture(room(false));
+        let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        deliver(&mut page, &ps, None, tick(16));
+        super::overlay_tests::publish_party_fixture(plx_appkit::watch_party::PartyView {
+            phase: plx_appkit::watch_party::Phase::Ended(plx_appkit::watch_party::Ending::Expired),
+            code: "K7M-Q2X".to_owned(),
+            gone: true,
+            ..plx_appkit::watch_party::PartyView::default()
+        });
+        deliver(&mut page, &ps, None, tick(32));
+        assert_eq!(page.room_ask, Some(plx_appkit::watch_party::RoomAsk::Gone { code: "K7M-Q2X".to_owned() }));
+        let answered = deliver_app(&mut page, &ps, Some(REPAIR_CONFIRM), ScreenEvent::PressCommit(PressId(1)));
+        assert!(matches!(answered.as_slice(), [AppFx::WatchParty(WatchPartyReq::Rejoin { code })] if code == "K7M-Q2X"), "{}", answered.len());
+    }
+
     #[test]
     fn back_then_stale_commit_and_underlying_click_cannot_repair_or_reopen() {
         let _g = plx_base::testlock::serial();
@@ -6578,6 +6960,16 @@ mod automatic_marker_tests {
         page.step_auto_skip::<TestHost>(meta.view(), Tick { ms: 1_000, dt_us },
             &mut Effects::new(&mut out, MachineId::Instance(InstanceId(3)), &mut present));
         out.into_iter().filter_map(|e| if let Fx::App(AppFx::Player(req)) = e.fx { Some(req) } else { None }).collect()
+    }
+    #[test]
+    fn an_unreported_position_arms_no_automatic_skip() {
+        let _guard = plx_base::testlock::serial();
+        let (mut page, meta, id) = page();
+        assert!(step(&mut page, &meta, 1_000).is_empty());
+        assert_eq!(page.auto_skip.id(), Some(id), "the reported position inside the intro arms it");
+        page.model.position_unreported = true;
+        assert!(step(&mut page, &meta, 1_000).is_empty());
+        assert_eq!(page.auto_skip.id(), None, "a position never reported arms nothing");
     }
     fn pair() -> (PlayerScreen, plx_data::stores::metadata::MetadataStore, OfferId) {
         let (mut page, mut meta, mut id) = page();
@@ -6891,5 +7283,159 @@ mod automatic_marker_tests {
         page.model.covered = false; page.auto_skip.presented();
         assert_eq!(step(&mut page, &meta, 3_000_000), vec![PlayerReq::AutoSkip { id, reply: MachineId::Instance(InstanceId(3)) }]);
         page.auto_skip.presented(); assert!(step(&mut page, &meta, 5_000_000).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod toggle_hud_tests {
+    use super::*;
+    use crate::player::overlay_tests::{derive_state, TestHost};
+    use crate::registry::{AppFx, BackCursorChange};
+    use plx_machine::machine::{Cx, Effects, EntryId, Fx, Handled, InputOwner, InstanceId, MachineId, Tick};
+    use plx_media::player::PlaybackState;
+    use plx_ui::fixture::FixtureMeasure;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    const ENTRY: EntryId = EntryId(9);
+    const INST: InstanceId = InstanceId(3);
+
+    fn deliver_toggle(
+        ps: &plx_media::route::PlaybackSession,
+        page: &mut PlayerScreen,
+        now: u32,
+        duration_ms: u32,
+    ) -> (Handled, Vec<PlayerReq>) {
+        super::overlay_tests::publish_presentation_fixture(super::overlay_tests::presentation_fixture(ps));
+        let cx = Cx {
+            views: ps,
+            tick: Tick { ms: now, dt_us: 0 },
+            measure: &FixtureMeasure,
+            focus: Default::default(),
+            press: Default::default(),
+            modal: Default::default(),
+            page_image: Default::default(),
+            hold_hint: Default::default(),
+            owner: InputOwner::Entry(ENTRY),
+        };
+        let mut out = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        let handled = page.step(
+            &ScreenEvent::<TestHost>::App(AppMsg::PlayerToggleHud { now, duration_ms }),
+            &cx,
+            &mut Effects::new(&mut out, MachineId::Instance(INST), &mut present),
+        );
+        let reqs = out
+            .into_iter()
+            .filter_map(|e| match e.fx {
+                Fx::App(AppFx::Player(req)) => Some(req),
+                _ => None,
+            })
+            .collect();
+        (handled, reqs)
+    }
+
+    #[test]
+    fn toggle_hud_reveals_expired_and_dismissed_hud() {
+        let _g = plx_base::testlock::serial();
+        let mut ps = plx_media::route::PlaybackSession::IDLE;
+        derive_state(&mut ps, PlaybackState::Playing);
+        let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
+
+        // 1. Expired HUD reveals and extends deadline.
+        let (handled, reqs) = deliver_toggle(&ps, &mut page, 1_000, 4_500);
+        assert_eq!(handled, Handled::Yes);
+        assert!(reqs.is_empty());
+        assert!(!page.hud.dismissed);
+        assert_eq!(page.hud.until, 5_500);
+        assert!(page.hud.visible(&ps, 1_000, false));
+        assert_eq!(plx_media::player::TX.hud_until.load(Relaxed), 5_500);
+
+        // 2. Hand-dismissed HUD with remaining timer & exit_armed un-dismisses cleanly.
+        page.hud.until = 20_000;
+        page.hud.dismissed = true;
+        page.hud.exit_armed = true;
+        assert!(!page.hud.visible(&ps, 2_000, false));
+        let (handled, reqs) = deliver_toggle(&ps, &mut page, 2_000, 4_500);
+        assert_eq!(handled, Handled::Yes);
+        assert!(reqs.is_empty());
+        assert!(!page.hud.dismissed);
+        assert!(!page.hud.exit_armed);
+        assert_eq!(page.hud.until, 20_000);
+        assert!(page.hud.visible(&ps, 2_000, false));
+    }
+
+    #[test]
+    fn toggle_hud_hides_visible_hud_and_toggles_while_paused_or_busy() {
+        let _g = plx_base::testlock::serial();
+        let mut ps = plx_media::route::PlaybackSession::IDLE;
+        derive_state(&mut ps, PlaybackState::Playing);
+        let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
+        page.hud.extend(1_000, 4_500);
+
+        // Playing & visible -> hides and emits BackCursorChange::Hide.
+        let (handled, reqs) = deliver_toggle(&ps, &mut page, 1_500, 4_500);
+        assert_eq!(handled, Handled::Yes);
+        assert!(page.hud.dismissed);
+        assert!(!page.hud.exit_armed);
+        assert!(!page.hud.visible(&ps, 1_500, false));
+        assert_eq!(
+            reqs,
+            vec![PlayerReq::BackCursor {
+                owner: MachineId::Instance(INST),
+                playback: 0,
+                change: BackCursorChange::Hide,
+            }]
+        );
+
+        // Paused with expired timer -> visible -> hides; toggling again reveals.
+        page.hud = HudState::IDLE;
+        page.model.paused = true;
+        assert!(page.hud.visible(&ps, 3_000, true));
+        let (_, reqs) = deliver_toggle(&ps, &mut page, 3_000, 4_500);
+        assert!(page.hud.dismissed);
+        assert!(!page.hud.visible(&ps, 3_000, true));
+        assert_eq!(reqs.len(), 1);
+        let (_, reqs) = deliver_toggle(&ps, &mut page, 3_100, 4_500);
+        assert!(!page.hud.dismissed);
+        assert!(page.hud.visible(&ps, 3_100, true));
+        assert!(reqs.is_empty());
+
+        // Busy pipeline dismisses HUD without arming exit (only BACK arms exit).
+        derive_state(&mut ps, PlaybackState::Buffering);
+        page.model.paused = false;
+        page.hud.extend(4_000, 4_500);
+        let (_, reqs) = deliver_toggle(&ps, &mut page, 4_100, 4_500);
+        assert!(page.hud.dismissed);
+        assert!(!page.hud.exit_armed);
+        assert_eq!(reqs.len(), 1);
+    }
+
+    #[test]
+    fn toggle_hud_refuses_to_hide_while_section_open_or_scrub_live() {
+        let _g = plx_base::testlock::serial();
+        let mut ps = plx_media::route::PlaybackSession::IDLE;
+        derive_state(&mut ps, PlaybackState::Playing);
+
+        // Open section keeps HUD visible and refuses hide.
+        let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
+        page.hud.sections = Sections::NONE.toggled(Section::Info, true);
+        page.hud.dismissed = true;
+        let (handled, reqs) = deliver_toggle(&ps, &mut page, 1_000, 4_500);
+        assert_eq!(handled, Handled::Yes);
+        assert!(reqs.is_empty());
+        assert!(!page.hud.dismissed);
+        assert_eq!(page.hud.until, 5_500);
+        assert!(page.hud.sections.any());
+
+        // Live scrub keeps HUD visible and refuses hide without cancelling scrub.
+        let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
+        page.hud.extend(1_000, 4_500);
+        page.scrub.ns = 10_000_000_000;
+        let (handled, reqs) = deliver_toggle(&ps, &mut page, 2_000, 4_500);
+        assert_eq!(handled, Handled::Yes);
+        assert!(reqs.is_empty());
+        assert!(!page.hud.dismissed);
+        assert_eq!(page.scrub.ns, 10_000_000_000);
+        assert_eq!(page.hud.until, 6_500);
     }
 }

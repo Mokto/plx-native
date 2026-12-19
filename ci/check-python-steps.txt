@@ -121,6 +121,9 @@ python3 tests/test_mock_pms_discover.py
 # PATH: key accepted -> sshpass never run; key refused -> sshpass; unreachable -> no password
 # attempt; no address or password on any line; and the Makefile's echoed commands stay silent about both.
 python3 ci/test_tv_ssh.py
+# `tools/abr-scenario.sh`: per-run 0700 directory under TMPDIR, compatibility with netcond's
+# exclusive control file creation, no /tmp traversal, and token cleanup on exit.
+python3 ci/test_abr_scenario.py
 # The Cloud Lab diagnostics/control receiver, against a real TLS listener on loopback with a freshly
 # generated certificate: an accepted upload, a wrong secret, an oversized body, a foreign
 # path, a bare GET and the rate limit — the six refusals that are the whole of its exposure to
@@ -455,6 +458,10 @@ python3 ci/test_platform_axis.py
 # feature would unify over a whole default pass: the desktop's `sim` would turn it into a simulator pass), with no `version` on it (the
 # certificates refuse one). Manifests only, no cargo.
 python3 ci/test_platform_features.py
+# LS2/ACG coverage gate: every non-test luna:// call maps to STORE_ACG (public webOS 26 groups),
+# default.permission, own .storage service, or is gated out of release/store builds.
+python3 ci/check-ls2-acg.py
+python3 ci/test_check_ls2_acg.py
 # The Tizen hosted library's contract (W9 E2; mk/platform-tizen.mk, ci/check-tizen-so.py, tizen/package.py, tools/tizen-log-receiver.py): the
 # header/C# parsers and every rule of `tizen-verify` over canned readelf/nm text (each proven RED, so the Linux-only link check is tested on a Mac),
 # the signing refusal (names the missing variables, prints no value), the staging contract and the package check, and the log receiver's
@@ -463,3 +470,8 @@ python3 ci/test_tizen_so_check.py
 python3 ci/test_tizen_package.py
 
 python3 ci/test_tizen_log_stamp.py
+# Antigravity lifecycle hooks bridge (.agents/hooks.json -> .claude/hooks/agy-hook-bridge.py): schema, PreToolUse
+# guards, PostToolUse release-config-check / disk-low-notify / tv-lock-notify forwarding, and PreInvocation drain.
+python3 .claude/hooks/agy-hook-bridge-test.py
+# Static stable-release feed generator (`ci/release_latest.py`, staged at plyn.tv/releases/latest.json): semver max selection, prerelease/draft filtering, paginated JSON parsing, and schema v1 payload.
+python3 ci/release_latest.py --selftest

@@ -67,29 +67,6 @@ impl UriEngine {
     }
 }
 
-#[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ReceiverAudio {
-    #[default]
-    Off,
-    DtsCore,
-    Hbr,
-    Both,
-}
-
-impl ReceiverAudio {
-    pub const LADDER: [Self; 4] = [Self::Off, Self::DtsCore, Self::Hbr, Self::Both];
-
-    pub fn from_index(i: u8) -> Self {
-        Self::LADDER.get(i as usize).copied().unwrap_or_default()
-    }
-
-    pub fn index(self) -> u8 { self as u8 }
-    pub fn is_default(&self) -> bool { *self == Self::Off }
-    pub fn dts_core(self) -> bool { matches!(self, Self::DtsCore | Self::Both) }
-    pub fn hbr(self) -> bool { matches!(self, Self::Hbr | Self::Both) }
-}
-
 /// Whether Dolby Vision is declared when the TV reports support, or never — one per profile, like
 /// [`InstantDpadSeeking`]. `Off` sends no Dolby Vision node, so a stream with a cross-compatible
 /// base layer (Profile 8.1) plays that layer, and one without (Profile 5) is refused direct play
@@ -134,11 +111,49 @@ impl DolbyVisionMode {
     }
 }
 
+/// Whether Plex Companion remote-control listeners and remote playback commands are enabled
+/// for this profile (Settings > Playback > Remote control). Default: On.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RemoteControl {
+    #[default]
+    #[serde(rename = "on")]
+    On,
+    #[serde(rename = "off")]
+    Off,
+}
+
+impl RemoteControl {
+    /// Picker option order.
+    pub const LADDER: [RemoteControl; 2] = [RemoteControl::On, RemoteControl::Off];
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::On
+    }
+
+    pub fn is_on(self) -> bool {
+        self == Self::On
+    }
+
+    pub fn from_index(i: u8) -> RemoteControl {
+        match i {
+            1 => RemoteControl::Off,
+            _ => RemoteControl::On,
+        }
+    }
+
+    pub fn index(self) -> u8 {
+        match self {
+            RemoteControl::On => 0,
+            RemoteControl::Off => 1,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::plex::session::{effective, own_prefs, put_own, DolbyVisionModePref,
-        InstantDpadSeekingPref, Preferences, ProfilePrefs, ReceiverAudioPref, UriEnginePref};
+        InstantDpadSeekingPref, Preferences, ProfilePrefs, RemoteControlPref, UriEnginePref};
 
     #[test]
     fn instant_dpad_seeking_is_defaulted_and_scoped_per_profile() {
@@ -157,18 +172,6 @@ mod tests {
         }
         let encoded = serde_json::to_string(&records[0].prefs).unwrap();
         assert_eq!(serde_json::from_str::<ProfilePrefs>(&encoded).unwrap(), records[0].prefs);
-    }
-
-    #[test]
-    fn receiver_audio_is_opt_in_for_each_profile() {
-        let prefs = Preferences::default();
-        assert_eq!(prefs.receiver_audio, ReceiverAudio::Off);
-        assert!(!ReceiverAudio::DtsCore.hbr());
-        assert!(!ReceiverAudio::Hbr.dts_core());
-        let mut records = Vec::new();
-        assert!(put_own::<ReceiverAudioPref>(&mut records, "alice", "account", ReceiverAudio::Both));
-        assert_eq!(effective::<ReceiverAudioPref>(&prefs, own_prefs(&records, "alice", "account")), ReceiverAudio::Both);
-        assert_eq!(effective::<ReceiverAudioPref>(&prefs, own_prefs(&records, "bob", "account")), ReceiverAudio::Off);
     }
 
     #[test]
@@ -219,6 +222,72 @@ mod tests {
             assert_eq!(DolbyVisionMode::Auto.gate(probed), probed);
             assert_eq!(DolbyVisionMode::Off.gate(probed), Unsupported);
         }
+    }
+
+    #[test]
+    fn remote_control_is_defaulted_on_and_scoped_per_profile() {
+        for json in ["{}", r#"{"remote_control":"future"}"#, r#"{"remote_control":null}"#] {
+            let prefs: Preferences = serde_json::from_str(json).unwrap();
+            assert_eq!(prefs.remote_control, RemoteControl::On);
+            assert!(prefs.remote_control.is_on());
+            assert!(prefs.remote_control.is_default());
+            let encoded = serde_json::to_value(&prefs).unwrap();
+            assert!(encoded.get("remote_control").is_none(), "the default is never written");
+        }
+        let prefs = Preferences::default();
+        let mut records = Vec::new();
+        assert!(put_own::<RemoteControlPref>(&mut records, "alice", "account", RemoteControl::Off));
+        assert_eq!(effective::<RemoteControlPref>(&prefs, own_prefs(&records, "alice", "account")), RemoteControl::Off);
+        for (user, account) in [("bob", "account"), ("alice", "other")] {
+            assert_eq!(effective::<RemoteControlPref>(&prefs, own_prefs(&records, user, account)), RemoteControl::On);
+        }
+        let encoded = serde_json::to_string(&records[0].prefs).unwrap();
+        assert_eq!(serde_json::from_str::<ProfilePrefs>(&encoded).unwrap(), records[0].prefs);
+        assert_eq!(RemoteControl::LADDER.map(RemoteControl::index), [0, 1]);
+        assert_eq!(RemoteControl::from_index(0), RemoteControl::On);
+        assert_eq!(RemoteControl::from_index(1), RemoteControl::Off);
+        assert_eq!(RemoteControl::from_index(99), RemoteControl::On);
+        assert!(!RemoteControl::Off.is_on());
+        assert!(!RemoteControl::Off.is_default());
+    }
+}
+
+/// What autoplays when opening a title's Detail page — one per profile.
+///
+/// Mutually exclusive: [`Self::Trailers`] (default) auto-plays video trailers, [`Self::ThemeMusic`]
+/// auto-plays theme MP3s quietly, and [`Self::Off`] disables detail autoplay. Absence falls back to
+/// legacy `trailer_autoplay` (`true` -> `Trailers`, `false` -> `Off`).
+#[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DetailAutoplay {
+    #[default]
+    Trailers,
+    ThemeMusic,
+    Off,
+}
+
+impl DetailAutoplay {
+    /// Every option, in the order the Settings picker lists them.
+    pub const LADDER: [Self; 3] = [Self::Trailers, Self::ThemeMusic, Self::Off];
+
+    pub fn from_index(i: u8) -> Self {
+        Self::LADDER.get(i as usize).copied().unwrap_or_default()
+    }
+
+    pub fn index(self) -> u8 {
+        Self::LADDER.iter().position(|&m| m == self).unwrap_or(0) as u8
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub const fn allows_trailers(self) -> bool {
+        matches!(self, Self::Trailers)
+    }
+
+    pub const fn allows_theme_music(self) -> bool {
+        matches!(self, Self::ThemeMusic)
     }
 }
 

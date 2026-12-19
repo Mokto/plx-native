@@ -44,6 +44,7 @@ use std::borrow::Cow;
 use std::sync::OnceLock;
 
 pub mod dv;
+pub mod edid;
 
 /// The AUDIO codec set the buffer-feed PIPELINE decodes. This is the software half of a
 /// two-sided test — what our demuxer/payload path can feed, before asking whether this
@@ -360,7 +361,8 @@ pub enum Limit {
     Audio { codec: &'static str, max_channels: u32 },
     /// The set's Dolby Vision splitter takes only an HEVC IDR as the first picture after its init or a
     /// flush ([`DvFirstPicture::IdrOnly`]). Not an audio row, so the `nativeaudiowide` debug flag does
-    /// not skip it.
+    /// not skip it. A row rests on a landing observed on the set: the splitter's NAL table read from
+    /// the image does not predict it (6.5.3-47 reads IDR-only and presents a CRA landing).
     DvFirstPictureIdr,
 }
 
@@ -399,16 +401,6 @@ pub const EXCLUSIONS: &[Exclusion] = &[
         evidence: "the pipeline refuses the first buffers with type=18 num=200 'Audio Codec Not \
                    Supported' (stereo 44.1/48 kHz and 5.1, with the three header packets fed in-band); \
                    libpf's payload has no key for Vorbis headers.",
-    },
-    // LG C1, webOS 6.5.3-47, #1166: read from the firmware image; the hang was not observed on a C1.
-    Exclusion {
-        codename: "kisscurl-koli",
-        limit: Limit::DvFirstPictureIdr,
-        evidence: "libgstdvsplitter.so of the 6.5.3-47 image (sha256 239b3e042cc94c87...) is the same scan as \
-                   5.5.0-19's: gst_dvsplitter_chain dispatches on the NAL type through a table at 0x5b1a that \
-                   sends only 19 and 20 to the branch that sets found_first_IDR (the latch at +0xe0), and \
-                   16/17/18/21 only bump a counter, so a CRA or BLA first picture is skipped. Read from that \
-                   image's disassembly, not observed on a set.",
     },
     // LG CX (OLED55CX6LA), webOS 5.5.0-19, firmware 04.50.90, #1166.
     Exclusion {
@@ -467,13 +459,12 @@ pub fn apply_exclusions(caps: &mut Caps, codename: &str, ignore: bool, table: &[
         .collect()
 }
 
-/// A native audio combination this install **watched the pipeline refuse**, remembered so the next
-/// play goes straight to conversion. The install preference `native_audio_refused`
-/// (`plex::session`) is the one list of them; this is the shape it hands over
-/// (`Session::applied_refusals`, which the play start passes to [`start_caps`]); the row is stamped
-/// with [`learning_firmware`]. `channels` is the refused track's channel count. The row's firmware
-/// codename stays in the stored record; a BUILD implies its codename, so the build is the only
-/// identity applying a row asks ([`Refusal::watched_on`]).
+/// A native audio combination this process launch **watched the pipeline refuse**, remembered in
+/// memory so the next play in this launch goes straight to conversion (never persisted to disk,
+/// #1715). `plex::session::applied_audio_refusals` hands over the rows in force, which the play
+/// start passes to [`start_caps`]; each row is stamped with [`learning_firmware`]. `channels` is
+/// the refused track's channel count. The row's firmware codename stays in the row; a BUILD implies
+/// its codename, so the build is the only identity applying a row asks ([`Refusal::watched_on`]).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Refusal {
     pub codec: String,
@@ -538,6 +529,16 @@ pub fn parse_gst_ranks(text: &str) -> std::collections::BTreeMap<String, i64> {
         }
     }
     ranks
+}
+
+/// Whether `gstcool.conf` ranks a `dts_restore` / `dts_restore_plus` decoder element (`avdec_dca`,
+/// `adecswitch`, or `avdec_truehd`) above zero. Kept separate from [`apply_gst_decoders`] because that
+/// step only removes disabled rows from the table.
+pub fn gst_conf_dts_restored(conf: &str) -> bool {
+    let ranks = parse_gst_ranks(conf);
+    ["avdec_dca", "adecswitch", "avdec_truehd"]
+        .iter()
+        .any(|e| ranks.get(*e).is_some_and(|r| *r > 0))
 }
 
 /// Drop from `caps` the audio codecs that `gstcool.conf` **positively shows are switched off**, and
@@ -773,6 +774,11 @@ pub struct Caps {
     /// ([`matroska_dolby_vision_for`]): true from webOS 10.3 in a table read, false in
     /// [`Caps::assumed`]. Read by the URI engine's original offer, never by the PMS profile.
     pub dv_matroska: bool,
+    /// Whether a `dts_restore` / `dts_restore_plus` patch is installed (`TRUEHD` in the device codec
+    /// table or `avdec_dca` / `adecswitch` / `avdec_truehd` ranked above zero in `gstcool.conf`).
+    /// Keeps URI Original DTS playback enabled on patched sets even when `tv.model.edidType` was
+    /// not overridden in `factorydb.json` (#1567, #1064).
+    pub dts_restored: bool,
 }
 
 impl Caps {
@@ -799,6 +805,7 @@ impl Caps {
             app_lossy_in_force: Default::default(),
             dv_first_picture: DvFirstPicture::AnyIrap,
             dv_matroska: false,
+            dts_restored: false,
         }
     }
 
@@ -834,16 +841,10 @@ impl Caps {
     /// [`Caps::app_lossy_in_force`], announced whatever the table says (the app decodes it, so no
     /// decoder row is needed), up to eight channels (the output is stereo; the extensions of DTS-HD are
     /// not read). A codec the policy does not admit leaves the value unchanged.
-    pub fn with_app_lossy_for(self, codec: &str) -> Caps {
-        if self.app_may_decode_lossy(codec) { self.with_app_audio_lane(codec) } else { self }
-    }
-
-    pub fn with_receiver_audio(self, hbr: bool) -> Caps {
-        let dts = self.with_app_audio_lane("dts");
-        if hbr { dts.with_app_audio_lane("truehd") } else { dts }
-    }
-
-    fn with_app_audio_lane(mut self, codec: &str) -> Caps {
+    pub fn with_app_lossy_for(mut self, codec: &str) -> Caps {
+        if !self.app_may_decode_lossy(codec) {
+            return self;
+        }
         let id = audio_codec_id(codec).into_owned();
         if !self.audio_has(&id) {
             self.audio.push(',');
@@ -907,11 +908,11 @@ impl Caps {
     /// with the codec in force (the recovery ladder's last rung) decodes any width.
     pub fn app_decodes_lossy_track(&self, codec: &str, channels: i64, sample_rate: i64, forced: bool) -> bool {
         let id = audio_codec_id(codec);
-        audio_track_fits(&id, channels, sample_rate)
+        self.app_may_decode_lossy(&id)
+            && audio_track_fits(&id, channels, sample_rate)
             && self.app_may_mix_down(channels, forced)
             && (self.app_lossy_in_force.contains(id.as_ref())
-                || (forced && self.app_may_decode_lossy(&id)
-                    && !self.native_audio_track(&id, channels, sample_rate, true)))
+                || (forced && !self.native_audio_track(&id, channels, sample_rate, true)))
     }
 
     /// The width/height upper bound for `vcodec` (PMS's lower-case spelling), per axis the lowest
@@ -1086,9 +1087,9 @@ fn ignores_learned(wide: bool, learn: bool) -> bool {
 
 /// This set's audio capability answer and what derives it. [`probe`] builds it once: the table,
 /// minus the codecs gstcool.conf positively lists as switched off ([`apply_gst_decoders`]), minus [`EXCLUSIONS`]. **Write-once**: no
-/// lock, no later writer. What the install later learns is NOT folded into it. The install preference
-/// `native_audio_refused` (`plex::session`) owns the list of refusals, and a play start derives its
-/// own value from this snapshot and that list ([`start_caps`]).
+/// lock, no later writer. What this launch later learns is NOT folded into it. The in-memory table
+/// in `plex::session` (`applied_audio_refusals`) owns the list of refusals for the current launch,
+/// and a play start derives its own value from this snapshot and that list ([`start_caps`]).
 struct Boot {
     /// What [`caps`] answers, the same `Arc` for the life of the process.
     caps: std::sync::Arc<Caps>,
@@ -1100,10 +1101,9 @@ struct Boot {
     /// beside it keeps the layer, so the learn-and-convert path can be shown on a set the exclusions
     /// would keep off it). Read once in [`probe`] (the flags are a `stat` per read) and never changes.
     learns: bool,
-    /// `plxnative-nativeaudioforget`: the stored refusals are not applied, so a set can be shown
-    /// learning from nothing. Recording is unchanged, and so is the record: a row recorded during a
-    /// forgetful run is stored and applies from the next launch without the flag. The request in
-    /// flight still converts, because its machine narrowed its own attempt.
+    /// `plxnative-nativeaudioforget`: learned refusals are not applied, so a set can be shown
+    /// learning from nothing. Recording still updates the in-memory table; the request in flight
+    /// still converts because its machine narrowed its own attempt.
     forget: bool,
 }
 
@@ -1143,8 +1143,8 @@ fn with_boot<R>(f: impl FnOnce(&Boot) -> R) -> Option<R> {
 
 /// What this device decodes: the boot snapshot, the SAME `Arc` on every call. Falls back to
 /// [`Caps::assumed`] if [`probe`] has not run (the boot calls it first, so that path exists for host
-/// tests, not the TV). It is write-once: a refusal the install learns never moves it, so a reader
-/// that wants "what would a play start offer" reads [`start_caps`].
+/// tests, not the TV). It is write-once: a refusal learned during this launch never moves it, so a
+/// reader that wants "what would a play start offer" reads [`start_caps`].
 pub fn caps() -> std::sync::Arc<Caps> {
     with_boot(|b| b.caps.clone()).unwrap_or_else(assumed_shared)
 }
@@ -1155,14 +1155,14 @@ pub fn assumed_shared() -> std::sync::Arc<Caps> {
     ASSUMED.get_or_init(|| std::sync::Arc::new(Caps::assumed())).clone()
 }
 
-/// The play start's capability value: the boot snapshot less the install's `stored` refusals in force
-/// (`Session::applied_refusals`, read by the caller at the play-start edge). The one reader that turns
-/// the write-once boot and the install's record into a start value; PURE, so the same inputs answer
-/// the same value. A set that does not learn applies no row (no firmware name, or
-/// `plxnative-nativeaudiowide` without `nativeaudiolearn`), and `plxnative-nativeaudioforget` applies
-/// none either. Rows watched on another build say nothing ([`Refusal::watched_on`]). Returns the boot
-/// `Arc` itself when nothing applies (the common path, with no clone), and a new value only when a
-/// row took something away.
+/// The play start's capability value: the boot snapshot less this launch's `stored` refusals in
+/// force (`plex::session::applied_audio_refusals`, read by the caller at the play-start edge). The
+/// one reader that turns the write-once boot and the learned refusals into a start value; PURE, so
+/// the same inputs answer the same value. A set that does not learn applies no row (no firmware
+/// name, or `plxnative-nativeaudiowide` without `nativeaudiolearn`), and
+/// `plxnative-nativeaudioforget` applies none either. Rows watched on another build say nothing
+/// ([`Refusal::watched_on`]). Returns the boot `Arc` itself when nothing applies (the common path,
+/// with no clone), and a new value only when a row took something away.
 pub fn start_caps(stored: &[Refusal]) -> std::sync::Arc<Caps> {
     let boot = caps();
     let Some((build, applies)) = with_boot(|b| (b.build.clone(), b.learns && !b.forget)) else {
@@ -1177,8 +1177,8 @@ pub fn start_caps(stored: &[Refusal]) -> std::sync::Arc<Caps> {
 
 /// The firmware codename and build a refusal is recorded under, or `None` when this set cannot
 /// learn: no firmware name, the debug flag (`nativeaudiowide` without `nativeaudiolearn`), or no
-/// [`probe`]. A read, never a write: the install's learner (`plex::session::record_named_refusal`,
-/// `record_refusal_proof`) calls it to stamp the row it queues, and the row reaches a play only
+/// [`probe`]. A read, never a write: `plex::session::record_named_refusal` and
+/// `record_refusal_proof` call it to stamp the in-memory row, and the row reaches a play only
 /// through the start edge ([`start_caps`]).
 pub fn learning_firmware() -> Option<(String, String)> {
     with_boot(|b| b.learns.then(|| (b.codename.clone(), b.build.clone()))).flatten()
@@ -1389,6 +1389,7 @@ fn parse(s: &str) -> Option<Caps> {
         }
     }
     let table_audio: Vec<String> = t.audio_codecs.iter().map(|r| canon(&r.name)).collect();
+    let dts_restored = table_audio.iter().any(|t| t == "truehd");
     let audio: Vec<&str> = DP_AUDIO_CODECS
         .split(',')
         .filter(|c| !PIPELINE_ONLY_AUDIO.contains(c))
@@ -1435,6 +1436,7 @@ fn parse(s: &str) -> Option<Caps> {
         app_lossy_in_force: Default::default(),
         dv_first_picture: DvFirstPicture::AnyIrap,
         dv_matroska: false,
+        dts_restored,
     })
 }
 
@@ -1456,30 +1458,37 @@ pub fn vp9_bit_depth_for(major: u32) -> u32 {
 ///
 /// LG ships a different GStreamer sink plugin family per generation (a 2018 image also ships the
 /// 2016/2017 one, so the probe order decides; Realtek and MStar images have none of the four; read
-/// from the 19 unpacked firmware images, 2016 to 2025). The plugin is what [`probe`] fingerprints,
-/// because in the firmware images read directly `liblxa.so.2` is not under the image's `/usr/lib` on
-/// any (it is in the BSP partition, `/mnt/bsppart/bsp/usr/lib`, found through `ld.so.conf`), the dev
-/// set's own firmware included, although a runtime stat of
-/// `/usr/lib/liblxa.so.2` did answer yes there: the runtime layout is not the image's. Checked in
-/// this order, the first present file decides:
+/// from locally unpacked firmware images (2016 to 2025, including W23O 8.3.1, W24G 9.2.4, W25G
+/// 10.3.1 and W22O/W23O 11.2.0) plus the webOS 8.x/9.x OTA checks reported in #1757 (W22O 8.3.0,
+/// W23O 8.3.1/9.2.2, W24G 9.2.4 BSP)). The plugin is what [`probe`] fingerprints, because in the
+/// firmware images read directly `liblxa.so.2` is not under the image's `/usr/lib` on any: it lives
+/// in the BSP partition (`bsp/usr/lib/`), which `mount-bsp` overlays onto rootfs at boot
+/// (`mount-bsp.conf` on webOS 4.x: `overlay -olowerdir=/mnt/bsppart/bsp:/` + `pivot_root`;
+/// `mount-bsp.service` + `/usr/sbin/mount-bsp` on newer webOS:
+/// `overlay -olowerdir=/overlay/bsppart/bsp/%s:/%s /%s`). Because of that overlay,
+/// `/usr/lib/liblxa.so.2` answers yes at runtime on both `liblxa` sets and 2022–2024 OLEDs running
+/// webOS 8.x/9.x that play through `libgstlgaudiosink.so`. Checked in this order, the first present
+/// file decides:
 ///
 /// | Stack | Present | Sets |
 /// |---|---|---|
 /// | 1 [`Liblxa`](AudioStack::Liblxa) | `libgstlxaudiosink.so` | 2019-2021 LG chips |
-/// | 2 [`LgAudioSink`](AudioStack::LgAudioSink) | `libgstlgaudiosink.so` | 2022/23 OLEDs on webOS 11, 2024, 2025 |
-/// | 3 [`Liblxa`](AudioStack::Liblxa) | `/usr/lib/liblxa.so.2` (the fallback) | the dev set answers it at runtime; 2022/23 OLEDs before webOS 11 (inferred from the `tools/fwcompat.py` inventories, not from an image read) |
+/// | 2 [`LgAudioSink`](AudioStack::LgAudioSink) | `libgstlgaudiosink.so` | 2022/23 OLEDs from webOS 23 (8.x) on (locally unpacked: W23O 8.3.1, W22O/W23O 11.2.0; #1757: W22O 8.3.0, W23O 8.3.1/9.2.2; webOS 22 / 7.x and W22O 9.x unchecked), 2024 OLED (W24G 9.2.4), 2025 OLED (W25G 10.3.1) |
+/// | 3 [`Liblxa`](AudioStack::Liblxa) | `/usr/lib/liblxa.so.2` (the fallback) | dev set answers it at runtime via the BSP overlay; fallback if a `liblxa` set lacks the plugin path above |
 /// | 4 [`AudioSinkNew`](AudioStack::AudioSinkNew) | `libgstaudiosink_new-1.0.so` | 2018 LG chips (webOS 4.4.3) |
 /// | 5 [`AdecSink`](AudioStack::AdecSink) | `libgstaudiosink-1.0.so` (after `_new`: 2018 ships both) | 2016, 2017 LG chips |
 /// | 6 [`Other`](AudioStack::Other) | none | Realtek, MStar |
 ///
-/// The `liblxa.so.2` stat comes after the webOS 11 plugin because its runtime meaning is not understood
-/// (no image has it under `/usr/lib`, yet the dev set answers yes), so a 2022/23 OLED updated to webOS 11
-/// that kept a `liblxa.so.2` must still be read as the `lgaudiosink` it plays through.
+/// The `liblxa.so.2` stat comes after `libgstlgaudiosink.so` because `mount-bsp` overlays the BSP
+/// partition onto `/usr` at boot, so 2022–2024 OLEDs on webOS 8.x/9.x expose `/usr/lib/liblxa.so.2`
+/// at runtime while playing through `libgstlgaudiosink.so` (#1757).
 ///
 /// (The plugins live in `/usr/lib/gstreamer-1.0/`.) One webOS version therefore spans several stacks,
 /// and the firmware version cannot stand in for it. The `tools/fwcompat.py` inventories are
-/// per-library symbol tables: they carry `liblxa.so.2.0.0` on 7.4, 8.3 and 9.2 and hold no GStreamer
-/// plugin (`/usr/lib/gstreamer-1.0/*.so`), which is why the stack is fingerprinted from the plugin files.
+/// per-library symbol tables: they carry `liblxa.so.2.0.0` (from the BSP overlay) on 7.4, 8.3 and 9.2
+/// and hold no GStreamer plugin (`/usr/lib/gstreamer-1.0/*.so`), and both `lxaudiosink` (W21O 6.5.3)
+/// and `lgaudiosink` (W23O 8.3.1) carry `libaabase` and `libaudcommon`, so webOS 22 (7.x) cannot be
+/// settled from the inventory alone and the plugin files are what fingerprint the stack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AudioStack {
     /// LG's `liblxa` renderer behind the `lxaudiosink` plugin: the stack the lead was filmed on (the
@@ -1518,9 +1527,10 @@ impl AudioStack {
 /// library initialisation inside the app to learn a fact a directory entry already states.
 pub const LXAUDIOSINK_PLUGIN: &str = "/usr/lib/gstreamer-1.0/libgstlxaudiosink.so";
 
-/// The soname link of `liblxa`, the fallback way to say [`AudioStack::Liblxa`], stat after the webOS 11
-/// plugin: the dev set answers yes to it although no firmware image has it under `/usr/lib`, so its
-/// runtime meaning is not understood.
+/// The soname link of `liblxa`, the fallback way to say [`AudioStack::Liblxa`], checked after
+/// [`LGAUDIOSINK_PLUGIN`]: `mount-bsp` overlays the BSP partition onto `/usr` at boot, so
+/// 2022–2024 OLEDs on webOS 8.x/9.x expose `/usr/lib/liblxa.so.2` at runtime while playing through
+/// `libgstlgaudiosink.so` (#1757).
 pub const LIBLXA_SONAME_LINK: &str = "/usr/lib/liblxa.so.2";
 
 /// The plugin of [`AudioStack::LgAudioSink`].
@@ -1613,7 +1623,10 @@ fn read_caps(files: &Files) -> (Caps, bool) {
                 c.dv_matroska = matroska_dolby_vision_for(&crate::tv::device::info().release);
                 // Before the exclusions: a codec the conf lists as switched off is not a candidate to limit.
                 let (gst_dropped, gst_unlisted) = match (files.read)(GST_CONF) {
-                    Ok(conf) => apply_gst_decoders(&mut c, &conf),
+                    Ok(conf) => {
+                        c.dts_restored |= gst_conf_dts_restored(&conf);
+                        apply_gst_decoders(&mut c, &conf)
+                    }
                     Err(_) => (Vec::new(), Vec::new()),
                 };
                 plx_base::eventlog::log(&format!(
@@ -1751,9 +1764,9 @@ mod tests {
     /// One row per stack of the probe table: the plugin (or library) that says it, alone.
     #[test]
     fn each_lg_sink_plugin_alone_names_its_stack() {
-        assert_eq!(stack_on(&[LXAUDIOSINK_PLUGIN]), AudioStack::Liblxa, "2019-2021 LG chips (and, inferred from the fwcompat inventories, not from an image read, the 2022/23 OLEDs before webOS 11): the lxaudiosink plugin");
-        assert_eq!(stack_on(&[LIBLXA_SONAME_LINK]), AudioStack::Liblxa, "the fallback: the dev set answered the soname link at runtime");
-        assert_eq!(stack_on(&[LGAUDIOSINK_PLUGIN]), AudioStack::LgAudioSink, "webOS 11 on the 2022/23 OLEDs, 2024 and 2025");
+        assert_eq!(stack_on(&[LXAUDIOSINK_PLUGIN]), AudioStack::Liblxa, "2019-2021 LG chips: the lxaudiosink plugin");
+        assert_eq!(stack_on(&[LIBLXA_SONAME_LINK]), AudioStack::Liblxa, "the fallback: the dev set answered the soname link via the BSP overlay");
+        assert_eq!(stack_on(&[LGAUDIOSINK_PLUGIN]), AudioStack::LgAudioSink, "2022/23 OLEDs from webOS 23 (8.x) on, 2024 and 2025");
         assert_eq!(stack_on(&[AUDIOSINK_NEW_PLUGIN]), AudioStack::AudioSinkNew, "2018 LG chips");
         assert_eq!(stack_on(&[ADECSINK_PLUGIN]), AudioStack::AdecSink, "2016 and 2017 LG chips");
         assert_eq!(stack_on(&[]), AudioStack::Other);
@@ -1775,13 +1788,13 @@ mod tests {
     }
 
     /// The lxaudiosink plugin outranks every other file; the bare `liblxa.so.2` stat outranks only the 2018 and
-    /// 2016/2017 plugins, never the webOS 11 one.
+    /// 2016/2017 plugins, never `lgaudiosink`.
     #[test]
-    fn the_webos11_plugin_outranks_the_bare_liblxa_soname_stat() {
+    fn the_lgaudiosink_plugin_outranks_the_bare_liblxa_soname_stat() {
         assert_eq!(
             stack_on(&[LGAUDIOSINK_PLUGIN, LIBLXA_SONAME_LINK]),
             AudioStack::LgAudioSink,
-            "a set updated to webOS 11 that kept a liblxa.so.2 plays through lgaudiosink"
+            "2022-2024 OLEDs on webOS 8.x/9.x expose liblxa.so.2 via the BSP overlay while playing through lgaudiosink"
         );
         assert_eq!(
             stack_on(&[LXAUDIOSINK_PLUGIN, LGAUDIOSINK_PLUGIN]),
@@ -2027,10 +2040,8 @@ mod tests {
     fn the_c1s_firmware_family_loses_the_combinations_measured_broken() {
         let mut c = native_set();
         let applied = apply_exclusions(&mut c, "kisscurl-koli", false, EXCLUSIONS);
-        // The Vorbis row has nothing to take away: the pipeline's list does not feed Vorbis at all. The
-        // third row is the Dolby Vision splitter's (#1166), which takes no audio away.
-        assert_eq!(applied, ["opus<=2", "dv-first-picture=idr"]);
-        assert_eq!(c.dv_first_picture, DvFirstPicture::IdrOnly);
+        // The Vorbis row has nothing to take away: the pipeline's list does not feed Vorbis at all.
+        assert_eq!(applied, ["opus<=2"]);
         assert_eq!(c.audio, "aac,ac3,eac3,dts,opus,flac,alac,pcm");
         assert!(c.audio_supports("opus", 2) && !c.audio_supports("opus", 6));
         // Force Direct Play applies no table ceiling, but it holds a measured one.
@@ -2071,21 +2082,12 @@ mod tests {
         assert_eq!(stereo.without(&facet("dts", 2)), stereo);
     }
 
-    /// `native_set()` on a firmware whose Dolby Vision splitter takes only an IDR first: the one
-    /// field a Dolby Vision row moves, and what remains of a family's exclusions once `nativeaudiowide`
-    /// has skipped its audio rows.
-    fn native_set_idr_only() -> Caps {
-        let mut c = native_set();
-        c.dv_first_picture = DvFirstPicture::IdrOnly;
-        c
-    }
-
     #[test]
     fn the_debug_flag_ignores_the_audio_exclusions() {
         let mut c = native_set();
-        // The C1's two audio rows are skipped; its Dolby Vision row (#1166) is not an audio row and stays.
-        assert_eq!(apply_exclusions(&mut c, "kisscurl-koli", true, EXCLUSIONS), ["dv-first-picture=idr"]);
-        assert_eq!(c, native_set_idr_only(), "only the Dolby Vision field moved: the audio table is the set's own");
+        // The C1's two audio rows are skipped, and it has no other row: the set's own table stands.
+        assert!(apply_exclusions(&mut c, "kisscurl-koli", true, EXCLUSIONS).is_empty());
+        assert_eq!(c, native_set(), "the audio table is the set's own");
         assert!(c.audio_supports("opus", 2) && c.forced_feeds_audio_track("opus", 6), "the Opus row was skipped");
         // The sanity half: without the flag the same rows do take Opus away, so the skip is real.
         let mut applied = native_set();
@@ -2117,31 +2119,11 @@ mod tests {
         assert_eq!(c, plain);
     }
 
-    /// The C1's row (webOS 6.5.3-47, `kisscurl-koli`) is read from the firmware image, not observed; it
-    /// shares the codename with the two audio rows, which still apply beside it.
-    #[test]
-    fn dv_first_picture_c1_family_takes_only_an_idr() {
-        let mut c = native_set();
-        let applied = apply_exclusions(&mut c, "kisscurl-koli", false, EXCLUSIONS);
-        assert_eq!(c.dv_first_picture, DvFirstPicture::IdrOnly);
-        assert!(applied.iter().any(|a| a == "dv-first-picture=idr"), "{applied:?}");
-        // The audio rows are still there: Opus bounded to stereo, and Vorbis (not announced) takes nothing.
-        assert!(applied.iter().any(|a| a == "opus<=2"), "{applied:?}");
-        assert!(c.audio_supports("opus", 2) && !c.audio_supports("opus", 6));
-        // The codename compares without regard to case.
-        let mut d = native_set();
-        apply_exclusions(&mut d, "Kisscurl-Koli", false, EXCLUSIONS);
-        assert_eq!(d.dv_first_picture, DvFirstPicture::IdrOnly);
-        // With `nativeaudiowide` the audio rows are skipped and the splitter row is not.
-        let mut wide = native_set();
-        assert_eq!(apply_exclusions(&mut wide, "kisscurl-koli", true, EXCLUSIONS), ["dv-first-picture=idr"]);
-        assert_eq!(wide.dv_first_picture, DvFirstPicture::IdrOnly);
-    }
-
     #[test]
     fn dv_first_picture_5_6_2_and_unknown_families_take_any_irap() {
-        // 5.6.2-21 (`jhericurl-jimna`) admits CRA; the rest are unmeasured and never promised less.
-        for codename in ["jhericurl-jimna", "goldilocks2-grampians", ""] {
+        // 5.6.2-21 (`jhericurl-jimna`) admits CRA; 6.5.3-47 (`kisscurl-koli`, the C1) presents a CRA landing
+        // with the node (#1166, measured); the rest are unmeasured and never promised less.
+        for codename in ["jhericurl-jimna", "kisscurl-koli", "goldilocks2-grampians", ""] {
             let mut c = native_set();
             let applied = apply_exclusions(&mut c, codename, false, EXCLUSIONS);
             assert_eq!(c.dv_first_picture, DvFirstPicture::AnyIrap, "{codename:?}");
@@ -2157,11 +2139,6 @@ mod tests {
         let applied = apply_exclusions(&mut c, "jhericurl-jervisbay", true, EXCLUSIONS);
         assert_eq!(c.dv_first_picture, DvFirstPicture::IdrOnly);
         assert_eq!(applied, ["dv-first-picture=idr"]);
-        // ... while the audio rows stay skipped by it: the C1 has both kinds, and only its Dolby Vision
-        // row is applied (no `opus<=2`), the audio table being the set's own.
-        let mut k = native_set();
-        assert_eq!(apply_exclusions(&mut k, "kisscurl-koli", true, EXCLUSIONS), ["dv-first-picture=idr"]);
-        assert_eq!(k, native_set_idr_only());
     }
 
     #[test]
@@ -2213,7 +2190,7 @@ mod tests {
         // the codec the row left (stereo Opus).
         let mut c = native_set();
         assert_eq!(apply_gst_decoders(&mut c, &GST_C1.replace("dts_audiodec=290", "dts_audiodec=0")).0, ["dts"]);
-        assert_eq!(apply_exclusions(&mut c, "kisscurl-koli", false, EXCLUSIONS), ["opus<=2", "dv-first-picture=idr"]);
+        assert_eq!(apply_exclusions(&mut c, "kisscurl-koli", false, EXCLUSIONS), ["opus<=2"]);
         let c = c.minus(&[refusal("opus", 2)], "");
         assert_eq!(c.audio, "aac,ac3,eac3,flac,alac,pcm");
     }
@@ -3336,5 +3313,47 @@ mod tests {
         let (kept, measured) = read_caps(&SERVES_TABLE_ONLY);
         assert!(measured, "a missing gstcool.conf does not make the table any less read");
         assert!(kept.audio_has("dts"), "without the conf nothing is dropped");
+        assert!(!kept.dts_restored, "stock table and no gstcool.conf: not dts_restored");
+    }
+
+    #[test]
+    fn dts_restored_detects_patch_markers_and_ignores_stock_confs() {
+        assert!(!Caps::assumed().dts_restored);
+        assert!(!parse(REAL).unwrap().dts_restored);
+        for stock in [GST_C1, GST_SOFTWARE_ONLY, GST_HARDWARE_OFF] {
+            assert!(!gst_conf_dts_restored(stock), "stock conf must not read as restored");
+        }
+        for restored in [
+            GST_C2_PATCHED,
+            GST_G5_O24,
+            "[sw_decoder]\navdec_dca=290\n",
+            "[rank]\nadecswitch=320\n",
+        ] {
+            assert!(gst_conf_dts_restored(restored), "restored conf marker missed: {restored}");
+        }
+
+        let truehd_table = REAL.replace(
+            r#""name" : "DTS",
+      "channels" : 6"#,
+            r#""name" : "DTS",
+      "channels" : 6
+    },
+    {
+      "name" : "TRUEHD",
+      "channels" : 8"#,
+        );
+        assert!(parse(&truehd_table).unwrap().dts_restored);
+
+        let files = Files {
+            read: |path| match path {
+                CAPS_TABLE => Ok(REAL.to_owned()),
+                GST_CONF => Ok(GST_C2_PATCHED.to_owned()),
+                _ => Err(std::io::ErrorKind::NotFound.into()),
+            },
+            exists: |_| false,
+        };
+        let (restored_caps, measured) = read_caps(&files);
+        assert!(measured);
+        assert!(restored_caps.dts_restored);
     }
 }

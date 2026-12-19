@@ -1,8 +1,0 @@
-{
-  "settings.playback.receiver_audio": "Pas directe d’àudio al receptor",
-  "settings.playback.receiver_audio.copy": "Només per a receptors compatibles. El nucli DTS fa servir ARC o òptic. L’HBR requereix eARC i el mòdul extern earc_route a webOS 6. Atura la reproducció abans de canviar la sortida.",
-  "settings.playback.receiver_audio.off": "Desactivat",
-  "settings.playback.receiver_audio.core": "Nucli DTS 5.1",
-  "settings.playback.receiver_audio.hbr": "HBR per eARC",
-  "settings.playback.receiver_audio.both": "Nucli DTS i HBR"
-}

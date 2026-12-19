@@ -140,15 +140,44 @@ pub fn flavour() -> Option<&'static str> {
     app_id().strip_prefix(STABLE_APP_ID)?.strip_prefix('.')
 }
 
-/// The closed-enum sandbox fact for every telemetry event — `devmode` / `homebrew` / `unknown` —
-/// derived from [`app_dir`]'s prefix rather than from a second read of `/proc/self/exe`. **Never
-/// the path itself**: the two real prefixes are `/media/developer/…` and `/media/cryptofs/…`, and
-/// a raw path is exactly the kind of value this app's telemetry never sends (see this module's own
-/// doc, and `diag::schema`'s "no field a caller can put a runtime string into"). `unknown` also
-/// covers the host build, where the binary sits under `target-sim/`.
+static IS_STORE_INSTALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Mark this process as an official Store install (`install_kind() == "store"`).
+///
+/// Called at startup by the Store entrypoint so `plx_base` never hardcodes a store application ID.
+pub fn mark_store_install() {
+    IS_STORE_INSTALL.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether [`mark_store_install`] has been called in this process.
+pub fn is_store_install() -> bool {
+    IS_STORE_INSTALL.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(test)]
+struct StoreInstallReset(bool);
+
+#[cfg(test)]
+impl Drop for StoreInstallReset {
+    fn drop(&mut self) {
+        IS_STORE_INSTALL.store(self.0, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The closed-enum sandbox fact for every telemetry event — `devmode` / `homebrew` / `store` / `unknown` —
+/// derived from [`is_store_install`] and [`app_dir`]'s prefix rather than from a second read of
+/// `/proc/self/exe`. **Never the path itself**: the two real prefixes are `/media/developer/…` and
+/// `/media/cryptofs/…`, and a raw path is exactly the kind of value this app's telemetry never sends
+/// (see this module's own doc, and `diag::schema`'s "no field a caller can put a runtime string
+/// into"). `unknown` also covers the host build, where the binary sits under `target-sim/`.
 pub fn install_kind() -> &'static str {
-    let dir = app_dir();
-    if dir.starts_with("/media/developer") {
+    install_kind_for(is_store_install(), app_dir())
+}
+
+fn install_kind_for(is_store: bool, dir: &Path) -> &'static str {
+    if is_store {
+        "store"
+    } else if dir.starts_with("/media/developer") {
         "devmode"
     } else if dir.starts_with("/media/cryptofs") {
         "homebrew"
@@ -348,7 +377,7 @@ pub fn in_app_dir(name: &str) -> PathBuf {
 /// `None` — the one platform where the app's payload is not the executable's own directory.
 ///
 /// Structural, not name-based: it asks whether the two directories above the binary are literally
-/// `Contents/MacOS`, which is what makes something a bundle. A `PlxNative.app` renamed by the
+/// `Contents/MacOS`, which is what makes something a bundle. A `Plyn.app` renamed by the
 /// person it was sent to still answers yes; a loose `plxnative-sim` in `target-sim/debug` still
 /// answers no, so the dev loop is untouched.
 ///
@@ -374,7 +403,7 @@ fn macos_bundle_resources(_exe: &Path) -> Option<PathBuf> {
 }
 
 /// Where a **bundled macOS app** keeps everything it writes: `~/Library/Application
-/// Support/PlxNative`.
+/// Support/Plyn` (falling back to an existing legacy `PlxNative` directory when present).
 ///
 /// The default runtime root is `/tmp`, which is right on the television and wrong for a Mac app
 /// somebody was sent: `auth.json` lives in this root (see [`session_candidates`]), and `/tmp` is
@@ -384,6 +413,16 @@ fn macos_bundle_resources(_exe: &Path) -> Option<PathBuf> {
 ///
 /// `None` unless this really is a bundle: a plain `make sim-run` keeps taking `/tmp` (or its
 /// `PLXNATIVE_RUNTIME_DIR` instance root) exactly as before, so no harness recipe moves.
+#[cfg(any(target_os = "macos", test))]
+fn pick_macos_app_support(home: &Path, has_plyn: bool, has_legacy: bool) -> PathBuf {
+    let base = home.join("Library/Application Support");
+    if !has_plyn && has_legacy {
+        base.join("PlxNative")
+    } else {
+        base.join("Plyn")
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn macos_app_support() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
@@ -392,7 +431,11 @@ fn macos_app_support() -> Option<PathBuf> {
     if home.is_empty() {
         return None;
     }
-    Some(PathBuf::from(home).join("Library/Application Support/PlxNative"))
+    let home_path = Path::new(&home);
+    let base = home_path.join("Library/Application Support");
+    let has_plyn = base.join("Plyn").exists();
+    let has_legacy = !has_plyn && base.join("PlxNative").exists();
+    Some(pick_macos_app_support(home_path, has_plyn, has_legacy))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -422,8 +465,8 @@ fn macos_app_support() -> Option<PathBuf> {
 /// keeps every existing recipe — the trigger names, the `ok`/`down`/`ck:X,Y` tokens — working
 /// verbatim inside it.
 ///
-/// The override is gated on [`ENV_STEERABLE`], so a television build of any feature set resolves
-/// to the literal `/tmp` at compile time and cannot be steered by the environment.
+/// The override is gated on [`ENV_STEERABLE`], so television builds cannot be steered by the
+/// environment. An unsafe flavoured directory disables runtime IO for the process.
 ///
 /// **This function must never log, and nothing it calls may log.** `crate::eventlog::log` resolves the event
 /// log's path through this very `OnceLock`, so a `log()` inside the initializer re-enters
@@ -431,8 +474,6 @@ fn macos_app_support() -> Option<PathBuf> {
 /// line of output exists to explain why. That is not hypothetical: it is what the first version of
 /// this function did, and the simulator hung silently at startup with an empty log and no stderr.
 ///
-/// There is nothing to announce anyway. On a television the answer is always `/tmp`, and the one
-/// configuration that overrides it is the one that passed the value in.
 pub fn runtime_dir() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
@@ -441,9 +482,56 @@ pub fn runtime_dir() -> &'static Path {
             macos_app_support(),
             app_id(),
         );
-        ensure_runtime_dir(&d);
-        d
+        ensure_runtime_dir(d)
     })
+}
+
+/// Ensure the simulator's runtime directory exists and is not group/world-writable.
+#[cfg(feature = "sim")]
+pub fn ensure_sim_runtime_dir(root: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+        // Strip trailing slashes (preserving `/`) so `O_NOFOLLOW` applies to the final component.
+        let root = root.components().as_path();
+        if let Some(parent) = root.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(root) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        if root != Path::new("/tmp") && root != Path::new("/private/tmp") {
+            let dir = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(root)?;
+            let meta = dir.metadata()?;
+            let uid = unsafe { libc::geteuid() };
+            if meta.uid() == uid && (meta.mode() & 0o022 != 0) && (meta.mode() & 0o1000 == 0) {
+                dir.set_permissions(std::fs::Permissions::from_mode(
+                    (meta.mode() & 0o7777) & !0o022,
+                ))?;
+            }
+            let meta = dir.metadata()?;
+            if (meta.uid() != uid && meta.uid() != 0)
+                || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "unsafe simulator runtime directory",
+                ));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(root)
+    }
 }
 
 /// Create the runtime root if it is not `/tmp` itself, and make it world-writable + sticky.
@@ -460,50 +548,94 @@ pub fn runtime_dir() -> &'static Path {
 /// silently drop the group/other bits, hence the explicit `fchmod` after it ([`share_runtime_dir`],
 /// which also refuses to widen a symlink or a directory this uid does not own).
 ///
-/// Best-effort and silent by necessity: this runs inside [`runtime_dir`]'s `OnceLock` initializer,
-/// where logging deadlocks (see that function's doc). A failure here surfaces as the log the app
-/// could not open, which is the same signal by a slower route.
-fn ensure_runtime_dir(d: &Path) {
-    // Television builds only, and only for a flavoured root. A host build's root is created by
-    // `make sim` and written by exactly one uid, so there is nothing here to solve — and
-    // `PLXNATIVE_RUNTIME_DIR` can point anywhere, including inside somebody's home directory,
-    // which is not a thing to silently chmod 1777.
+/// Refusals are silent: logging here would re-enter the runtime path initializer.
+fn ensure_runtime_dir(d: PathBuf) -> PathBuf {
+    // Host roots are selected by the user or launcher and already managed by the host tooling.
     if ENV_STEERABLE || d == Path::new(DEFAULT_RUNTIME_DIR) {
-        return;
+        return d;
     }
     #[cfg(unix)]
-    share_runtime_dir(d, unsafe { libc::geteuid() });
+    {
+        use std::os::unix::fs::MetadataExt;
+        // /tmp is a direct child of the system root. A sticky, root-owned /tmp protects the
+        // validated flavoured entry against renames by other apps, just as the sticky flavoured
+        // directory protects our files inside it. This keeps path-based Rust and C callers safe.
+        if std::fs::symlink_metadata(DEFAULT_RUNTIME_DIR)
+            .is_ok_and(|meta| meta.is_dir() && meta.uid() == 0 && meta.mode() & 0o1000 != 0)
+        {
+            return flavoured_runtime_dir(d, unsafe { libc::geteuid() });
+        }
+        PathBuf::from(DISABLED_RUNTIME_DIR)
+    }
+    #[cfg(not(unix))]
+    d
 }
 
-/// The body of [`ensure_runtime_dir`], with the uid it must own the directory as passed in so a test
-/// can stand in a foreign owner.
-///
-/// **What stands at the name decides what gets widened, so it is looked at before it is chmod'ed.**
-/// The path is in the shared, sticky `/tmp`, where a co-resident app can plant a SYMLINK to a
-/// directory this app owns (a path-based `chmod` follows it and makes the TARGET 1777) or create the
-/// directory first under its own uid. So: `mkdir` (never `create_dir_all`, which follows a symlink at
-/// the final component and calls it "exists"), then open the directory with `O_NOFOLLOW` and
-/// `fchmod` THAT descriptor after `fstat` says it is a directory owned by `owner`. Nothing is
-/// checked by path and used by path, so there is no window between the check and the chmod. A refusal
-/// is silent, for the reason [`ensure_runtime_dir`] gives, and surfaces as the log the app could not
-/// open.
+// The shared resolver has infallible path callers (including the C boot shim).
+// Children of this device node fail with ENOTDIR and cannot fall back to another install.
+const DISABLED_RUNTIME_DIR: &str = "/dev/null";
+
 #[cfg(unix)]
-fn share_runtime_dir(d: &Path, owner: u32) {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-    let _ = std::fs::create_dir(d);
+fn flavoured_runtime_dir(d: PathBuf, owner: u32) -> PathBuf {
+    if share_runtime_dir(&d, owner) {
+        d
+    } else {
+        PathBuf::from(DISABLED_RUNTIME_DIR)
+    }
+}
+
+/// Open without following a symlink and only chmod the checked descriptor. Root may have
+/// pre-created a sticky directory through the TV tools. An existing non-sticky directory open
+/// to other writers is unsafe even if we own it: its children could already have been replaced.
+#[cfg(unix)]
+fn share_runtime_dir(d: &Path, owner: u32) -> bool {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    let _ = std::fs::DirBuilder::new().mode(0o700).create(d);
     let Ok(dir) = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(d)
     else {
-        return;
+        return false;
     };
-    match dir.metadata() {
-        Ok(meta) if meta.file_type().is_dir() && meta.uid() == owner => {
-            let _ = dir.set_permissions(std::fs::Permissions::from_mode(0o1777));
-        }
-        _ => {}
+    let Ok(meta) = dir.metadata() else {
+        return false;
+    };
+    let mode = meta.mode() & 0o7777;
+    if mode == 0o1777 {
+        return meta.uid() == owner || meta.uid() == 0;
     }
+    meta.uid() == owner
+        && (mode & 0o1000 != 0 || mode & 0o022 == 0)
+        && dir.set_permissions(std::fs::Permissions::from_mode(0o1777)).is_ok()
+}
+
+/// Open a runtime directory without following symlinks and verify that only `euid` or root owns it
+/// and that any group/other write permission requires the sticky bit.
+#[cfg(unix)]
+pub fn open_trusted_runtime_dir(root: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    #[cfg(target_os = "macos")]
+    let root = if root == Path::new(DEFAULT_RUNTIME_DIR) {
+        Path::new("/private/tmp")
+    } else {
+        root
+    };
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root)?;
+    let meta = dir.metadata()?;
+    let uid = unsafe { libc::geteuid() };
+    if (meta.uid() != uid && meta.uid() != 0)
+        || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "unsafe runtime directory",
+        ));
+    }
+    Ok(dir)
 }
 
 /// The television's runtime root, and the only one a television build can ever have.
@@ -534,8 +666,7 @@ const DEFAULT_RUNTIME_DIR: &str = "/tmp";
 /// **The separator is a DOT and that is load-bearing.** `dev::any_trigger_present` scans this
 /// directory for entries beginning `plxnative-` to decide whether the boot is automated, so a
 /// sibling root spelled with a HYPHEN after `plxnative` would itself read as an armed trigger and
-/// silently suppress the OTHER install's who's-watching picker — changing which screen it boots to,
-/// with no log line anywhere. The full app id contains no `plxnative-`, so it cannot. (The bad name
+/// silently mark the OTHER install's boot as automated. The full app id contains no `plxnative-`, so it cannot. (The bad name
 /// is deliberately not written out here: the trigger catalog this project publishes is a `grep` for
 /// that very prefix over these sources, so spelling it would mint a catalog entry for a trigger
 /// that must never exist.) (That function also
@@ -683,6 +814,10 @@ pub fn in_runtime_dir(name: &str) -> PathBuf {
 /// uncertain through the same non-durable/`Uncertain` class an unconfirmed canonical commit uses,
 /// so landing here is never mistaken for a durable save.)
 pub fn session_candidates() -> Vec<PathBuf> {
+    session_candidates_for(ENV_STEERABLE, app_id(), runtime_dir())
+}
+
+fn session_candidates_for(steerable: bool, id: &str, runtime: &Path) -> Vec<PathBuf> {
     let mut v = Vec::new();
     // A steerable build gets its own identity, first. Without this every concurrent simulator
     // falls through the two `/media/…` candidates (absent off-device) into `in_app_dir`, i.e. the
@@ -691,8 +826,8 @@ pub fn session_candidates() -> Vec<PathBuf> {
     // to provide (one simulator switching profile mutates another's), and it drops live
     // credentials into the payload directory of a public repository. The `.gitignore` entry for
     // that path is a guard against the symptom; this is the cause.
-    if ENV_STEERABLE {
-        v.push(in_runtime_dir("auth.json"));
+    if steerable {
+        v.push(runtime.join("auth.json"));
     }
     // Named for THIS install, so two flavours on one television do not share one sign-in. The
     // file holds the client identifier, the account token, every per-(user, server) PMS token and
@@ -701,7 +836,6 @@ pub fn session_candidates() -> Vec<PathBuf> {
     // processes race a file whose `save()` is best-effort. The two installs are genuinely two
     // devices; `plex::identity::device_name` is what keeps them distinguishable in the account's
     // authorized-device list once they are.
-    let id = app_id();
     v.extend([
         PathBuf::from(format!("/media/developer/{id}-auth.json")),
         PathBuf::from(format!("/media/internal/.{id}-auth.json")),
@@ -709,14 +843,10 @@ pub fn session_candidates() -> Vec<PathBuf> {
     ]);
     // The legacy in-app-dir path is a MIGRATION source and it names the SHIPPED install's directory
     // by literal (a webOS migration fact, the one `LEGACY_APP_DIR` keeps in this module: it is NOT the
-    // platform's last resort, which `Layout::fallback_dir` states), so only the shipped install may
-    // offer it. `session::load` takes the first
-    // candidate that EXISTS — so on a flavoured install, whose own three files are all absent on
-    // first boot, this entry would hand a developer build the other install's account token, every
-    // per-(user, server) PMS token and the Plex Home roster, which it would then write back under
-    // its own name. Exactly the sharing the three lines above exist to prevent, arriving through
-    // the one entry that was not made flavour-aware with them.
-    if flavour().is_none() {
+    // platform's last resort, which `Layout::fallback_dir` states), so ONLY `STABLE_APP_ID`
+    // (`com.beb.plxnative`) may offer it — never `flavour().is_none()`, which would also match
+    // independent app IDs such as `tv.plyn.webos` and leak Homebrew's Plex session across apps.
+    if id == STABLE_APP_ID {
         v.push(PathBuf::from(LEGACY_APP_DIR).join("auth.json"));
     }
     // A device install (never `ENV_STEERABLE`) gets the runtime directory too — but only here,
@@ -726,8 +856,8 @@ pub fn session_candidates() -> Vec<PathBuf> {
     // in this list would resolve to the identical file. `app_id()` differs per flavour, and so
     // does `runtime_dir()` (see [`resolve_runtime_dir`]), so two installs on one television still
     // do not share this fallback either.
-    if !ENV_STEERABLE {
-        v.push(in_runtime_dir("auth.json"));
+    if !steerable && runtime != Path::new(DISABLED_RUNTIME_DIR) {
+        v.push(runtime.join("auth.json"));
     }
     v
 }
@@ -800,20 +930,30 @@ pub fn image_cache_dir_is_private(path: &Path) -> bool {
 ///
 /// `in_app_dir` is never a candidate: the jailed uid cannot write there.
 pub fn hud_candidates() -> Vec<PathBuf> {
-    hud_candidate_list(ENV_STEERABLE, app_id(), in_runtime_dir("huds"))
+    install_dir_candidates(ENV_STEERABLE, app_id(), "huds", in_runtime_dir("huds"))
 }
 
-/// [`hud_candidates`] for a given build kind, install id and runtime-root directory: the order lives
-/// here so a test pins both build kinds and several flavours in one build.
-fn hud_candidate_list(steerable: bool, id: &str, runtime: PathBuf) -> Vec<PathBuf> {
+/// Where device-level update-check state (`update-check.json`) lives, best first — the same
+/// install-scoped ladder as [`hud_candidates`], keyed by [`app_id`] and `"update"`, so it
+/// survives sign-out and never collides across app flavours (`com.beb.plxnative` vs `.debug`).
+///
+/// `in_app_dir` is never a candidate: the jailed uid cannot write there.
+pub fn update_check_dirs() -> Vec<PathBuf> {
+    install_dir_candidates(ENV_STEERABLE, app_id(), "update", in_runtime_dir("update"))
+}
+
+/// Install-scoped storage candidate ladder for `kind` (`"huds"`, `"update"`), parameterised on
+/// build kind, install id, and runtime-root directory so tests pin both build kinds and flavours
+/// in one build.
+fn install_dir_candidates(steerable: bool, id: &str, kind: &str, runtime: PathBuf) -> Vec<PathBuf> {
     let mut v = Vec::new();
     if steerable {
         v.push(runtime.clone());
     }
     v.extend([
-        PathBuf::from(format!("/media/developer/{id}-huds")),
-        PathBuf::from(format!("/media/internal/.{id}-huds")),
-        PathBuf::from(format!("/media/developer/temp/{id}-huds")),
+        PathBuf::from(format!("/media/developer/{id}-{kind}")),
+        PathBuf::from(format!("/media/internal/.{id}-{kind}")),
+        PathBuf::from(format!("/media/developer/temp/{id}-{kind}")),
     ]);
     if !steerable {
         v.push(runtime);
@@ -821,20 +961,35 @@ fn hud_candidate_list(steerable: bool, id: &str, runtime: PathBuf) -> Vec<PathBu
     v
 }
 
-/// Whether the HUD store's runner must create this candidate owner-only, and refuse one it finds that
-/// another uid owns or that is a symlink: it sits directly in a directory anyone can write. That is
-/// the shared `/media/developer/temp` and, on a device, the runtime root (`/tmp`, or the 1777
-/// `/tmp/<id>`), where the last-resort candidate would otherwise be a name another process could
-/// pre-create. The store trusts the `source` an index claims, so a candidate it reads must be ours.
-/// The other candidates keep the mode they are given.
-pub fn hud_dir_is_private(path: &Path) -> bool {
-    hud_dir_is_private_in(ENV_STEERABLE, runtime_dir(), path)
+#[cfg(test)]
+fn hud_candidate_list(steerable: bool, id: &str, runtime: PathBuf) -> Vec<PathBuf> {
+    install_dir_candidates(steerable, id, "huds", runtime)
 }
 
-/// [`hud_dir_is_private`] for a given build kind and runtime root. A simulator's runtime root has one
-/// writer and is not widened, so only a device's counts.
-fn hud_dir_is_private_in(steerable: bool, runtime: &Path, path: &Path) -> bool {
+/// Whether an install-scoped store runner must create this candidate owner-only, and refuse one it
+/// finds that another uid owns or that is a symlink: it sits directly in a directory anyone can
+/// write. That is the shared `/media/developer/temp` and, on a device, the runtime root (`/tmp`, or
+/// the 1777 `/tmp/<id>`), where the last-resort candidate would otherwise be a name another process
+/// could pre-create.
+/// The other candidates keep the mode they are given.
+pub fn install_dir_is_private(path: &Path) -> bool {
+    install_dir_is_private_in(ENV_STEERABLE, runtime_dir(), path)
+}
+
+/// [`install_dir_is_private`] for a given build kind and runtime root. A simulator's runtime root
+/// has one writer and is not widened, so only a device's counts.
+fn install_dir_is_private_in(steerable: bool, runtime: &Path, path: &Path) -> bool {
     path.parent() == Some(Path::new("/media/developer/temp")) || (!steerable && path.parent() == Some(runtime))
+}
+
+/// Legacy alias for [`install_dir_is_private`].
+pub fn hud_dir_is_private(path: &Path) -> bool {
+    install_dir_is_private(path)
+}
+
+#[cfg(test)]
+fn hud_dir_is_private_in(steerable: bool, runtime: &Path, path: &Path) -> bool {
+    install_dir_is_private_in(steerable, runtime, path)
 }
 
 /// The spool, beside the decision that authorised it.
@@ -1029,6 +1184,46 @@ mod tests {
         assert_eq!(here.len(), if super::ENV_STEERABLE { 1 } else { 2 }, "{c:?}");
     }
 
+    /// The install-scoped directory ladder serves `"update"` beside `"huds"` with the exact same
+    /// steerable-first / device-last ordering, install-id isolation, and private-root classification.
+    #[test]
+    fn install_dir_candidates_and_update_check_dirs_follow_the_shared_ladder() {
+        use std::path::{Path, PathBuf};
+        let rt_update = super::in_runtime_dir("update");
+        let live = super::update_check_dirs();
+        assert_eq!(
+            live,
+            super::install_dir_candidates(super::ENV_STEERABLE, super::app_id(), "update", rt_update.clone())
+        );
+        assert_eq!(live.len(), 4, "{live:?}");
+        assert!(!live.contains(&super::in_app_dir("update")), "{live:?}");
+        let expected_idx = if super::ENV_STEERABLE { 0 } else { live.len() - 1 };
+        assert_eq!(live[expected_idx], rt_update);
+
+        let rt = PathBuf::from("/tmp/com.beb.plxnative.debug/update");
+        let dev = super::install_dir_candidates(false, "com.beb.plxnative.debug", "update", rt.clone());
+        assert_eq!(
+            dev,
+            vec![
+                PathBuf::from("/media/developer/com.beb.plxnative.debug-update"),
+                PathBuf::from("/media/internal/.com.beb.plxnative.debug-update"),
+                PathBuf::from("/media/developer/temp/com.beb.plxnative.debug-update"),
+                rt.clone(),
+            ]
+        );
+        let steerable = super::install_dir_candidates(true, "com.beb.plxnative.debug", "update", rt.clone());
+        assert_eq!(steerable[0], rt);
+        assert_eq!(steerable[1..], dev[..3]);
+
+        let priv_count = dev
+            .iter()
+            .filter(|p| super::install_dir_is_private_in(false, Path::new("/tmp/com.beb.plxnative.debug"), p))
+            .count();
+        assert_eq!(priv_count, 2);
+        let live_priv = live.iter().filter(|p| super::install_dir_is_private(p)).count();
+        assert_eq!(live_priv, if super::ENV_STEERABLE { 1 } else { 2 });
+    }
+
     /// The runtime root is a path in the shared, sticky `/tmp`, and `ensure_runtime_dir` chmods it
     /// 1777 — so what stands at that name decides what gets widened. A co-resident app that can
     /// create names in `/tmp` can plant a SYMLINK there to a directory this app owns (a plain
@@ -1038,22 +1233,21 @@ mod tests {
     #[test]
     fn the_runtime_root_is_never_chmoded_through_a_symlink_or_when_foreign_owned() {
         use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
-        let base = std::env::temp_dir().join(format!("plx-runtime-root-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir(&base).unwrap();
+        let base = crate::testscratch::process_dir("plx-runtime-root");
         let euid = unsafe { libc::geteuid() };
         let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().mode() & 0o7777;
+        let disabled = std::path::Path::new(super::DISABLED_RUNTIME_DIR);
 
         // A name that does not exist is created, and made 1777 whatever the umask says.
         let fresh = base.join("fresh");
-        super::share_runtime_dir(&fresh, euid);
+        assert_eq!(super::flavoured_runtime_dir(fresh.clone(), euid), fresh);
         assert_eq!(mode(&fresh), 0o1777, "a new runtime root is world-writable and sticky");
 
         // A real directory this uid owns is widened (the install-time shape: created, then chmod'ed).
         let ours = base.join("ours");
         std::fs::create_dir(&ours).unwrap();
         std::fs::set_permissions(&ours, std::fs::Permissions::from_mode(0o700)).unwrap();
-        super::share_runtime_dir(&ours, euid);
+        assert_eq!(super::flavoured_runtime_dir(ours.clone(), euid), ours);
         assert_eq!(mode(&ours), 0o1777);
 
         // A symlink at the name is refused: its target keeps its mode.
@@ -1062,7 +1256,11 @@ mod tests {
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
         let link = base.join("link");
         symlink(&target, &link).unwrap();
-        super::share_runtime_dir(&link, euid);
+        assert_eq!(
+            super::flavoured_runtime_dir(link, euid),
+            disabled,
+            "a refused directory must never reach runtime callers"
+        );
         assert_eq!(mode(&target), 0o700, "a symlinked runtime root must not widen its target");
 
         // A directory owned by someone else is refused (a foreign uid is simulated by passing a
@@ -1070,8 +1268,57 @@ mod tests {
         let foreign = base.join("foreign");
         std::fs::create_dir(&foreign).unwrap();
         std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o700)).unwrap();
-        super::share_runtime_dir(&foreign, euid.wrapping_add(1));
+        assert_eq!(
+            super::flavoured_runtime_dir(foreign.clone(), euid.wrapping_add(1)),
+            disabled,
+            "a directory owned by another uid must never reach runtime callers"
+        );
         assert_eq!(mode(&foreign), 0o700, "a directory another uid owns is not ours to chmod");
+
+        let unsafe_mode = base.join("nonsticky");
+        std::fs::create_dir(&unsafe_mode).unwrap();
+        std::fs::set_permissions(&unsafe_mode, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(super::flavoured_runtime_dir(unsafe_mode.clone(), euid), disabled);
+        assert_eq!(mode(&unsafe_mode), 0o777);
+
+        if euid == 0 {
+            assert_eq!(
+                super::flavoured_runtime_dir(fresh.clone(), 1),
+                fresh,
+                "root may prepare the sticky directory before the app launches"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_trusted_runtime_dir_accepts_private_or_sticky_dirs_and_rejects_symlinks_or_writable_dirs() {
+        use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
+        let base = std::env::temp_dir().join(format!("plx-trusted-rtdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
+
+        let private = base.join("private");
+        std::fs::DirBuilder::new().mode(0o700).create(&private).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(super::open_trusted_runtime_dir(&private).is_ok());
+
+        let sticky = base.join("sticky");
+        std::fs::create_dir(&sticky).unwrap();
+        std::fs::set_permissions(&sticky, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        assert!(super::open_trusted_runtime_dir(&sticky).is_ok());
+
+        for bad_mode in [0o777, 0o775] {
+            let bad = base.join(format!("bad-{bad_mode:o}"));
+            std::fs::create_dir(&bad).unwrap();
+            std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(bad_mode)).unwrap();
+            let err = super::open_trusted_runtime_dir(&bad).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "mode {bad_mode:o} must fail");
+        }
+
+        let alias = base.join("alias");
+        symlink(&private, &alias).unwrap();
+        assert!(super::open_trusted_runtime_dir(&alias).is_err());
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1146,7 +1393,7 @@ mod tests {
         .is_none());
         // The macOS bundle layout, for the same reason.
         assert!(super::installed_app_id(Path::new(
-            "/A/PlxNative.app/Contents/MacOS/plxnative-sim"
+            "/A/Plyn.app/Contents/MacOS/plxnative-sim"
         ))
         .is_none());
         // …and the real process resolves to SOMETHING, on either platform, without panicking.
@@ -1244,7 +1491,7 @@ mod tests {
         if !super::ENV_STEERABLE {
             return; // a television build has neither concept
         }
-        let sup = std::path::PathBuf::from("/Users/x/Library/Application Support/PlxNative");
+        let sup = std::path::PathBuf::from("/Users/x/Library/Application Support/Plyn");
         assert_eq!(
             super::resolve_runtime_dir(None, Some(sup.clone()), super::STABLE_APP_ID),
             sup
@@ -1275,6 +1522,27 @@ mod tests {
         assert!(
             super::macos_bundle_resources(Path::new("/repo/target-sim/debug/plxnative-sim"))
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn macos_app_support_prefers_plyn_and_keeps_legacy_install() {
+        let home = std::path::Path::new("/Users/x");
+        assert_eq!(
+            super::pick_macos_app_support(home, false, false),
+            std::path::PathBuf::from("/Users/x/Library/Application Support/Plyn")
+        );
+        assert_eq!(
+            super::pick_macos_app_support(home, true, false),
+            std::path::PathBuf::from("/Users/x/Library/Application Support/Plyn")
+        );
+        assert_eq!(
+            super::pick_macos_app_support(home, true, true),
+            std::path::PathBuf::from("/Users/x/Library/Application Support/Plyn")
+        );
+        assert_eq!(
+            super::pick_macos_app_support(home, false, true),
+            std::path::PathBuf::from("/Users/x/Library/Application Support/PlxNative")
         );
     }
 
@@ -1347,15 +1615,75 @@ mod tests {
         // candidate that EXISTS — so on a flavoured install, whose own files are absent on first
         // boot, an ungated legacy entry silently adopts the other install's sign-in. Asserting only
         // the first two entries (which this test did) cannot see that.
-        if super::flavour().is_some() {
+        if super::app_id() != super::STABLE_APP_ID {
             for c in &real {
                 assert!(
                     !c.to_string_lossy().contains(super::LEGACY_APP_DIR),
-                    "a flavoured install offers the shipped install's session file: {}",
+                    "a non-stable install offers the shipped install's session file: {}",
                     c.display()
                 );
             }
         }
+    }
+
+    #[test]
+    fn store_install_never_reads_legacy_com_beb_plxnative_session_file() {
+        use std::path::Path;
+        for steerable in [false, true] {
+            let store = super::session_candidates_for(steerable, "tv.plyn.webos", Path::new("/tmp/tv.plyn.webos"));
+            assert!(
+                store.iter().all(|p| !p.to_string_lossy().contains("com.beb.plxnative")),
+                "tv.plyn.webos must never read com.beb.plxnative session paths: {store:?}"
+            );
+            assert!(
+                store.iter().any(|p| p == Path::new("/media/developer/tv.plyn.webos-auth.json")),
+                "tv.plyn.webos gets its own developer path: {store:?}"
+            );
+            assert!(
+                store.iter().any(|p| p == Path::new("/media/internal/.tv.plyn.webos-auth.json")),
+                "tv.plyn.webos gets its own internal path: {store:?}"
+            );
+        }
+        let debug = super::session_candidates_for(false, "com.beb.plxnative.debug", Path::new("/tmp/com.beb.plxnative.debug"));
+        assert!(
+            debug.iter().all(|p| !p.to_string_lossy().contains(super::LEGACY_APP_DIR)),
+            "debug flavor must not read legacy com.beb.plxnative path: {debug:?}"
+        );
+        let stable = super::session_candidates_for(false, super::STABLE_APP_ID, Path::new("/tmp"));
+        assert!(
+            stable.contains(&Path::new(super::LEGACY_APP_DIR).join("auth.json")),
+            "stable install keeps its legacy migration candidate: {stable:?}"
+        );
+    }
+
+    #[test]
+    fn install_kind_reports_store_when_marked_and_prefixes_otherwise() {
+        use std::path::Path;
+        assert_eq!(
+            super::install_kind_for(true, Path::new("/media/cryptofs/apps/usr/palm/applications/tv.plyn.webos")),
+            "store"
+        );
+        assert_eq!(
+            super::install_kind_for(true, Path::new("/media/developer/apps/usr/palm/applications/tv.plyn.webos")),
+            "store"
+        );
+        assert_eq!(super::install_kind_for(true, Path::new("/tmp")), "store");
+        assert_eq!(
+            super::install_kind_for(false, Path::new("/media/developer/apps/usr/palm/applications/com.beb.plxnative")),
+            "devmode"
+        );
+        assert_eq!(
+            super::install_kind_for(false, Path::new("/media/cryptofs/apps/usr/palm/applications/com.beb.plxnative")),
+            "homebrew"
+        );
+        assert_eq!(super::install_kind_for(false, Path::new("/target-sim/debug")), "unknown");
+
+        let _serial = crate::testlock::serial();
+        let _reset = super::StoreInstallReset(super::is_store_install());
+        assert!(!super::is_store_install());
+        super::mark_store_install();
+        assert!(super::is_store_install());
+        assert_eq!(super::install_kind(), "store");
     }
 
     /// The preferred session path must stay OUTSIDE the app directory: appinstalld replaces the
@@ -1560,6 +1888,33 @@ mod tests {
         assert_eq!(cell.publish(STATED), Err(super::PublishError::AlreadyRead));
         assert_eq!(super::state_root_of(cell.get()), super::derive_state_root());
         assert_eq!(super::resolve_app_dir(cell.get()), super::derive_app_dir());
+    }
+
+    #[cfg(all(feature = "sim", unix))]
+    #[test]
+    fn ensure_sim_runtime_dir_creates_0700_tightens_0775_and_rejects_symlinks() {
+        use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, PermissionsExt};
+        let base = std::env::temp_dir().join(format!("plx-sim-rtdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
+
+        let fresh = base.join("fresh");
+        super::ensure_sim_runtime_dir(&fresh).unwrap();
+        assert_eq!(std::fs::metadata(&fresh).unwrap().mode() & 0o777, 0o700);
+
+        let pre = base.join("precreated-0775");
+        std::fs::create_dir(&pre).unwrap();
+        std::fs::set_permissions(&pre, std::fs::Permissions::from_mode(0o775)).unwrap();
+        super::ensure_sim_runtime_dir(&pre).unwrap();
+        assert_eq!(std::fs::metadata(&pre).unwrap().mode() & 0o022, 0);
+
+        let link = base.join("alias");
+        symlink(&fresh, &link).unwrap();
+        assert!(super::ensure_sim_runtime_dir(&link).is_err());
+        let trailing_link = PathBuf::from(format!("{}/", link.display()));
+        assert!(super::ensure_sim_runtime_dir(&trailing_link).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

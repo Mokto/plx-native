@@ -427,7 +427,7 @@ fn timeline_lease_cannot_cross_engine_teardown() {
 
     begin_engine_teardown(true);
     assert!(
-        timeline_snapshot(&old, plx_plex::plex::TimelineState::Playing, 1_500, 2_000).is_none(),
+        timeline_snapshot(&old, plx_plex::plex::TimelineState::Playing, 1_500, 2_000).is_err(),
         "an old reporter must not sample any field after its Engine is retired"
     );
     reset_player_control_for_test(&ps);
@@ -458,6 +458,7 @@ fn a_session_resolved_for_a_preview_never_reports_a_timeline() {
         live: None,
         version: None,
         show_rk: String::new(),
+        adopted_play_queue: None,
     });
     apply_plan(
         &mut ps,
@@ -897,6 +898,194 @@ fn server_stop_is_visible_while_dashboard_cleanup_waits_and_retires_the_row_once
     assert!(remaining[0].contains("state=stopped") && !remaining[0].contains("continuing=1"));
     assert!(remaining[0].contains("X-Plex-Session-Identifier=logical-1236-abr-2"));
     assert!(remaining[1].contains("/transcode/universal/stop"));
+}
+
+/// Issue #1702: an in-flight `/:/timeline` POST for an encoder the client has already replaced
+/// (ABR commit or transcode reload) can be answered by PMS with `terminationCode: 2005`
+/// ("Client stopped playback") because the client's own stop raced ahead of the answer. A stop
+/// returned for a locally retired route must not fail the replacement route.
+#[test]
+fn a_retired_session_termination_in_flight_does_not_stop_the_replacement_route() {
+    use std::time::Duration;
+
+    let mut ps = crate::route::PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    drain_scrobble();
+    crate::player::SHARED.reset_session();
+    let (port, rx, release, _server) = held_pms_answering(
+        1,
+        r#"{"MediaContainer":{"size":0,"terminationCode":2005,"terminationText":"Client stopped playback"}}"#,
+    );
+    let lease = playing_on_port(&mut ps, "logical-1702-abr-1", port);
+    let reporter = std::thread::spawn(move || {
+        report_timeline_detailed(&lease, plx_plex::plex::TimelineState::Playing, 10_000, 60_000)
+    });
+    let first = rx.recv_timeout(Duration::from_secs(5)).expect("playing(abr-1)");
+    commit_hls_encoder("logical-1702-abr-2");
+
+    release.send(()).unwrap();
+    let first_outcome = reporter.join().unwrap();
+    let stop_applied_after_first = crate::player::server_stop_applies(&ps);
+    let shape_after_first = crate::player::error_for_test(&ps);
+    let encoder_after_first = active_encoder();
+
+    let next_outcome =
+        report_timeline_detailed(&lease, plx_plex::plex::TimelineState::Playing, 20_000, 60_000);
+    let remaining = requests_until_quiet(&rx);
+    let stop_applied_after_second = crate::player::server_stop_applies(&ps);
+    let encoder_after_second = active_encoder();
+    leave_recording_pms_case(&mut ps);
+    crate::player::SHARED.reset_session();
+
+    assert!(
+        first.contains("state=playing")
+            && first.contains("X-Plex-Session-Identifier=logical-1702-abr-1"),
+        "first request must target abr-1: {first}"
+    );
+    assert_eq!(
+        first_outcome,
+        TimelineReportOutcome::Sent,
+        "a stale 2005 for retired abr-1 must keep the active lease alive"
+    );
+    assert!(!stop_applied_after_first, "stale 2005 must not apply a server stop");
+    assert_ne!(
+        shape_after_first.kind,
+        crate::player::FailureKind::ServerStopped,
+        "stale 2005 must not fail playback as ServerStopped: {:?}",
+        shape_after_first
+    );
+    assert_eq!(encoder_after_first, "logical-1702-abr-2");
+    assert_eq!(next_outcome, TimelineReportOutcome::Sent);
+    assert!(!stop_applied_after_second);
+    assert_eq!(encoder_after_second, "logical-1702-abr-2");
+    assert_eq!(
+        remaining.len(),
+        2,
+        "next report must send stopped(abr-1, continuing=1) then playing(abr-2): {remaining:#?}"
+    );
+    assert!(
+        remaining[0].contains("state=stopped")
+            && remaining[0].contains("continuing=1")
+            && remaining[0].contains("X-Plex-Session-Identifier=logical-1702-abr-1")
+            && remaining[0].contains("time=20000"),
+        "retired session must still be retired with continuing=1: {}",
+        remaining[0]
+    );
+    assert!(
+        remaining[1].contains("state=playing")
+            && !remaining[1].contains("continuing")
+            && remaining[1].contains("X-Plex-Session-Identifier=logical-1702-abr-2"),
+        "replacement route must resume timeline reporting: {}",
+        remaining[1]
+    );
+}
+
+/// Issue #1702 reload variant: when a transcode seek/reload replaces both the active encoder and
+/// the Engine lease (`begin_engine_teardown(true)`) while the old lease's POST is in flight, a
+/// `2005` termination on that POST retires the old reporter without failing the replacement route,
+/// and the replacement reporter still retires `abr-1` with `continuing=1` before `playing(abr-2)`.
+#[test]
+fn a_retired_session_termination_during_reload_exits_old_reporter_without_stopping_replacement() {
+    use std::time::Duration;
+
+    let mut ps = crate::route::PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    drain_scrobble();
+    crate::player::SHARED.reset_session();
+    let (port, rx, release, _server) = held_pms_answering(
+        1,
+        r#"{"MediaContainer":{"size":0,"terminationCode":2005,"terminationText":"Client stopped playback"}}"#,
+    );
+    let old_lease = playing_on_port(&mut ps, "logical-1702-abr-1", port);
+    let old_reporter = std::thread::spawn(move || {
+        report_timeline_detailed(&old_lease, plx_plex::plex::TimelineState::Playing, 10_000, 60_000)
+    });
+    let first = rx.recv_timeout(Duration::from_secs(5)).expect("playing(abr-1)");
+    commit_hls_encoder("logical-1702-abr-2");
+    begin_engine_teardown(true);
+
+    release.send(()).unwrap();
+    let old_outcome = old_reporter.join().unwrap();
+    let stop_applied = crate::player::server_stop_applies(&ps);
+    let shape = crate::player::error_for_test(&ps);
+    let encoder = active_encoder();
+
+    let new_lease = begin_timeline_reporting(&ps).expect("replacement reporter lease");
+    let new_outcome =
+        report_timeline_detailed(&new_lease, plx_plex::plex::TimelineState::Playing, 20_000, 60_000);
+    let remaining = requests_until_quiet(&rx);
+    leave_recording_pms_case(&mut ps);
+    crate::player::SHARED.reset_session();
+
+    assert!(first.contains("state=playing") && first.contains("logical-1702-abr-1"));
+    assert_eq!(
+        old_outcome,
+        TimelineReportOutcome::Retired,
+        "old lease ended at teardown, so its reporter exits after ignoring the stale stop"
+    );
+    assert!(!stop_applied, "stale 2005 on old lease must not fail the replacement");
+    assert_ne!(shape.kind, crate::player::FailureKind::ServerStopped);
+    assert_eq!(encoder, "logical-1702-abr-2");
+    assert_eq!(new_outcome, TimelineReportOutcome::Sent);
+    assert_eq!(remaining.len(), 2, "stopped(abr-1, continuing=1) then playing(abr-2): {remaining:#?}");
+    assert!(
+        remaining[0].contains("state=stopped")
+            && remaining[0].contains("continuing=1")
+            && remaining[0].contains("X-Plex-Session-Identifier=logical-1702-abr-1"),
+        "{}",
+        remaining[0]
+    );
+    assert!(
+        remaining[1].contains("state=playing")
+            && !remaining[1].contains("continuing")
+            && remaining[1].contains("X-Plex-Session-Identifier=logical-1702-abr-2"),
+        "{}",
+        remaining[1]
+    );
+}
+
+/// Positive control: a `2006` server-admin stop returned while the same route/session is still
+/// current (even if an un-committed claim entered `Applying` in flight) still ends playback.
+#[test]
+fn an_admin_termination_while_the_same_route_is_still_current_still_ends_playback() {
+    use std::time::Duration;
+
+    let mut ps = crate::route::PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    drain_scrobble();
+    crate::player::SHARED.reset_session();
+    let (port, rx, release, _server) = held_pms_answering(
+        1,
+        r#"{"MediaContainer":{"size":0,"terminationCode":2006,"terminationText":"stopped by the admin"}}"#,
+    );
+    let lease = playing_on_port(&mut ps, "logical-1702-admin-1", port);
+    let reporter = std::thread::spawn(move || {
+        report_timeline_detailed(&lease, plx_plex::plex::TimelineState::Playing, 10_000, 60_000)
+    });
+    let first = rx.recv_timeout(Duration::from_secs(5)).expect("playing(admin-1)");
+    force_applying_for_test(99);
+
+    release.send(()).unwrap();
+    let outcome = reporter.join().unwrap();
+    let lines = requests_until_quiet(&rx);
+    let stop_applied = crate::player::server_stop_applies(&ps);
+    let shape = crate::player::error_for_test(&ps);
+    leave_recording_pms_case(&mut ps);
+    crate::player::SHARED.reset_session();
+
+    assert!(first.contains("state=playing"));
+    assert_eq!(outcome, TimelineReportOutcome::Retired);
+    assert!(stop_applied);
+    assert_eq!(shape.kind, crate::player::FailureKind::ServerStopped);
+    assert_eq!(shape.detail, "stopped by the admin");
+    assert_eq!(lines.len(), 1, "retired continuing=1 stopped must be sent: {lines:#?}");
+    assert!(
+        lines[0].contains("state=stopped")
+            && lines[0].contains("continuing=1")
+            && lines[0].contains("X-Plex-Session-Identifier=logical-1702-admin-1"),
+        "{}",
+        lines[0]
+    );
 }
 
 fn leave_recording_pms_case(ps: &mut crate::route::PlaybackSession) {
@@ -1501,7 +1690,7 @@ fn a_live_switch_waits_for_the_abandoned_tune_to_free_its_tuner() {
     if let Ok(early) = wire_rx.recv_timeout(Duration::from_millis(200)) { requests.push(early); }
     release_tx.send(()).unwrap();
     let finished = wait_resolve_workers_for_test(Duration::from_secs(10));
-    let landing = PLAY_SLOT.lock().unwrap().take();
+    let landing = take_landing_for_test();
     cancel_play(&mut ps);
     assert!(wait_resolve_workers_for_test(Duration::from_secs(10)));
     done_tx.send(()).unwrap();
@@ -1526,7 +1715,7 @@ fn live_resolve_fence_times_out_cancels_and_waits_for_retirement() {
     let _guard = fresh_registry(&mut ps);
     cancel_play(&mut ps);
     assert!(wait_resolve_workers_for_test(Duration::from_secs(10)));
-    let gen = PLAY_GEN.load(Ordering::SeqCst);
+    let gen = resolve_gen();
     let older = ResolveWorker::enter();
     let current = ResolveWorker::enter();
     assert!(!current.wait_for_previous(gen, Duration::ZERO), "timeout must refuse another tune");
@@ -1942,14 +2131,13 @@ fn a_live_build_that_unwinds_after_its_tune_stops_the_recording_once() {
     assert!(request.starts_with("POST /livetv/"), "{request}");
     assert_eq!(query_param(&request, "X-Plex-Session-Identifier"), Some(session.as_str()));
 
-    *PLAY_SLOT.lock().unwrap() = Some(PlayLanding {
-        gen: PLAY_GEN.load(Ordering::SeqCst),
-        trace_generation: 0,
-        contract_revision: desired_contract_revision(),
-        candidate_purpose: CandidatePurpose::NewCandidate,
+    let _ = seed_play_landing_for_test(
+        0,
+        desired_contract_revision(),
+        CandidatePurpose::NewCandidate,
         plan,
-        rk: String::new(),
-    });
+        String::new(),
+    );
     let mut meta = plx_data::stores::metadata::MetadataStore::default();
     assert!(pump_play(&mut ps, &mut meta).is_none(), "a half-built source never plays");
     assert!(wait_resolve_workers_for_test(Duration::from_secs(5)), "cleanup releases the tune fence");
@@ -2045,7 +2233,7 @@ fn a_live_retry_tunes_again_and_starts_at_the_edge_not_at_the_failed_position() 
     assert!(retry_current_play(&mut ps, &mut meta, 30_000_000_000, crate::player::Recovery::RetrySame.overrides()),
         "a tuned channel can be tuned again");
     assert_eq!(unpresented_resume_ns(&ps), 0, "the retry carries no position to return to");
-    assert!(PLAY_RESUME.lock().unwrap_or_else(|e| e.into_inner()).is_none(), "and no resume is pending");
+    assert!(!has_pending_play_resume_for_test(), "and no resume is pending");
     assert!(wait_resolve_workers_for_test(Duration::from_secs(10)));
     let retried = pump_play(&mut ps, &mut meta).expect("the retried tune lands");
     assert_eq!(retried.resume_ns, 0, "the retry starts at the live edge");
@@ -2102,4 +2290,867 @@ fn a_channel_change_s_tune_waits_for_the_playing_channel_s_stopped() {
     release_tx.send(()).unwrap();
     assert!(wait_resolve_workers_for_test(Duration::from_secs(5)), "the fence opens once the tuner is freed");
     server.join().unwrap();
+}
+
+#[test]
+fn apply_refreshed_queue_updates_version_and_up_next_and_refuses_mismatch() {
+    let mut ps = PlaybackSession::IDLE;
+    let sid = ServerId::from_raw(1);
+    ps.cur_sid = sid;
+    ps.cur_rk = "102".into();
+    ps.pq_id = "88".into();
+    ps.pq_item_id = "7002".into();
+    ps.pq_version = 1;
+    let initial = vec![
+        plx_plex::plex::QueueRow { item_id: 7001, sid, rk: "101".into(), kind: "episode".into(), ..Default::default() },
+        plx_plex::plex::QueueRow { item_id: 7002, sid, rk: "102".into(), kind: "episode".into(), ..Default::default() },
+    ];
+    ps.queue = initial.clone();
+
+    assert!(!apply_refreshed_queue(&mut ps, sid, "99", 4, initial.clone()));
+    assert!(!apply_refreshed_queue(&mut ps, ServerId::from_raw(2), "88", 4, initial.clone()));
+    assert!(!apply_refreshed_queue(
+        &mut ps,
+        sid,
+        "88",
+        4,
+        vec![plx_plex::plex::QueueRow { item_id: 7001, sid, rk: "101".into(), kind: "episode".into(), ..Default::default() }],
+    ));
+    assert!(
+        !apply_refreshed_queue(
+            &mut ps,
+            sid,
+            "88",
+            4,
+            vec![plx_plex::plex::QueueRow { item_id: 9999, sid, rk: "102".into(), kind: "episode".into(), ..Default::default() }],
+        ),
+        "explicit pq_item_id missing from rows must not fall back to duplicate rk"
+    );
+    assert_eq!(ps.pq_version, 1);
+
+    let updated = vec![
+        plx_plex::plex::QueueRow { item_id: 7001, sid, rk: "101".into(), kind: "episode".into(), ..Default::default() },
+        plx_plex::plex::QueueRow { item_id: 7002, sid, rk: "102".into(), kind: "episode".into(), ..Default::default() },
+        plx_plex::plex::QueueRow { item_id: 7003, sid, rk: "103".into(), kind: "episode".into(), ..Default::default() },
+    ];
+    assert!(apply_refreshed_queue(&mut ps, sid, "88", 4, updated.clone()));
+    assert_eq!(ps.pq_version, 4);
+    assert_eq!(ps.queue.len(), 3);
+    assert_eq!(up_next(&ps).map(|u| u.rk.as_str()), Some("103"));
+
+    // Stale or unversioned refreshes never replace a versioned queue, while equal version updates rows.
+    let stale = vec![
+        plx_plex::plex::QueueRow { item_id: 7002, sid, rk: "102".into(), kind: "episode".into(), ..Default::default() },
+    ];
+    assert!(!apply_refreshed_queue(&mut ps, sid, "88", 3, stale.clone()));
+    assert!(!apply_refreshed_queue(&mut ps, sid, "88", 0, stale));
+    assert_eq!((ps.pq_version, ps.queue.len()), (4, 3));
+    assert_eq!(up_next(&ps).map(|u| u.rk.as_str()), Some("103"));
+
+    let reordered_same_version = vec![
+        plx_plex::plex::QueueRow { item_id: 7002, sid, rk: "102".into(), kind: "episode".into(), ..Default::default() },
+        plx_plex::plex::QueueRow { item_id: 7004, sid, rk: "104".into(), kind: "episode".into(), ..Default::default() },
+    ];
+    assert!(apply_refreshed_queue(&mut ps, sid, "88", 4, reordered_same_version));
+    assert_eq!(ps.pq_version, 4);
+    assert_eq!(up_next(&ps).map(|u| u.rk.as_str()), Some("104"));
+}
+
+#[test]
+fn report_timeline_detailed_distinguishes_applying_suppression_from_retired_lease() {
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    drain_scrobble();
+    let (port, rx, _server) = recording_pms_answering(4, r#"{"MediaContainer":{}}"#);
+    let lease = playing_on_port(&mut ps, "logical-suppress", port);
+
+    force_applying_for_test(99);
+    assert_eq!(
+        report_timeline_detailed(&lease, plx_plex::plex::TimelineState::Paused, 12_000, 60_000),
+        TimelineReportOutcome::Suppressed
+    );
+
+    PLAYER_CONTROL.lock().unwrap().phase = ControlPhase::Stable;
+    assert_eq!(
+        report_timeline_detailed(&lease, plx_plex::plex::TimelineState::Paused, 12_000, 60_000),
+        TimelineReportOutcome::Sent
+    );
+    let lines = requests_until_quiet(&rx);
+    assert!(lines.iter().any(|l| l.contains("state=paused")));
+
+    begin_engine_teardown(false);
+    assert_eq!(
+        report_timeline_detailed(&lease, plx_plex::plex::TimelineState::Playing, 15_000, 60_000),
+        TimelineReportOutcome::Retired
+    );
+    leave_recording_pms_case(&mut ps);
+    crate::player::SHARED.reset_session();
+}
+
+#[test]
+fn external_player_readout_maps_idle_preview_resolving_playing_paused_and_stopped() {
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    set_resolving_for_test(false);
+    assert_eq!(external_player_readout(&ps).state, ExternalPlaybackState::Stopped);
+
+    let reg_sid = plx_plex::plex::register_for_test("mach-reg", "127.0.0.1", 32400, "tok", "cid");
+    ps.install_backends(plx_playback_contract::BackendSet::URI);
+    ps.cur_sid = reg_sid;
+    ps.cur_rk = "42".into();
+    ps.pq_id = "88".into();
+    ps.pq_item_id = "7002".into();
+    ps.pq_version = 6;
+    ps.cur_audio = Some(CarriedAudio {
+        sid: 201,
+        ordinal: 0,
+        codec: "eac3".into(),
+        channels: 6,
+        can_normalize_loudness: false,
+        immersive: false,
+        sample_rate: 0,
+        bit_depth: 0,
+    });
+    ps.cur_sub_sid = 301;
+    ps.requested_rate_permille = 1250;
+    ps.queue = vec![
+        plx_plex::plex::QueueRow { item_id: 7001, sid: reg_sid, rk: "41".into(), ..Default::default() },
+        plx_plex::plex::QueueRow { item_id: 7002, sid: reg_sid, rk: "42".into(), ..Default::default() },
+        plx_plex::plex::QueueRow { item_id: 7003, sid: reg_sid, rk: "43".into(), ..Default::default() },
+    ];
+    let attempt = RouteStartAttempt::fixture();
+    ps.begin_attempt_view(attempt, crate::player::attempt_view::Backend::Uri);
+    assert!(ps.ingest_attempt_facts(
+        attempt,
+        crate::player::attempt_view::Backend::Uri,
+        crate::player::attempt_view::AttemptFacts {
+            status: Some(crate::player::PlaybackState::Playing),
+            position_ns: Some(12_345_000_000),
+            duration_ns: Some(120_000_000_000),
+            seen_frame: Some(true),
+            ..Default::default()
+        }
+    ));
+
+    let playing = external_player_readout(&ps);
+    assert_eq!(playing.state, ExternalPlaybackState::Playing);
+    assert!(!playing.continuing);
+    assert_eq!(playing.sid, reg_sid);
+    assert_eq!(playing.machine_id, "mach-reg");
+    assert_eq!(playing.key, "/library/metadata/42");
+    assert_eq!((playing.time_ms, playing.duration_ms), (12_345, 120_000));
+    assert!(playing.first_frame_shown);
+    assert_eq!((playing.pq_id.as_str(), playing.pq_item_id.as_str(), playing.pq_version), ("88", "7002", 6));
+    assert_eq!((playing.audio_stream_id, playing.subtitle_stream_id), (201, 301));
+    assert_eq!((playing.has_prev, playing.has_next, playing.rate_permille), (true, true, 1000));
+
+    assert!(ps.ingest_attempt_facts(
+        attempt,
+        crate::player::attempt_view::Backend::Uri,
+        crate::player::attempt_view::AttemptFacts {
+            status: Some(crate::player::PlaybackState::Paused),
+            position_ns: Some(15_000_000_000),
+            duration_ns: Some(120_000_000_000),
+            ..Default::default()
+        }
+    ));
+    assert_eq!(external_player_readout(&ps).state, ExternalPlaybackState::Paused);
+
+    // Position-less SeekLanded retains seek_display_ns while clearing seek_pending_ns; both Playing
+    // and Paused readouts report the seek target until post-seek Position clears seek_display_ns.
+    assert!(ps.ingest_attempt_facts(
+        attempt,
+        crate::player::attempt_view::Backend::Uri,
+        crate::player::attempt_view::AttemptFacts {
+            status: Some(crate::player::PlaybackState::Playing),
+            position_ns: Some(15_000_000_000),
+            duration_ns: Some(120_000_000_000),
+            playing_observed: Some(true),
+            seek_display_ns: Some(75_000_000_000),
+            ..Default::default()
+        }
+    ));
+    let uri_playing_post_seek = external_player_readout(&ps);
+    assert_eq!(uri_playing_post_seek.state, ExternalPlaybackState::Playing);
+    assert_eq!(uri_playing_post_seek.time_ms, 75_000);
+
+    assert!(ps.ingest_attempt_facts(
+        attempt,
+        crate::player::attempt_view::Backend::Uri,
+        crate::player::attempt_view::AttemptFacts {
+            status: Some(crate::player::PlaybackState::Paused),
+            position_ns: Some(15_000_000_000),
+            duration_ns: Some(120_000_000_000),
+            playing_observed: Some(true),
+            seek_display_ns: Some(90_000_000_000),
+            ..Default::default()
+        }
+    ));
+    let uri_paused_post_seek = external_player_readout(&ps);
+    assert_eq!(uri_paused_post_seek.state, ExternalPlaybackState::Paused);
+    assert_eq!(uri_paused_post_seek.time_ms, 90_000);
+
+    assert!(ps.ingest_attempt_facts(
+        attempt,
+        crate::player::attempt_view::Backend::Uri,
+        crate::player::attempt_view::AttemptFacts {
+            status: Some(crate::player::PlaybackState::Playing),
+            position_ns: Some(15_000_000_000),
+            duration_ns: Some(120_000_000_000),
+            playing_observed: Some(true),
+            seek_display_ns: Some(90_000_000_000),
+            ..Default::default()
+        }
+    ));
+    let uri_resumed_before_pos = external_player_readout(&ps);
+    assert_eq!(uri_resumed_before_pos.state, ExternalPlaybackState::Playing);
+    assert_eq!(uri_resumed_before_pos.time_ms, 90_000);
+
+    assert!(ps.ingest_attempt_facts(
+        attempt,
+        crate::player::attempt_view::Backend::Uri,
+        crate::player::attempt_view::AttemptFacts {
+            status: Some(crate::player::PlaybackState::Playing),
+            position_ns: Some(90_500_000_000),
+            duration_ns: Some(120_000_000_000),
+            playing_observed: Some(true),
+            seek_display_ns: None,
+            ..Default::default()
+        }
+    ));
+    assert_eq!(external_player_readout(&ps).time_ms, 90_500);
+
+    // Resolving replacement keeps the incoming request's identity rather than stale outgoing fields.
+    ps.install_backends(plx_playback_contract::BackendSet::FEED);
+    ps.cur_live = Some(plx_plex::plex::livetv::LiveSession {
+        key: "/livetv/sessions/old".into(),
+        rating_key: String::new(),
+    });
+    ps.requested_resume_ns = 30_000_000_000;
+    ps.request = Some(PlaybackRequest {
+        sid: reg_sid,
+        rk: "99".into(),
+        part: String::new(),
+        vcodec: String::new(),
+        acodec: String::new(),
+        title: String::new(),
+        ctx: String::new(),
+        preview: false,
+        live: None,
+        version: None,
+        show_rk: String::new(),
+        adopted_play_queue: Some(555),
+    });
+    ps.step_readout(crate::player::readout::ReadoutEvent::ReleaseQueue { queued: true });
+    let resolving = external_player_readout(&ps);
+    assert_eq!(resolving.state, ExternalPlaybackState::Buffering);
+    assert!(resolving.continuing);
+    assert_eq!(resolving.machine_id, "mach-reg");
+    assert_eq!((resolving.rk.as_str(), resolving.key.as_str()), ("99", "/library/metadata/99"));
+    assert_eq!((resolving.pq_id.as_str(), resolving.pq_item_id.as_str(), resolving.pq_version), ("555", "", 0));
+    assert_eq!((resolving.time_ms, resolving.duration_ms), (30_000, 0));
+    assert!(!resolving.first_frame_shown);
+    assert!(!resolving.has_prev && !resolving.has_next && !resolving.live);
+    assert_eq!(resolving.rate_permille, 1000);
+
+    // Post-plan Resolving (same item already landed, waiting on release queue) keeps session queue/duration/tracks.
+    ps.cur_rk = "99".into();
+    ps.cur_live = None;
+    let post_plan_attempt = RouteStartAttempt::fixture_n(2);
+    ps.begin_attempt_view(post_plan_attempt, crate::player::attempt_view::Backend::Feed);
+    assert!(ps.ingest_attempt_facts(
+        post_plan_attempt,
+        crate::player::attempt_view::Backend::Feed,
+        crate::player::attempt_view::AttemptFacts {
+            position_ns: Some(33_000_000_000),
+            duration_ns: Some(90_000_000_000),
+            ..Default::default()
+        }
+    ));
+    let post_plan = external_player_readout(&ps);
+    assert_eq!(post_plan.state, ExternalPlaybackState::Buffering);
+    assert!(post_plan.continuing);
+    assert_eq!((post_plan.pq_id.as_str(), post_plan.pq_item_id.as_str(), post_plan.pq_version), ("88", "7002", 6));
+    assert_eq!((post_plan.time_ms, post_plan.duration_ms), (33_000, 90_000));
+    assert_eq!((post_plan.audio_stream_id, post_plan.subtitle_stream_id), (201, 301));
+
+    // Paused Feed attempt (frames > 0 with viewer pause) reports Paused, and ReloadSeek(0) beats stale resume.
+    ps.step_readout(crate::player::readout::ReadoutEvent::ReleaseQueue { queued: false });
+    ps.step_readout(crate::player::readout::ReadoutEvent::CommitPaused { paused: true });
+    ps.step_readout(crate::player::readout::ReadoutEvent::FactsIngested(
+        plx_playback_contract::feed::FeedRaw {
+            frames: 5,
+            playpos_ns: 45_000_000_000,
+            applied_rate_permille: 1250,
+            ..plx_playback_contract::feed::FeedRaw::IDLE
+        },
+    ));
+    ps.step_readout(crate::player::readout::ReadoutEvent::Presented(
+        crate::player::readout::Presentation {
+            tick: plx_playback_contract::feed::PresentationTick {
+                stage: plx_playback_contract::feed::Stage::Playing,
+                eos_pushed: false,
+            },
+            rebuffering: false,
+            duration_ns: 90_000_000_000,
+            nothing_in_flight: false,
+        },
+    ));
+    let feed_paused = external_player_readout(&ps);
+    assert_eq!(feed_paused.state, ExternalPlaybackState::Paused);
+    assert_eq!(feed_paused.rate_permille, 1250);
+
+    ps.step_readout(crate::player::readout::ReadoutEvent::SessionReset);
+    ps.begin_attempt_view(RouteStartAttempt::fixture_n(3), crate::player::attempt_view::Backend::Feed);
+    ps.step_readout(crate::player::readout::ReadoutEvent::ReloadSeek { target_ns: 0 });
+    let reload_zero = external_player_readout(&ps);
+    assert_eq!(reload_zero.state, ExternalPlaybackState::Buffering);
+    assert!(reload_zero.continuing);
+    assert_eq!(reload_zero.time_ms, 0, "reload-seek to 0 must not fall back to requested_resume_ns");
+
+    ps.preview = true;
+    assert_eq!(external_player_readout(&ps).state, ExternalPlaybackState::Stopped);
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn external_player_readout_preserves_queue_across_resolving_and_feed_reload() {
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    reset_player_control_for_test(&ps);
+    set_resolving_for_test(false);
+
+    let reg_sid = plx_plex::plex::register_for_test("mach-pq", "127.0.0.1", 32400, "tok", "cid");
+    let rows = vec![
+        plx_plex::plex::QueueRow { item_id: 28840, sid: reg_sid, rk: "2116".into(), ..Default::default() },
+        plx_plex::plex::QueueRow { item_id: 28841, sid: reg_sid, rk: "2117".into(), ..Default::default() },
+        plx_plex::plex::QueueRow { item_id: 28842, sid: reg_sid, rk: "2118".into(), ..Default::default() },
+    ];
+    ps.install_backends(plx_playback_contract::BackendSet::FEED);
+    ps.cur_sid = reg_sid;
+    ps.cur_rk = "2116".into();
+    ps.pq_id = "4283".into();
+    ps.pq_item_id = "28840".into();
+    ps.pq_version = 1;
+    ps.queue = rows.clone();
+
+    // 1. Queue-item switch while Resolving preserves pq_id, target pq_item_id, pq_version, and neighbors.
+    let pending = super::super::queue_navigation::QueueContinuation::capture(&ps, &rows[1])
+        .expect("target queue row captured")
+        .pending_identity();
+    set_resolving_for_test(true);
+    ps.queue.clear();
+    ps.pending_queue = Some(pending);
+    ps.requested_resume_ns = 0;
+    ps.request = Some(PlaybackRequest {
+        sid: reg_sid,
+        rk: "2117".into(),
+        part: String::new(),
+        vcodec: String::new(),
+        acodec: String::new(),
+        title: String::new(),
+        ctx: String::new(),
+        preview: false,
+        live: None,
+        version: None,
+        show_rk: String::new(),
+        adopted_play_queue: None,
+    });
+    let queue_switch_resolving = external_player_readout(&ps);
+    assert_eq!(queue_switch_resolving.state, ExternalPlaybackState::Buffering);
+    assert!(queue_switch_resolving.continuing);
+    assert_eq!(queue_switch_resolving.rk, "2117");
+    assert_eq!(queue_switch_resolving.key, "/library/metadata/2117");
+    assert_eq!(
+        (
+            queue_switch_resolving.pq_id.as_str(),
+            queue_switch_resolving.pq_item_id.as_str(),
+            queue_switch_resolving.pq_version,
+        ),
+        ("4283", "28841", 1)
+    );
+    assert_eq!((queue_switch_resolving.has_prev, queue_switch_resolving.has_next), (true, true));
+
+    // 2. Unrelated new item (no pending_queue, no adopted_play_queue) must NOT leak outgoing pq_id.
+    ps.pending_queue = None;
+    let unrelated_resolving = external_player_readout(&ps);
+    assert_eq!(unrelated_resolving.state, ExternalPlaybackState::Buffering);
+    assert_eq!(unrelated_resolving.rk, "2117");
+    assert_eq!(
+        (
+            unrelated_resolving.pq_id.as_str(),
+            unrelated_resolving.pq_item_id.as_str(),
+            unrelated_resolving.pq_version,
+        ),
+        ("", "", 0)
+    );
+
+    // 3. Same-item re-resolve while Resolving preserves ps.pq_id / ps.pq_item_id / ps.pq_version
+    //    even when the cloned request carries a matching adopted_play_queue, while a different
+    //    adopted_play_queue supersedes the outgoing queue identity.
+    ps.request.as_mut().unwrap().rk = "2116".into();
+    let same_item_resolving = external_player_readout(&ps);
+    assert_eq!(same_item_resolving.state, ExternalPlaybackState::Buffering);
+    assert_eq!(
+        (
+            same_item_resolving.pq_id.as_str(),
+            same_item_resolving.pq_item_id.as_str(),
+            same_item_resolving.pq_version,
+        ),
+        ("4283", "28840", 1)
+    );
+    ps.request.as_mut().unwrap().adopted_play_queue = Some(4283);
+    let same_item_adopted = external_player_readout(&ps);
+    assert_eq!(
+        (
+            same_item_adopted.pq_id.as_str(),
+            same_item_adopted.pq_item_id.as_str(),
+            same_item_adopted.pq_version,
+        ),
+        ("4283", "28840", 1)
+    );
+    ps.request.as_mut().unwrap().adopted_play_queue = Some(4284);
+    let replaced_queue = external_player_readout(&ps);
+    assert_eq!(
+        (
+            replaced_queue.pq_id.as_str(),
+            replaced_queue.pq_item_id.as_str(),
+            replaced_queue.pq_version,
+        ),
+        ("4284", "", 0)
+    );
+    set_resolving_for_test(false);
+
+    // 4. Internal reload_at after SessionReset emits Buffering + continuing + target time, never Stopped.
+    ps.cur_rk = "2117".into();
+    ps.pq_item_id = "28841".into();
+    ps.queue = rows;
+    ps.begin_attempt_view(RouteStartAttempt::fixture_n(4), crate::player::attempt_view::Backend::Feed);
+    ps.step_readout(crate::player::readout::ReadoutEvent::SessionReset);
+    ps.step_readout(crate::player::readout::ReadoutEvent::ReloadSeek {
+        target_ns: 135_000_000_000,
+    });
+    let reload_seek = external_player_readout(&ps);
+    assert_eq!(reload_seek.state, ExternalPlaybackState::Buffering);
+    assert!(reload_seek.continuing);
+    assert_eq!(reload_seek.time_ms, 135_000);
+    assert_eq!(
+        (
+            reload_seek.pq_id.as_str(),
+            reload_seek.pq_item_id.as_str(),
+            reload_seek.pq_version,
+        ),
+        ("4283", "28841", 1)
+    );
+
+    // 5. Non-seek Feed launch (Stage::Loading right after SessionReset, before first pump) stays Buffering.
+    ps.step_readout(crate::player::readout::ReadoutEvent::SessionReset);
+    let mut loading_raw = plx_playback_contract::feed::FeedRaw::IDLE;
+    loading_raw.load.stage = Some(plx_playback_contract::feed::Stage::Loading);
+    ps.step_readout(crate::player::readout::ReadoutEvent::FactsIngested(loading_raw));
+    let reload_loading = external_player_readout(&ps);
+    assert_eq!(reload_loading.state, ExternalPlaybackState::Buffering);
+    assert!(reload_loading.continuing);
+    assert_eq!(
+        (
+            reload_loading.pq_id.as_str(),
+            reload_loading.pq_item_id.as_str(),
+            reload_loading.pq_version,
+        ),
+        ("4283", "28841", 1)
+    );
+
+    // 6. True SessionReset with no Stage::Loading and no ReloadSeek reports Stopped (not continuing).
+    ps.step_readout(crate::player::readout::ReadoutEvent::SessionReset);
+    let stopped = external_player_readout(&ps);
+    assert_eq!(stopped.state, ExternalPlaybackState::Stopped);
+    assert!(!stopped.continuing);
+
+    reset_player_control_for_test(&ps);
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn external_player_readout_uses_recovery_flight_offset_and_guards_early_uri_position() {
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    reset_player_control_for_test(&ps);
+    set_resolving_for_test(false);
+
+    let reg_sid = plx_plex::plex::register_for_test("mach-flight", "127.0.0.1", 32400, "tok", "cid");
+    ps.cur_sid = reg_sid;
+    ps.cur_rk = "42".into();
+    ps.requested_resume_ns = 0;
+    ps.request = Some(PlaybackRequest {
+        sid: reg_sid,
+        rk: "42".into(),
+        part: String::new(),
+        vcodec: String::new(),
+        acodec: String::new(),
+        title: String::new(),
+        ctx: String::new(),
+        preview: false,
+        live: None,
+        version: None,
+        show_rk: String::new(),
+        adopted_play_queue: None,
+    });
+
+    // Cold-resume transcode rebuild flight: requested_resume_ns is 0, play_pending() is false,
+    // and (cur_sid, cur_rk) matches req, so recovery_flight_offset_ns supplies the resume offset.
+    let ticket = begin_route_start().expect("route start ticket");
+    begin_engineless_flight(ticket.serial, 180_000_000_000);
+    let flight_readout = external_player_readout(&ps);
+    assert_eq!(flight_readout.state, ExternalPlaybackState::Buffering);
+    assert!(flight_readout.continuing);
+    assert_eq!(flight_readout.time_ms, 180_000);
+
+    reset_player_control_for_test(&ps);
+
+    // Early URI Position(0) before Playing with requested_resume_ns > 0 and seek_display_ns == None
+    // must not overwrite requested_resume_ns until Playing is observed.
+    ps.install_backends(plx_playback_contract::BackendSet::URI);
+    ps.requested_resume_ns = 120_000_000_000;
+    let attempt = RouteStartAttempt::fixture();
+    ps.begin_attempt_view(attempt, crate::player::attempt_view::Backend::Uri);
+    assert!(ps.ingest_attempt_facts(
+        attempt,
+        crate::player::attempt_view::Backend::Uri,
+        crate::player::attempt_view::AttemptFacts {
+            status: Some(crate::player::PlaybackState::Buffering),
+            position_ns: Some(0),
+            duration_ns: Some(600_000_000_000),
+            seek_display_ns: None,
+            ..Default::default()
+        }
+    ));
+    let pre_playing = external_player_readout(&ps);
+    assert_eq!(pre_playing.state, ExternalPlaybackState::Buffering);
+    assert_eq!(
+        pre_playing.time_ms, 120_000,
+        "early URI Position(0) before Playing must not shadow requested_resume_ns"
+    );
+
+    // Once Playing is observed, the reported URI clock takes over.
+    assert!(ps.ingest_attempt_facts(
+        attempt,
+        crate::player::attempt_view::Backend::Uri,
+        crate::player::attempt_view::AttemptFacts {
+            status: Some(crate::player::PlaybackState::Playing),
+            position_ns: Some(120_500_000_000),
+            duration_ns: Some(600_000_000_000),
+            playing_observed: Some(true),
+            seek_display_ns: None,
+            ..Default::default()
+        }
+    ));
+    let playing = external_player_readout(&ps);
+    assert_eq!(playing.state, ExternalPlaybackState::Playing);
+    assert_eq!(playing.time_ms, 120_500);
+
+    reset_player_control_for_test(&ps);
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn queue_row_by_id_or_rk_prefers_exact_item_id_and_falls_back_by_rk() {
+    let mut ps = PlaybackSession::IDLE;
+    let sid = ServerId::from_raw(1);
+    ps.cur_sid = sid;
+    ps.queue = vec![
+        plx_plex::plex::QueueRow { item_id: 11, sid, rk: "dup".into(), ..Default::default() },
+        plx_plex::plex::QueueRow { item_id: 12, sid, rk: "dup".into(), ..Default::default() },
+    ];
+    assert_eq!(
+        crate::route::queue_row_by_id_or_rk(&ps, 12, "dup")
+            .unwrap()
+            .item_id,
+        12
+    );
+    assert!(
+        crate::route::queue_row_by_id_or_rk(&ps, 99, "dup").is_none(),
+        "explicit missing item_id never falls back to a duplicate rk"
+    );
+    assert_eq!(
+        crate::route::queue_row_by_id_or_rk(&ps, 0, "dup")
+            .unwrap()
+            .item_id,
+        11
+    );
+    assert!(crate::route::queue_row_by_id_or_rk(&ps, 0, "").is_none());
+}
+
+#[test]
+fn ephemeral_guest_teardown_keeps_token_for_off_frame_stop_and_wipes_on_settle() {
+    use std::time::{Duration, Instant};
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    if !plx_net::net::curl_ready() {
+        return;
+    }
+
+    let cert = std::sync::Arc::new(plx_net::net::mint_cert(&["127.0.0.1"]));
+    let _ca = plx_net::net::TestCaGuard::install(&cert.pem, "ephem-teardown");
+    let obs = plx_net::net::spawn_observed(std::sync::Arc::clone(&cert), b"{}".to_vec());
+    let origin = plx_plex::plex::Origin::parse(&format!("https://127.0.0.1:{}", obs.port)).unwrap();
+
+    let sid = plx_plex::plex::register_ephemeral_companion_with_client_id(
+        "m-guest-scrobble",
+        &origin,
+        "transient-guest-tok",
+        None,
+        "cid",
+    );
+    assert!(sid.is_set());
+    let guest_client = plx_plex::plex::client_for(sid).expect("ephemeral client resolves");
+
+    apply_plan(
+        &mut ps,
+        Plan {
+            sid,
+            sess: "guest-sess-1".into(),
+            ..Default::default()
+        },
+        "101",
+    );
+
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    let report_th = std::thread::spawn(move || {
+        let _ = gate_rx.recv();
+    });
+    scrobble_stop(&mut ps, Some(("101".into(), 5_000, 60_000)), Some(report_th));
+
+    // Retire the ephemeral slot on the main thread while ScrobbleWork is still waiting on report_th.
+    plx_plex::plex::retire_ephemeral_server(sid);
+    assert!(plx_plex::plex::client_for(sid).is_none());
+    assert!(!plx_plex::plex::is_ephemeral_server(sid));
+    assert_eq!(
+        guest_client.token_for_test(),
+        "transient-guest-tok",
+        "live ScrobbleWork hold preserves the transient token across main-thread retirement"
+    );
+
+    let _ = gate_tx.send(());
+    drain_scrobble();
+    assert_eq!(
+        guest_client.token_for_test(),
+        "",
+        "dropping ScrobbleWork after stop settles wipes the retired token"
+    );
+
+    let reqs: Vec<String> = obs
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|raw| String::from_utf8_lossy(raw).into_owned())
+        .collect();
+    let stop_req = reqs
+        .iter()
+        .find(|r| r.starts_with("POST /:/timeline?"))
+        .expect("PMS received stopped timeline POST");
+    assert_eq!(query_param(stop_req, "state"), Some("stopped"));
+    assert_eq!(
+        query_param(stop_req, "X-Plex-Token"),
+        Some("transient-guest-tok"),
+        "off-frame scrobble_stop must still send the transient token: {stop_req}"
+    );
+
+    // Abandoned-plan retirement after main-thread slot retirement (superseding play/cancel race).
+    let obs2 = plx_net::net::spawn_observed(std::sync::Arc::clone(&cert), b"{}".to_vec());
+    let origin2 =
+        plx_plex::plex::Origin::parse(&format!("https://127.0.0.1:{}", obs2.port)).unwrap();
+    let sid2 = plx_plex::plex::register_ephemeral_companion_with_client_id(
+        "m-guest-abandon",
+        &origin2,
+        "transient-abandon-tok",
+        None,
+        "cid",
+    );
+    assert!(sid2.is_set());
+    let guest2_client = plx_plex::plex::client_for(sid2).expect("second ephemeral client");
+
+    let meta = plx_data::stores::metadata::MetadataStore::default();
+    let env = ResolveEnv::snapshot(&ps, meta.view(), sid2, "202");
+    let plan = Plan {
+        sid: sid2,
+        sess: "abandoned-sess".into(),
+        tsession: "abandoned-tsess".into(),
+        client: Some(guest2_client),
+        token_hold: env.token_hold.clone(),
+        ..Default::default()
+    };
+    drop(env);
+    let resources = abandoned_plan_resources(&plan).expect("abandoned plan carries identities");
+    drop(plan);
+
+    // Simulate a superseding play/cancel retiring the ephemeral slot before retire_plan_resources runs.
+    plx_plex::plex::retire_ephemeral_server(sid2);
+    assert!(plx_plex::plex::client_for(sid2).is_none());
+    assert_eq!(guest2_client.token_for_test(), "transient-abandon-tok");
+
+    retire_plan_resources(resources);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !guest2_client.token_for_test().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        guest2_client.token_for_test(),
+        "",
+        "abandon-stop worker wipes the retired token on completion"
+    );
+
+    let reqs2: Vec<String> = obs2
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|raw| String::from_utf8_lossy(raw).into_owned())
+        .collect();
+    let stop_lines: Vec<&String> = reqs2
+        .iter()
+        .filter(|r| r.starts_with("GET /video/:/transcode/universal/stop?"))
+        .collect();
+    assert_eq!(stop_lines.len(), 2, "expected tsession and sess stops: {reqs2:?}");
+    for line in stop_lines {
+        assert_eq!(
+            query_param(line, "X-Plex-Token"),
+            Some("transient-abandon-tok"),
+            "abandon-stop must still carry the transient token: {line}"
+        );
+    }
+}
+
+#[test]
+fn repointed_permanent_server_after_snapshot_uses_new_client_in_build_stream_and_retire() {
+    use std::time::{Duration, Instant};
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    if !plx_net::net::curl_ready() {
+        return;
+    }
+
+    let cert = std::sync::Arc::new(plx_net::net::mint_cert(&["127.0.0.1"]));
+    let _ca = plx_net::net::TestCaGuard::install(&cert.pem, "repoint-perm");
+    let obs1 = plx_net::net::spawn_observed(std::sync::Arc::clone(&cert), MDE_DIRECTPLAY.to_vec());
+    let obs2 = plx_net::net::spawn_observed(std::sync::Arc::clone(&cert), MDE_DIRECTPLAY.to_vec());
+
+    let origin1 = plx_plex::plex::Origin::parse(&format!("https://127.0.0.1:{}", obs1.port)).unwrap();
+    let origin2 = plx_plex::plex::Origin::parse(&format!("https://127.0.0.1:{}", obs2.port)).unwrap();
+
+    let sid = plx_plex::plex::register_pinned_with_client_id_and_policy(
+        "m-repoint-route",
+        &origin1,
+        "tok-old",
+        None,
+        "cid",
+        plx_plex::plex::ConnectionFacts::default(),
+        plx_plex::plex::CredentialPolicy::HttpsOnly,
+    );
+    let old_client = plx_plex::plex::client_for(sid).expect("initial permanent client");
+    old_client.set_link(plx_plex::plex::probe::Location::Local);
+
+    let meta = plx_data::stores::metadata::MetadataStore::default();
+    let mut env = ResolveEnv::snapshot(&ps, meta.view(), sid, "rk-repoint");
+    assert!(env.token_hold.is_none(), "permanent snapshot holds no teardown hold");
+
+    // Re-point the permanent server between ResolveEnv::snapshot and build_stream.
+    let sid2 = plx_plex::plex::register_pinned_with_client_id_and_policy(
+        "m-repoint-route",
+        &origin2,
+        "tok-new",
+        None,
+        "cid",
+        plx_plex::plex::ConnectionFacts::default(),
+        plx_plex::plex::CredentialPolicy::HttpsOnly,
+    );
+    assert_eq!(sid2, sid);
+    let new_client = plx_plex::plex::client_for(sid).expect("re-pointed permanent client");
+    new_client.set_link(plx_plex::plex::probe::Location::Local);
+    assert_ne!(new_client.instance_gen(), old_client.instance_gen());
+    assert_eq!(old_client.token_for_test(), "");
+
+    let part_path = "/library/parts/9001/1/file.mp4";
+    env.set_preview(true);
+    env.quality = Quality::Original;
+    env.direct_play_mode = DirectPlayMode::Forced;
+    let mut item = fourk_item(
+        sid,
+        vec![plx_data::metadata::Stream {
+            id: 2,
+            index: 1,
+            lang_code: "eng".into(),
+            codec: "aac".into(),
+            channels: 2,
+            default: true,
+            selected: true,
+            ..Default::default()
+        }],
+    );
+    item.rk = "rk-repoint".into();
+    env.cached_item = Some(item);
+
+    let plan = super::super::plan::build_stream(
+        &plx_base::task::OffFrame::for_test(),
+        "rk-repoint",
+        part_path,
+        "h264",
+        "aac",
+        &env,
+    );
+    assert!(
+        plan.url.starts_with(&format!("https://127.0.0.1:{}{part_path}", obs2.port)),
+        "build_stream must target the re-pointed origin: {}",
+        plan.url
+    );
+    assert_eq!(
+        query_param(&plan.url, "X-Plex-Token"),
+        Some("tok-new"),
+        "build_stream must carry the newly published token: {}",
+        plan.url
+    );
+    assert_eq!(
+        plan.client.map(|c| c.instance_gen()),
+        Some(new_client.instance_gen()),
+        "Plan must capture the newly published Client"
+    );
+
+    // Also verify retire_plan_resources prefers the current published Client even if handed a stale one.
+    retire_plan_resources(AbandonedPlanResources {
+        sid,
+        client: Some(old_client),
+        token_hold: None,
+        identities: vec!["stale-sess".into()],
+        live: None,
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !obs2
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|raw| raw.starts_with(b"GET /video/:/transcode/universal/stop?"))
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let reqs2: Vec<String> = obs2
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|raw| String::from_utf8_lossy(raw).into_owned())
+        .collect();
+    assert!(
+        reqs2.iter().any(|r| {
+            r.starts_with("GET /video/:/transcode/universal/stop?")
+                && query_param(r, "X-Plex-Token") == Some("tok-new")
+        }),
+        "retire_plan_resources must dial the current published Client: {reqs2:?}"
+    );
+    assert!(
+        obs1.requests.lock().unwrap().is_empty(),
+        "superseded old_client origin must receive no requests"
+    );
 }

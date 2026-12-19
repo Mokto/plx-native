@@ -32,8 +32,9 @@
 //!   failed, so `Failed` carries no cause.
 //! - `active_marker(head: Playhead) -> Option<Marker>`,
 //!   `synthesized_tail_marker(head: Playhead, has_next: bool) -> Option<Marker>` — the
-//!   skip-segment/Up-Next window logic; both take the playhead (`is_playing`, `playpos_ns`,
-//!   `duration_ns`, sampled by the caller — this layer reads no player state). Two free-function neighbours,
+//!   skip-segment/Up-Next window logic; both take the playhead (`is_playing`, `observed_position_ns`,
+//!   `duration_ns`, sampled by the caller — this layer reads no player state). The position is an
+//!   `Option`: `None` until the player has reported one, and neither offer is made then. Two free-function neighbours,
 //!   `tail_marker(pos_ms: i64, dur_ms: i64) -> Option<Marker>` and `marker_at(markers: &[Marker],
 //!   pos_ms: i64) -> Option<Marker>`, take their state explicitly and stay plain `crate::metadata`
 //!   functions — no owner to borrow from.
@@ -90,12 +91,14 @@
 //! - `SetNowPlaying(Option<NowPlaying>)` → `metadata::set_now_playing`.
 //! - `ApplyView{at, edit}` → `metadata::set_watched_local` — the optimistic half of a view-state
 //!   change, answers whether it actually changed anything.
-//! - `InstallPlaying(Option<PlayingItem>)` → `metadata::install_playing` — the playback plan's leaf
-//!   (`route.rs`).
+//! - `InstallPlaying(Option<PlayingItem>)` → `metadata::install_playing` — installs the playback
+//!   plan's leaf (`route.rs`) without marking the item as played since the page loaded.
 //! - `PatchTracks{sid, rk, pick}` / `SpendPick{sid, rk, part_id}` → `metadata::pick_step` — the pre-play
 //!   pick's events: the viewer's choice in the Audio & Subtitles panel, and the start of a playback of its
 //!   file. Its third event is the page's end: `Clear`, `ClearItem`, `Reset` and the landing of another
 //!   item drop every pick. `pick_step` is the one writer of all three.
+//! - `MarkPlayed{sid, rk}` → `metadata::mark_played` — marks `(sid, rk)` as having started playback
+//!   since the loaded Detail page was read, emitted beside `SpendPick` on the engine's confirmed start.
 //! - `MarkSkipped(Marker)` → `metadata::mark_skipped`.
 //! - `RetirePlaying` → `metadata::retire_playing`, `RetirePlayingItem` → `metadata::retire_playing_item`
 //!   — see that function's doc for why the two descriptions of "what was playing" must retire
@@ -252,6 +255,12 @@ pub enum MetadataCmd {
     /// carries the failure screen's pair is not). The only spend; nothing else but the page's own close or
     /// replacement removes a pick.
     SpendPick { sid: ServerId, rk: String, part_id: i64 },
+    /// A playable, non-preview playback of `(sid, rk)` has STARTED (sent by the loop once the
+    /// engine confirmed it, `route::spend_confirmed_picks`): mark the item as played since the
+    /// loaded Detail page was read so `cached_playing` and `preplay_source` refuse the pre-playback
+    /// stream list until a fresh page read lands. Refused plans, hero previews, and starts that fail
+    /// before confirmation never send this.
+    MarkPlayed { sid: ServerId, rk: String },
     MarkSkipped(crate::metadata::Marker),
     RetirePlaying,
     RetirePlayingItem,

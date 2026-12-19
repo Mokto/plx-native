@@ -9,12 +9,12 @@
 //! T-live and T-settings sit in media (`route/prefs_tests.rs`), where the lists they hold to these
 //! descriptors are declared.
 use super::prefs::{Descriptor, Fallback, ListRow, Parse, ProfileMemory, Row, Scope, Setting, SettingsWrite, DESCRIPTORS};
-use super::prefs::{DolbyVisionModePref, InstantDpadSeekingPref, UriEnginePref, AudioEnhancementsPref, AutoSignInPref, DeckPressPref, UnderPostersPref, DirectPlayModePref, LastHeroBlurPref,
+use super::prefs::{DolbyVisionModePref, InstantDpadSeekingPref, RemoteControlPref, UriEnginePref, AudioEnhancementsPref, AutoSignInPref, DeckPressPref, UnderPostersPref, DirectPlayModePref, LastHeroBlurPref,
     LastLibraryRow, LibraryOrderRow, LibraryViewsRow, NextEpisodeModePref, PlaintextConsentRow, QualityPref, ServerKeyPinsRow,
     HdrOverlayBrightnessPref, SkipIntervalPref, SubtitleOffsetsPref, SubtitlePositionPref, SubtitleSizePref, SubtitleTonePref, VersionChoicesPref,
-    HoldHintTaughtPref, HudEndTimePref, TrailerAutoplayPref, UiResolutionPref};
+    HoldHintTaughtPref, HudEndTimePref, TrailerAutoplayPref, DetailAutoplayPref, UiResolutionPref};
 use super::{
-    DolbyVisionMode, InstantDpadSeeking, UriEngine, CanonicalSessionPreferences, DeckPress, UnderPosters, UnderPostersLadder, DetailPart, DetailParts, DirectPlayMode, LastLibrary, LibraryOrder, LibraryViews, NextEpisodeMode,
+    DetailAutoplay, DolbyVisionMode, InstantDpadSeeking, RemoteControl, UriEngine, CanonicalSessionPreferences, DeckPress, UnderPosters, UnderPostersLadder, DetailPart, DetailParts, DirectPlayMode, LastLibrary, LibraryOrder, LibraryViews, NextEpisodeMode,
     PlaintextChoice, PlaintextConsent, PlaybackQuality, Preferences, ServerKeyPin, Session, SkipInterval,
     HdrOverlayBrightness, HoldHintTaught, SubtitleOffsetEntry, VersionChoiceEntry, SubtitlePosition, SubtitleSize, SubtitleTone, UiResolution,
 };
@@ -106,16 +106,19 @@ fn every_marker_names_its_own_field() {
     check_row::<DirectPlayModePref>(DirectPlayMode::Forced);
     check_row::<SubtitleTonePref>(SubtitleTone::Grey);
     check_row::<SubtitleSizePref>(SubtitleSize::Large);
-    check_row::<SubtitlePositionPref>(SubtitlePosition::High);
+    check_row::<SubtitlePositionPref>(SubtitlePosition::HIGH);
+    check_row::<crate::plex::session::SubtitleFontPref>(crate::plex::session::SubtitleFont::Arimo);
+    check_row::<crate::plex::session::SubtitleEdgePref>(crate::plex::session::SubtitleEdge::DropShadow);
+    check_row::<crate::plex::session::SubtitleBackgroundPref>(crate::plex::session::SubtitleBackground::Translucent);
     check_row::<HdrOverlayBrightnessPref>(HdrOverlayBrightness::Half);
     check_row::<NextEpisodeModePref>(NextEpisodeMode::Off);
     check_row::<SkipIntervalPref>(SkipInterval::Seconds30);
     check_row::<InstantDpadSeekingPref>(InstantDpadSeeking::On);
     check_row::<UriEnginePref>(UriEngine::On);
-    check_row::<super::ReceiverAudioPref>(super::ReceiverAudio::Both);
     check_row::<DolbyVisionModePref>(DolbyVisionMode::Off);
     check_row::<super::IntroSkipPref>(super::MarkerSkipMode::Automatic);
     check_row::<super::CreditsSkipPref>(super::MarkerSkipMode::Disabled);
+    check_row::<RemoteControlPref>(RemoteControl::Off);
     check_row::<DeckPressPref>(DeckPress::Play);
     check_row::<UnderPostersPref>(UnderPosters { title: true, details: DetailParts::of(&[DetailPart::Genre]), show_details: DetailParts::of(&[DetailPart::Genre]), sort_value: false });
     check_row::<AudioEnhancementsPref>(crate::plex::AudioEnhancements { boost_dialog: true, normalize_loudness: false });
@@ -123,10 +126,11 @@ fn every_marker_names_its_own_field() {
     check_row::<AutoSignInPref>(true);
     check_row::<TrailerAutoplayPref>(true);
     check_row::<HudEndTimePref>(false);
+    check_row::<DetailAutoplayPref>(DetailAutoplay::ThemeMusic);
     check_row::<LastHeroBlurPref>(Some([[0.5, 0.25, 0.125]; 4]));
     check_row::<UiResolutionPref>(UiResolution::Hd720);
     check_row::<HoldHintTaughtPref>(HoldHintTaught { card: true, pill: false });
-    // The table lists exactly these twenty-three `Setting` rows, the six list rows below, the four
+    // The table lists exactly these twenty-seven `Setting` rows, the five list rows below, the four
     // memory-door rows (`TrackMemoryPref`, whose field check is
     // `track_memory_tests::the_list_row_names_its_own_field`, `RecentChannelsPref`, checked by
     // `recent_channels_tests::the_list_row_names_its_own_field_and_is_account_bound`, `SubtitleOffsetsPref`, checked by
@@ -134,7 +138,7 @@ fn every_marker_names_its_own_field() {
     // `the_version_choices_row_names_its_own_field`) and the per-profile record list
     // (`ProfilePrefsPref`, `profile_prefs_tests::nothing_picked_serializes_to_no_key`): a row needs
     // its line in one of the four places.
-    assert_eq!(DESCRIPTORS.len(), 23 + 6 + 4 + 1 + 1, "plus `HudSelectionPref`, a `String` row checked by `profile_prefs_tests`");
+    assert_eq!(DESCRIPTORS.len(), 27 + 5 + 4 + 1 + 1, "plus `HudSelectionPref`, a `String` row checked by `profile_prefs_tests`");
 }
 
 /// The list rows do what `check_row` proves for the `Copy` ones: the marker names its own field
@@ -236,10 +240,14 @@ fn the_declared_live_and_settings_facts_are_the_ones_main_has() {
         ("under_posters", Some(Confirm)),
         ("subtitle_size", Some(Optimistic)),
         ("subtitle_position", Some(Optimistic)),
+        ("subtitle_font", Some(Optimistic)),
+        ("subtitle_edge", Some(Optimistic)),
+        ("subtitle_background", Some(Optimistic)),
         ("hdr_overlay_brightness", Some(Optimistic)),
         ("subtitle_tone", Some(Optimistic)),
         ("audio_enhancements", None),
-        ("trailer_autoplay", Some(Confirm)),
+        ("trailer_autoplay", None),
+        ("detail_autoplay", Some(Confirm)),
     ] {
         let d = row(key);
         assert_eq!(d.settings, settings, "{key}");
@@ -368,16 +376,20 @@ fn garbage_fixtures() -> Vec<(&'static str, Vec<Value>)> {
         ("direct_play_mode", generic()),
         ("subtitle_tone", generic()),
         ("subtitle_size", generic()),
-        ("subtitle_position", generic()),
+        // A number is a VALID value for the position (its gap in px), so its garbage has none.
+        ("subtitle_position", vec![Value::Null, json!("zzz-not-a-spelling"), json!(-17), json!(1.5), json!(true), json!([1, "x"]), json!({"unexpected": 1})]),
+        ("subtitle_font", vec![Value::Null, json!("zzz-not-a-spelling"), json!(-17), json!(1.5), json!(true), json!([1, "x"]), json!({"unexpected": 1})]),
+        ("subtitle_edge", generic()),
+        ("subtitle_background", generic()),
         ("hdr_overlay_brightness", generic()),
         ("next_episode_mode", generic()),
         ("skip_interval", generic()),
         ("instant_dpad_seeking", generic()),
         ("uri_engine", generic()),
-        ("receiver_audio", generic()),
         ("dolby_vision_mode", generic()),
         ("intro_skip", generic()),
         ("credits_skip", generic()),
+        ("remote_control", generic()),
         ("deck_press", generic()),
         ("under_posters", generic()),
         ("audio_enhancements", generic()),
@@ -387,12 +399,12 @@ fn garbage_fixtures() -> Vec<(&'static str, Vec<Value>)> {
         ("ui_resolution", generic()),
         ("hold_hint_taught", generic()),
         ("trailer_autoplay", not_a_bool()),
+        ("detail_autoplay", generic()),
         ("hud_end_time", not_a_bool()),
         ("last_hero_blur", vec![Value::Null, json!("zzz"), json!(17), json!([1, "x"]), json!([[1, 2, 3]]), json!({"unexpected": 1})]),
         // A list's garbage is anything that is not an array; a mixed array is driven separately.
         ("plaintext_consent", not_a_list()),
         ("server_key_pins", not_a_list()),
-        ("native_audio_refused", not_a_list()),
         ("last_library", not_a_list()),
         ("library_sorts", not_a_list()),
         ("library_order", not_a_list()),
@@ -417,7 +429,6 @@ fn good_element(key: &str) -> Value {
     match key {
         "plaintext_consent" => json!({"machine_id":"m","account":"a","choice":"allowed"}),
         "server_key_pins" => json!({"machine_id":"m","pin":"sha256//x"}),
-        "native_audio_refused" => json!({"firmware":"kisscurl-koli","codec":"vorbis","channels":2}),
         "last_library" => json!({"user":"u1","libs":[{"kind":"movie","machine_id":"m","key":1}]}),
         "library_sorts" => json!({"user":"u1","libs":[{"machine_id":"m","key":1,"sort":"plays"}]}),
         "library_order" => json!({"user":"u1","libs":[{"machine_id":"m","key":1}]}),
@@ -464,6 +475,7 @@ fn t_parse_each_row_keeps_its_declared_policy() {
                     Parse::Soft | Parse::SoftVec => {}
                     Parse::OptionalSoft => {
                         assert_eq!(parsed.playback_quality, None, "{host}: {value}");
+                        assert_eq!(parsed.detail_autoplay, None, "{host}: {value}");
                         assert_eq!(parsed.last_hero_blur, None, "{host}: {value}");
                     }
                     Parse::BoolOn => assert!(parsed.trailer_autoplay, "{host}: garbage reads ON: {value}"),

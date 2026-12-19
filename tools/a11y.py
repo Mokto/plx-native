@@ -65,6 +65,7 @@ import os
 import pathlib
 import re
 import secrets
+import stat
 import sys
 import time
 
@@ -179,7 +180,8 @@ SUBJECT_BEARING = ("*.card.*", "detail.episodes.*", "detail.season.*", "filmogra
                    "player.control.from_beginning", "player.control.skip", "player.control.[0-9]*",
                    "player.section.*", "player.failure.try_again", "player.failure.play_automatically",
                    "more.fold.previous", "more.fold.next", "more.fold.from_beginning", "more.rung.*",
-                   "menu.audio.*", "menu.sub.*", "menu.off", "menu.forced", "menu.hit.*")
+                   "menu.audio.*", "menu.sub.*", "menu.off", "menu.forced", "menu.hit.*",
+                   "watch-party.watch", "player.room.play_anyway")
 
 
 def subject_bearing(id_):
@@ -263,8 +265,14 @@ def send(fifo, token):
     if not token or any(c.isspace() for c in token):
         raise ValueError(f"a FIFO token is one non-empty word with no whitespace: {token!r}")
     data = (token + "\n").encode()
-    fd = os.open(fifo, os.O_RDWR)
+    flags = os.O_RDWR | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(fifo, flags)
     try:
+        info = os.fstat(fd)
+        if not stat.S_ISFIFO(info.st_mode):
+            raise OSError(f"not a FIFO: {fifo}")
+        if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
+            raise OSError(f"FIFO is not owned by the current user: {fifo}")
         written = os.write(fd, data)
     finally:
         os.close(fd)

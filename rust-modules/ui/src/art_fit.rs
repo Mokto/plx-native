@@ -27,11 +27,12 @@
 //! [`place`] is that decision, pure over the source size and the tile rect.
 //!
 //! **The blur is made once per image, never per frame.** [`backdrop_of`] reduces the decoded
-//! picture to a tiny blurred copy (a few texels on the short side) when the picture arrives, on the
-//! main thread in the poster adapter's `drain_decoded`, from at most [`TAPS_PER_AXIS`]^2 taps per
-//! output texel plus one 3 x 3 box pass over the tiny result. That is a few thousand taps over a
-//! ~375 KB buffer: **unmeasured**, estimated at a few hundred microseconds on the television's
-//! ARMv7 (the strided reads miss the cache more than the arithmetic costs), once per image.
+//! picture to a tiny blurred copy (a few texels on the short side) when the picture is decoded,
+//! via [`attach_derived`] on the poster decode worker thread before `drain_decoded`, from at most
+//! [`TAPS_PER_AXIS`]^2 taps per output texel plus one 3 x 3 box pass over the tiny result. That is
+//! a few thousand taps over a ~375 KB buffer: **unmeasured**, estimated at a few hundred
+//! microseconds on the television's ARMv7 (the strided reads miss the cache more than the arithmetic
+//! costs), once per image.
 //!
 //! **A request asks for the copy** ([`Derive::Copy`], carried by the request that names the art:
 //! [`crate::tex::Source::probe`]), so only art whose request declares a copy pays for one: a poster
@@ -121,6 +122,8 @@ pub enum Derive {
 impl Derive {
     /// A poster tile's copy ([`CopySpec::POSTER`]).
     pub const POSTER: Self = Self::Copy(CopySpec::POSTER);
+    /// A 16:9 still slot's copy ([`CopySpec::STILL`]).
+    pub const STILL: Self = Self::Copy(CopySpec::STILL);
     /// A channel plate's logo asks for the ink box ([`Derive::Ink`]).
     pub const INK: Self = Self::Ink;
 
@@ -166,6 +169,17 @@ impl CopySpec {
     pub const POSTER: Self = Self {
         short_side: POSTER_BACKDROP_SIDE,
         skip_shape: Some((2, 3)),
+        ground: Some(theme::CHANNEL_PLATE_RGB8),
+        dim: percent(theme::ART_BACKDROP_DIM),
+    };
+
+    /// A 16:9 still slot's: [`POSTER_BACKDROP_SIDE`] texels, none for a picture within the tolerance
+    /// of 16:9 (an episode still covers the slot unchanged), and for a picture with transparency the
+    /// channel plate ground. A movie poster (2:3) in the player Info panel's 16:9 slot gets a blurred
+    /// backdrop so the whole poster fits uncropped inside the rounded frame.
+    pub const STILL: Self = Self {
+        short_side: POSTER_BACKDROP_SIDE,
+        skip_shape: Some((16, 9)),
         ground: Some(theme::CHANNEL_PLATE_RGB8),
         dim: percent(theme::ART_BACKDROP_DIM),
     };
@@ -340,7 +354,7 @@ pub fn attach_derived(mut picture: Decoded, derive: Derive) -> Decoded {
 ///
 /// Each output texel is the mean of an even grid of at most [`TAPS_PER_AXIS`]^2 source texels under
 /// it (not `card_art::resample`'s full-area box mean, which would read every texel of a ~375 KB
-/// picture on the main thread, and would need the buffer copied into its `Rgba`), and one 3 x 3 box
+/// picture and would need the buffer copied into its `Rgba`), and one 3 x 3 box
 /// pass (edges clamped) smooths the result. The picture is taken as OPAQUE: alpha is ignored, because
 /// a picture with transparency is never blurred ([`attach_derived`] gives it a flat ground instead).
 /// The copy is dimmed to `dim` percent ([`CopySpec::dim`]: so the tile draws it with no tint), opaque, and
@@ -464,6 +478,18 @@ mod tests {
         assert!(any.wanted_for(250, 375), "a spec with no shape to skip wants every picture");
         assert_eq!(ArtFit::Cover.derive_request(), None);
         assert_eq!(ArtFit::ContainOnBlur.derive_request(), Some(Derive::POSTER));
+    }
+
+    #[test]
+    fn a_still_spec_skips_16_9_and_contains_a_movie_poster_in_a_still_slot() {
+        let spec = CopySpec::STILL;
+        assert!(!spec.wanted_for(480, 270), "16:9 episode still needs no blurred backdrop");
+        assert!(spec.wanted_for(480, 720), "2:3 movie poster gets a blurred backdrop");
+        let slot = Rect::new(0.0, 0.0, 320.0, 180.0);
+        let Placement::Contained { inner, .. } = place(ArtFit::ContainOnBlur, Crop::Centre, 480.0, 720.0, slot, true)
+            else { panic!("2:3 poster in 16:9 slot must be contained") };
+        assert_eq!(inner, Rect::new(100.0, 0.0, 120.0, 180.0));
+        assert!(matches!(place(ArtFit::ContainOnBlur, Crop::Centre, 480.0, 270.0, slot, true), Placement::Cover { .. }));
     }
 
     #[test]

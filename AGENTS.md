@@ -16,13 +16,13 @@ the macOS simulator are valuable, but they cannot prove every device behavior.
 - `docs/agent-reference.md` is the detailed architecture, build, portability, and verification
   reference. Read the relevant section before changing a subsystem; do not load the whole file
   when a narrower section is enough.
-- Before playback work, read `rust-modules/media/src/player/CLAUDE.md`.
-- Before Plex data-layer work, read `rust-modules/plex/src/plex/CLAUDE.md` and `docs/pms-api.md`.
+- Before playback work, read `rust-modules/media/src/player/AGENTS.md`.
+- Before Plex data-layer work, read `rust-modules/plex/src/plex/AGENTS.md` and `docs/pms-api.md`.
 - Before adding or changing a `data/` store, read `rust-modules/data/src/AGENTS.md` (the store, runner and
   Bridge split, and the Sans-IO recipe for it).
-- Before UI work, read `rust-modules/ui/src/CLAUDE.md` and use the shared theme, layout, and widget
+- Before UI work, read `rust-modules/ui/src/AGENTS.md` and use the shared theme, layout, and widget
   systems instead of adding screen-local visual primitives. Before touching a screen, also read
-  `rust-modules/screens/src/CLAUDE.md`; the restructure's design record is
+  `rust-modules/screens/src/AGENTS.md`; the restructure's design record is
   `docs/ui-restructure-spec-v4.md`, which `rust-modules/ui/src/lib.rs` cites by section number.
 - Repository skills live in `.agents/skills/`. Use the matching skill whenever its description
   fits the task; the TV, simulator, FFI, release, and verification workflows have non-obvious
@@ -38,7 +38,8 @@ the macOS simulator are valuable, but they cannot prove every device behavior.
   never in a screen. PR #843's library redesign routed the Up key by hand, so Up from the
   Recommended page's breadcrumb could not reach the top navigation, and its new header pills had
   no transitions, while the shared `FocusEngine` and the nav pill's animated `TabStrip` already
-  existed. `rust-modules/ui/src/CLAUDE.md` (rule 4) names the ready-made ones for UI work.
+  existed. `rust-modules/ui/src/AGENTS.md` (rule 4) names the ready-made ones for UI work.
+  Fix reported bugs in the shared mechanism and migrate every consumer, not only one call site.
 - **Trunk-based development, and `main` takes SQUASH merges only.** Work happens on short-lived
   branches or worktrees cut from `main`. Commit as often as is useful on a branch — there is no
   limit on how many commits a branch carries and no need to tidy them. When the work is verified it
@@ -77,13 +78,16 @@ the macOS simulator are valuable, but they cannot prove every device behavior.
   Before writing or changing a machine's code (a store, a screen, the session owner, the player
   lifecycle or a route planner), read `docs/sans-io-guide.md`: it says what counts as IO and how each
   move is done. A ledger line is never the fix; if a step seems to need IO, stop and say why.
+  Route cross-cutting state changes as typed events on the owning machine, and model multi-flag/`Option`
+  flows as `ci/machines.ini` machines with data in state variants.
 - **Landing a PR, and re-basing a stacked one after the PR below it squashes, go through
   `tools/pr-land.py`** (gate, wait, merge, restack; the `land-pr` skill has the commands, exit codes,
   the four-merge restack and the head-oid race). It grants no merge authority: an owner's
-  authorization is still needed. In Claude sessions outbound-guard refuses a raw `gh pr merge`, a
+  authorization is still needed. In Claude and Antigravity sessions outbound-guard refuses a raw `gh pr merge`, a
   write to `.../pulls/N/merge` and a GraphQL `mergePullRequest` written on the command line or in a
   heredoc (not one read from a query file); the owner's own manual merge takes the
   `PLX_MERGE_BYPASS=1` prefix.
+- Link existing issues in PR bodies with `Closes #N`/`Fixes #N` (never bare `Refs #N` or dummy issues).
 - Preserve unrelated user changes and generated artifacts. Never clean or reset a dirty tree to
   make a task easier.
 - This repository is public. Never publish values from gitignored private files such as `.tv-host`,
@@ -112,24 +116,26 @@ the macOS simulator are valuable, but they cannot prove every device behavior.
   seconds. Report the `test result:` line itself rather than a summary — `| tail -n 25` eats it
   when several stages run.
 - `make check` runs the fast host unit suite and lint gate. Use it for ordinary Rust changes.
-  `make check` is bounded machine-wide to TWO concurrent runs (two `flock` slots in
-  `tools/check-lock.py`, shared by every worktree): a third invocation waits and prints EVERY
-  holder's pid/worktree/start time every 60 s rather than compiling alongside them, because
-  concurrent cold builds thrash one Mac far worse than queuing (measured 2026-09-28: a lone run
-  ~10 min, seven at once made one take 60 min). It was one at a time until 2026-10-06, when two at
-  once was measured on an Apple M4 (10 cores, 16 GB): a lone warm run ~185-205 s, a pair finishes
-  in 0.67-0.76 of the back-to-back time (warm, cold, cold without the seed cache), 5-6 GB peak, no
-  swap growth, each run of a pair 1.35-1.55x slower than alone. Three at once was not measured and
-  is expected to swap on 16 GB, so two is the ceiling. The default is two only on a host with at
-  least 8 cores and 14 GiB of RAM (else one); `PLX_CHECK_SLOTS=1` restores one at a time and
-  `PLX_CHECK_LOCK=off` bypasses the lock. Whatever the slot count, a second run from the SAME checkout
-  waits for the first (two share one cargo target directory and scratch files). `make build-bench*`
-  takes ALL the slots (`--exclusive`)
-  and no new check starts once it has asked. Never launch `make check` in the foreground with a
-  short tool timeout — a queued run can wait a long time before it even starts building.
+  `make check` is bounded machine-wide by `tools/check-lock.py` (default two concurrent `flock`
+  slots on hosts with at least 8 cores and 14 GiB RAM, else one; `PLX_CHECK_SLOTS=1` restores one,
+  `PLX_CHECK_LOCK=off` bypasses it): another invocation beyond the cap waits and prints every
+  holder's pid/worktree/start time every 60 s so concurrent builds do not thrash or swap the host.
+  Runs in the SAME checkout always serialize (they share one cargo target dir and scratch files),
+  and `make build-bench*` takes all slots (`--exclusive`), blocking new checks once requested.
+  Never launch `make check` in the foreground with a short tool timeout — a queued run can wait a
+  long time before it starts building.
 - Two `make check` traps: `ci/check-deps.sh`'s libm lint reads any `.log(` call as `f64::ln`, so
   don't name a method `log`; every new `MAX_*` / `*_MAX_*` constant needs a classification in
-  `ci/list-caps.ini`.
+  `ci/list-caps.ini`. Never cap user-reachable content (episodes, shelves, tabs, history); bound
+  memory/per-frame work via windowing or paging.
+- **Certificate-pinned files (`ci/proofs/*.json`):** make no byte change (even comments) to
+  `*/Cargo.toml`, `Cargo.lock`, `.cargo/*`, or pinned sources (e.g. `*/src/lib.rs`,
+  `storage/src/main.rs`, `os/src/i18n/mod.rs`, `os/build.rs`, `machine/src/machine.rs`; JSON keys
+  are relative to `rust-modules/`) without re-sealing; run
+  `python3 ci/test_readonly_generated.py && python3 ci/test_readonly_dependencies.py`.
+- **V13 replay anchors:** when an intended UI change or `SCREEN_SHAPES_PIN` move causes the two live
+  anchors (`v13-owned-input-content`, `13-by-id-filmography`) to diverge/refuse, re-record them
+  in the same PR with attribution and run `make check-replay` (pre-V13 fixtures stay untouched).
 - While iterating on one crate, `make test-crate C=plx_ui [T=filter] [DEPS=1]` builds and runs only
   that crate's lib tests in `make test-fast`'s incremental tree. It is a loop, not a gate.
 - `make test-crate` does NOT enable `sim`: tests under `#[cfg(all(test, feature = "sim"))]`
@@ -172,7 +178,7 @@ the macOS simulator are valuable, but they cannot prove every device behavior.
 - After editing `rust-modules/src/**/*.rs` or a layer crate's `rust-modules/*/src/**/*.rs`, also check the shipping feature set with
   `make check-nodef` (`cargo check --lib --no-default-features --features play-uri,play-feed`, non-incremental, in the checkout's
   own `target/`: it shares the third-party units `make lint` built and adds no tree), whether or not the
-  Claude-only release hook ran: that hook type-checks the bare `--no-default-features`, which drops
+  `release-config-check.py` hook ran: that hook type-checks the bare `--no-default-features`, which drops
   `play-uri` and `play-feed` too, so it catches an unpaired `devtriggers` cfg but never a backend's gated code. Keep the `CARGO_INCREMENTAL=0` prefix on every other direct
   `cargo` call: they bypass `make`,
   so the Makefile's linked-worktree setting cannot reach them, and a one-shot gate has no use for
@@ -181,47 +187,35 @@ the macOS simulator are valuable, but they cannot prove every device behavior.
   `[profile.dev] debug = "line-tables-only"` and `debug = false` for third-party packages as a
   backstop; the env var outranks that file and states the intent where a reader can see it.
 - **`make disk` before and after a fleet.** Build trees are per-checkout; the cargo
-  **incremental cache**, not FFmpeg, is most of the bulk.
-  `tools/build-gc.sh --incremental|--lanes|--stale|--all` deletes only rebuildable output. After tearing
-  a fleet down, run `--worktrees` (removes finished lanes — clean, unlocked, already on `origin/main` —
-  which `git branch --merged` cannot see once they are squash-merged; the removal takes the lane's
-  IGNORED files too, so `-n` lists the ones that are not build output, e.g. `src/config.local.h`) and then `--orphans` (lane
-  target dirs live outside the repo under `$PLX_FLEET_DIR` and outlive their worktree).
-  `docs/agent-reference.md` keeps the measurements behind this. None of this has to be run by
-  hand any more: `tools/build-gc.sh --auto` reclaims on its own, gated by free space, from a
-  `SessionEnd` hook and the optional hourly `make disk-watch` launchd agent. Past `--orphans` and
-  an idle-guarded `--worktrees` (which also keeps any lane holding an ignored file that is not build
-  output, and logs which) it follows the PLANNER's order (`tools/disk-budget.py`,
-  `docs/disk-budget.md`): `build-gc.sh --evict PLAN` is the one narrow deleting mode, and it
-  re-checks every path of a plan against the live machine immediately before it renames it away
-  (a live or idle-window-young tree is skipped, a path that is not a derived build tree is
-  refused). It never evicts the cargo seed, and unlike the other modes it does not stop for a
-  held FFmpeg cache lock. An OPT-IN cold store (a per-user `cold-store` file naming a second volume;
-  `docs/disk-budget.md`, "The cold store") makes `--auto`, and `build-gc.sh --park` by hand, MOVE idle
-  trees there ahead of the ladder instead of deleting them; without that file nothing changes.
-  Preview a plan with `python3 tools/disk-budget.py reclaim --to GIB
-  --emit > plan; tools/build-gc.sh --evict plan -n`; never run `--evict` for real from a test
-  or an experiment outside a fixture. The budget is also checked at every build entry: each
-  cargo-running `make` target (`make -s print-disk-entries` lists them) takes `disk-preflight` as an
-  order-only prerequisite, which is `python3 tools/disk-budget.py preflight`. At or above the
-  comfort line (`PLX_GC_MIN_FREE_GIB`, 20) it is one `statvfs` and a Python start (tens of
-  milliseconds); below it, it evicts through the planner and `--evict`, which spare the tree being
-  built and every live tree (the current checkout's incremental dirs in its other trees go only when
-  nothing cheaper covers the build), and it refuses only when the whole ladder cannot cover the build
-  plus the `PLX_MIN_FREE_MB` reserve. That eviction is real deletion time before cargo starts, so a
-  `make` below the comfort line that sits in the preflight is working, not hung. A new
-  cargo-running target joins `DISK_ENTRIES` in the Makefile (`ci/test_disk_preflight.py` fails
-  until it does), and a `$(MAKE)` line inside an entry passes `PLX_DISK_BUDGET_DONE=1`. `make disk`
-  stays the report to read before intervening yourself, or when the volume needs relief faster than
-  the automatic trigger provides it. In a Claude session `.claude/hooks/disk-low-notify.py` adds a note
-  after a Bash call when free space is under the comfort line or the reserve (or a command failed with
-  "No space left on device" while it is), and says `tools/build-gc.sh --auto` was already started in the
-  background: when it appears, relief is `build-gc.sh` and `make disk`, and a volume still under the
-  reserve goes to the owner, never an `rm -rf` of build trees or a `git clean`; the same error while this
-  volume has room gets a note only (another volume may be full, and the reclaim is not started).
+  **incremental cache** is most of the bulk (`docs/agent-reference.md`).
+  `tools/build-gc.sh --incremental|--lanes|--stale|--all` removes only rebuildable output. After a
+  fleet, run `--worktrees` (`-n` lists non-build ignored files like `src/config.local.h` that would
+  go with a finished lane) and `--orphans` (`$PLX_FLEET_DIR` dirs whose worktree is gone).
+  Normally `tools/build-gc.sh --auto` reclaims automatically when free space drops below
+  `PLX_GC_MIN_FREE_GIB` (20 GiB; from Claude's `SessionEnd` hook or the hourly `make disk-watch`
+  launchd agent), using `--orphans`, idle-guarded `--worktrees` (skipping lanes with non-build
+  ignored files), and the planner (`tools/disk-budget.py`, `docs/disk-budget.md`) + `build-gc.sh
+  --evict PLAN` (which re-checks liveness, never evicts the cargo seed, and does not stop for a
+  held FFmpeg lock; an opt-in `cold-store` config moves idle trees via `--park` ahead of deletion).
+  Preview a plan with `python3 tools/disk-budget.py reclaim --to GIB --emit > plan; tools/build-gc.sh --evict plan -n`;
+  never run `--evict` for real outside a fixture. Cargo-running targets (`make -s print-disk-entries`)
+  also run `disk-preflight` (`python3 tools/disk-budget.py preflight`), which checks `statvfs` and
+  evicts idle trees if below comfort (refusing below `PLX_MIN_FREE_MB` reserve); a new cargo target
+  must join `DISK_ENTRIES` (`ci/test_disk_preflight.py`) and nested `$(MAKE)` calls pass
+  `PLX_DISK_BUDGET_DONE=1`. Read `make disk` before intervening. In Claude and Antigravity sessions,
+  `.claude/hooks/disk-low-notify.py` adds a note when space is low or critical (and starts
+  `build-gc.sh --auto` in the background) or on ENOSPC elsewhere: relief goes through `build-gc.sh`
+  and `make disk`, never `rm -rf` of build trees or `git clean`, and a volume still under reserve
+  goes to the owner.
 - Use the `which-tier` skill to choose between host checks, `ui-sim`, and real-device verification.
   Pixel output, LG text rasterization, video-plane composition, performance, and native playback
   generally need the TV before being called verified.
+- **Drive simulator and TV UI sessions by accessibility ID, not arrow-key walks.** Debug
+  (`devtriggers`) builds accept `focus:<id>`, `press:<id>` (and `press:<id>@<subject>` for
+  title-bearing controls) plus `state:<nonce>` (`plxnative-a11y.json`) through `tools/a11y.py`
+  (`.agents/skills/ui-sim/SKILL.md`). Prefer `tools/a11y.py` over brittle `up`/`down`/`left`/`right`/`ok`
+  sequences unless the test is specifically verifying focus travel or held-key behavior, and wire
+  `a11y` / `a11y_elems` on every new screen (including `ExtensionScreen` implementations).
 - **A frame drop is diagnosed with the tools that point at it, not guessed at.** Any late frame, fps
   dip or "I see it stutter" on the TV goes straight to the `profile-tv` skill: Mali HWCNT, the
   every-frame legs and `tools/tv-sched-trace.sh`, attributing the late frames' time before any cause
@@ -260,7 +254,7 @@ the macOS simulator are valuable, but they cannot prove every device behavior.
   Play/Resume row, so hold-then-OK plays too. That press is how two separate sessions started
   real playback on the owner's account. Seeding, scrobbling, unscrobbling, marking watched and
   "Remove from Deck" are all writes to a household's actual viewing record — the managed and Guest profiles
-  are real users too. When screenshot or demo work needs particular content, mock the server.
+  are real users too. For tests, fps scenes, screenshots, or demos, prefer `tests/mock_pms.py` over a real server.
   So is the plex.tv Watchlist: a debug build refuses every add/remove unless the mock's discover
   stand-in is armed or `plxnative-watchlist-live` exists in the install's runtime root. **Never
   create that file unless the owner asks for it in that same session** — with it, a debug build
@@ -285,7 +279,11 @@ the macOS simulator are valuable, but they cannot prove every device behavior.
 ## Harness-specific files
 
 - `.agents/skills/` and `.agents/agents/` are canonical shared content.
-- `.claude/skills` and `.claude/agents/*.md` are compatibility symlinks. Claude-only hooks and
-  settings remain under `.claude/`.
+- `.agents/hooks.json` configures Antigravity lifecycle hooks via `.claude/hooks/agy-hook-bridge.py`.
+- `.claude/skills` and `.claude/agents/*.md` are compatibility symlinks. Hook scripts and
+  Claude-specific settings remain under `.claude/`.
 - `.codex/agents/*.toml` are thin Codex wrappers around the canonical prompts. They inherit the
   parent model and reasoning effort unless a future task deliberately changes that policy.
+- Antigravity does not auto-discover `.agents/agents/*.md`: before invoking `pr-reviewer`,
+  `fw-compat-reviewer`, or `doc-claim-auditor` there, read `.agents/agents/<name>.md` and register
+  it with `define_subagent` (read-only: `EnableWriteTools: false`).

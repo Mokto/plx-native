@@ -54,6 +54,14 @@ pub(crate) struct MounterIo {
     pub(super) mounter: plx_screens::registry::AppMounter,
 }
 
+pub(crate) struct WatchPartyOwner {
+    pub(super) driver: super::watch_party::WatchParty,
+}
+
+pub(crate) struct UpdateOwner {
+    pub(super) driver: adapters::update::UpdateDriver,
+}
+
 /// Physical children of one App. No Rc, shared mutable aggregate, or rig Deref.
 /// Playback's machine and native adapter remain App.player and App.adapters.player.
 pub(crate) struct RuntimeOwners {
@@ -62,6 +70,9 @@ pub(crate) struct RuntimeOwners {
     pub(super) stores: StoreOwners,
     pub(super) mounting: MounterIo,
     pub(super) hud: HudRuntimeOwner,
+    pub(super) watch_party: WatchPartyOwner,
+    pub(super) companion: adapters::companion::CompanionOwner,
+    pub(super) update: UpdateOwner,
 }
 
 impl RuntimeOwners {
@@ -72,6 +83,8 @@ impl RuntimeOwners {
         consent_adapter: adapters::consent::ConsentAdapter,
         stores: plx_data::stores::Stores,
         runner: adapters::stores::StoreRunner,
+        companion: adapters::companion::CompanionOwner,
+        update: adapters::update::UpdateDriver,
     ) -> Self {
         Self {
             session: SessionOwner::new(session, session_adapter),
@@ -79,6 +92,9 @@ impl RuntimeOwners {
             stores: StoreOwners { machines: stores, runner },
             mounting: MounterIo { mounter: Default::default() },
             hud: HudRuntimeOwner { driver: adapters::huds::HudDriver::off() },
+            watch_party: WatchPartyOwner { driver: super::watch_party::WatchParty::live() },
+            companion,
+            update: UpdateOwner { driver: update },
         }
     }
 
@@ -96,6 +112,12 @@ impl RuntimeOwners {
 
     pub(crate) fn auth_read(&self) -> plx_session::auth::SessionRead<'_> {
         self.session.machine.read()
+    }
+
+    pub(crate) fn session_ready(&self) -> bool {
+        let auth = self.session.machine.read().0;
+        auth.persistence_warning.is_none()
+            && self.session.machine.ready_is_current(auth.flow_epoch, auth.scope)
     }
 
     #[cfg(all(feature = "sim", feature = "devtriggers"))]
@@ -123,6 +145,9 @@ impl RuntimeOwners {
             store_runner: &mut self.stores.runner,
             mounter: &mut self.mounting.mounter,
             huds: &mut self.hud.driver,
+            watch_party: &mut self.watch_party.driver,
+            companion: &mut self.companion,
+            update: &mut self.update.driver,
             retained,
         }
     }
@@ -210,6 +235,7 @@ mod tests {
         let runner = std::ptr::from_ref(&runtime.stores.runner);
         let mounter = std::ptr::from_ref(&runtime.mounting.mounter);
         let hud = std::ptr::from_ref(&runtime.hud.driver);
+        let companion = std::ptr::from_ref(&runtime.companion);
         let publications = std::ptr::from_ref(&retained);
         {
             let mut turn = runtime.bridge(&mut retained);
@@ -221,6 +247,7 @@ mod tests {
             assert!(std::ptr::eq(runner, &*turn.store_runner));
             assert!(std::ptr::eq(mounter, &*turn.mounter));
             assert!(std::ptr::eq(hud, &*turn.huds));
+            assert!(std::ptr::eq(companion, &*turn.companion));
             assert!(std::ptr::eq(publications, &*turn.retained));
             turn.publish_today(Some([2026, 11, 16]));
         }

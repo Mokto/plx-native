@@ -100,7 +100,7 @@ class Support(unittest.TestCase):
 
     def test_only_vetted_public_text_can_escape_a_model_decision(self):
         turn = support_turn(REPORT, [], "public", 0)
-        related = [{"number": 1259, "url": "https://github.com/plxnative/plx-native/issues/1259",
+        related = [{"number": 1259, "url": "https://github.com/plyn-tv/plyn/issues/1259",
                     "reason": "malicious model prose"}]
         decision = {"outcome": "ask", "topic": "playback_error", "category": "unclear",
                     "handoff": "private analysis for the maintainer"}
@@ -193,6 +193,17 @@ class Support(unittest.TestCase):
         self.assertIsNone(change(dict(REPORT, labels=[{"name": handoff}]), worked, None, {}, ""))
         # A thread with no marker and no waiting label was never the bot's.
         self.assertIsNone(change(REPORT, [looking, comment(3, "webOS 25")], None, {}, ""))
+
+    def test_general_event_logs_topic_is_available_and_guided_for_unclear_bugs(self):
+        turn = support_turn(REPORT, [], "public", 0)
+        self.assertIn("event_logs", turn.available)
+        decision = {"outcome": "ask", "topic": "event_logs", "category": "unclear", "handoff": None}
+        reply = support_preview(turn, decision, [])["reply"]
+        self.assertTrue(reply.startswith("<!-- plxnative-support:v1 topic=event_logs -->\n"))
+        self.assertIn(f"{GUIDE}#collecting-logs", reply)
+        instructions = issue_support.support_instructions(turn)
+        self.assertIn("event_logs", instructions)
+        self.assertIn("ask for logs", instructions)
 
 
 if __name__ == "__main__":

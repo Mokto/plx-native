@@ -5,6 +5,7 @@
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_uint, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use crate::gl_boundary::gl_imports;
 
 use plx_base::surface::{LOGICAL_H as SCR_H, LOGICAL_W as SCR_W};
 use crate::overdraw::{
@@ -263,13 +264,22 @@ const VS_IMG: &CStr = glsl!("shaders/vs_img.vert");
 /// The wash's vertex shader: the dithered twin, and the only one carrying the INK RAMP
 /// ([`draw_ambient_inked`]) — the plain twin behind `draw_grad4` has real corner alpha and no ramp.
 const VS_AMBIENT_DITHERED: &CStr =
-    glsl!("shaders/vs_ambient.vert", "#define PLX_DITHER_NC\n#define PLX_WASH_INK\n#define PLX_SCRIM\n");
-/// The ground scrim drawn ALONE as a blended layer ([`draw_scrim_layer`]): `vs_ambient.vert`'s scrim
-/// field as the colour the plain, undithered fragment blends. For the frames the ground cannot carry
-/// the scrim in its own pass (a hero slide's two art layers; a resting hero whose opaque art hides the
-/// wash, so there is no ground pass).
+    glsl!("shaders/vs_ambient.vert", "#define PLX_DITHER_NC\n#define PLX_WASH_INK\n");
+/// [`VS_AMBIENT_DITHERED`] with the continuous edge scrim (`scrim::EdgeShade`).
+const VS_AMBIENT_EDGE: &CStr =
+    glsl!("shaders/vs_ambient.vert", "#define PLX_DITHER_NC\n#define PLX_WASH_INK\n#define PLX_SCRIM_EDGE\n");
+/// [`VS_AMBIENT_DITHERED`] with the unrolled six-block scrim (`scrim::ShadeBlock`).
+const VS_AMBIENT_BLOCKS: &CStr =
+    glsl!("shaders/vs_ambient.vert", "#define PLX_DITHER_NC\n#define PLX_WASH_INK\n#define PLX_SCRIM_BLOCKS\n");
+/// The ground scrim drawn ALONE as a blended layer ([`draw_scrim_layer`]): `vs_ambient.vert`'s
+/// unrolled block field as the colour the plain, undithered fragment blends. For the frames the
+/// ground cannot carry the scrim in its own pass (a hero slide's two art layers; a resting hero
+/// whose opaque art hides the wash, so there is no ground pass).
 const VS_SCRIM_LAYER: &CStr =
-    glsl!("shaders/vs_ambient.vert", "#define PLX_SCRIM\n#define PLX_SCRIM_LAYER\n");
+    glsl!("shaders/vs_ambient.vert", "#define PLX_SCRIM_BLOCKS\n#define PLX_SCRIM_LAYER\n");
+/// [`VS_SCRIM_LAYER`] for an [`EdgeShade`](scrim::EdgeShade) field.
+const VS_SCRIM_LAYER_EDGE: &CStr =
+    glsl!("shaders/vs_ambient.vert", "#define PLX_SCRIM_EDGE\n#define PLX_SCRIM_LAYER\n");
 const VS_IMG_DITHERED: &CStr = glsl_vs_dithered!("shaders/vs_img.vert");
 const VS_SRC_DITHERED: &CStr = glsl_vs_dithered!("shaders/vs_src.vert");
 const FS_IMG: &CStr = glsl_lean!("shaders/fs_img.frag", "");
@@ -279,6 +289,7 @@ const FS_FIELD: &CStr = glsl_dithered!("shaders/fs_field.frag");
 const FS_FIELD_PANEL: &CStr = glsl_dithered!("shaders/fs_field_panel.frag");
 const VS_STILL: &CStr = glsl!("shaders/vs_img.vert", "#define PLX_STILL_GROUND\n");
 const FS_STILL: &CStr = glsl_lean!("shaders/fs_img.frag", "#define PLX_STILL_GROUND\n");
+const VS_ROTATED: &CStr = glsl!("shaders/vs_img.vert", "#define PLX_ROTATED\n");
 /// The FOCUSED-tile specialization: the lit-glass edge + risen shadow, in their own program rather
 /// than a branch every plain IPROG draw paid for (when this was measured, that was every resting
 /// card, glyph, blur reduction, `field_kick` and `FrameCache` quad; the square-cornered ones among
@@ -300,12 +311,25 @@ const FS_INSET: &CStr = glsl_lean!("shaders/fs_img.frag", "#define PLX_FOCUS\n#d
 const FS_ART_WASH: &CStr = glsl_dithered!("shaders/fs_art_wash.frag");
 const VS_ART_WASH: &CStr = glsl!(
     "shaders/vs_ambient.vert",
-    "#define PLX_DITHER_NC\n#define PLX_WASH_INK\n#define PLX_SCRIM\n#define PLX_ART_WASH\n"
+    "#define PLX_DITHER_NC\n#define PLX_WASH_INK\n#define PLX_ART_WASH\n"
+);
+const VS_ART_WASH_EDGE: &CStr = glsl!(
+    "shaders/vs_ambient.vert",
+    "#define PLX_DITHER_NC\n#define PLX_WASH_INK\n#define PLX_SCRIM_EDGE\n#define PLX_ART_WASH\n"
+);
+const VS_ART_WASH_BLOCKS: &CStr = glsl!(
+    "shaders/vs_ambient.vert",
+    "#define PLX_DITHER_NC\n#define PLX_WASH_INK\n#define PLX_SCRIM_BLOCKS\n#define PLX_ART_WASH\n"
 );
 const FS_BLUR: &CStr = glsl!("shaders/fs_blur.frag");
 const FS_GLASS: &CStr = glsl_dithered!("shaders/fs_glass.frag");
 /// [`FS_GLASS`] behind `PLX_FROST`: the glass a menu's frosted body is drawn with ([`GLASS_FROST`]).
 const FS_GLASS_FROST: &CStr = glsl_dithered_frost!("shaders/fs_glass.frag");
+/// Lean settled-frost glass composite (`GLASS_FROST_SETTLED`): `FS_GLASS_FROST` without morph join,
+/// 5-tap deep blur, wash delta, clear face or specular `pow`, avoiding Midgard register spilling.
+const FS_GLASS_SETTLED: &CStr = glsl_dithered!("shaders/fs_glass_settled.frag");
+/// Plain texture + affine gloss for a split focused card's interior (`FOCUS_INTERIOR`), on `VS_FOCUS`.
+const FS_TEX_GLOSS: &CStr = glsl!("shaders/fs_tex_gloss.frag");
 /// The frost's BODY BAKE ([`FrostBake`]): the retained blur dimmed and capped once, at 1/8 resolution.
 const FS_FROST_BAKE: &CStr = glsl!("shaders/fs_frost_bake.frag");
 const FS_FLAT: &CStr = glsl!("shaders/fs_flat.frag");
@@ -338,7 +362,6 @@ const GL_STATIC_DRAW: c_uint = 0x88E4;
 const GL_FLOAT: c_uint = 0x1406;
 const GL_FALSE: u8 = 0;
 const GL_TRIANGLE_STRIP: c_uint = 0x0005;
-const GL_TRIANGLES: c_uint = 0x0004;
 const GL_BLEND: c_uint = 0x0BE2;
 const GL_DITHER: c_uint = 0x0BD0;
 const GL_ONE: c_uint = 0x0001;
@@ -352,71 +375,65 @@ const GL_TEXTURE2: c_uint = 0x84C2;
 /// `fs_glass.frag`'s composite-time dim field — see `draw_blur_backdrop`.
 const GL_TEXTURE3: c_uint = 0x84C3;
 
-extern "C" {
-    fn glGetString(name: c_uint) -> *const c_char;
-    fn glCreateShader(ty: c_uint) -> c_uint;
-    fn glShaderSource(
-        shader: c_uint,
+gl_imports! {
+    fn glGetString(name: c_uint) -> *const c_char; std::ptr::null();
+    fn glCreateShader(ty: c_uint) -> c_uint; 0;
+    fn glShaderSource(shader: c_uint,
         count: c_int,
         string: *const *const c_char,
-        length: *const c_int,
-    );
-    fn glCompileShader(shader: c_uint);
-    fn glGetShaderiv(shader: c_uint, pname: c_uint, params: *mut c_int);
-    fn glGetShaderInfoLog(shader: c_uint, bufsize: c_int, length: *mut c_int, infolog: *mut c_char);
-    fn glCreateProgram() -> c_uint;
-    fn glAttachShader(program: c_uint, shader: c_uint);
-    fn glBindAttribLocation(program: c_uint, index: c_uint, name: *const c_char);
-    fn glLinkProgram(program: c_uint);
-    fn glGetProgramiv(program: c_uint, pname: c_uint, params: *mut c_int);
-    fn glUseProgram(program: c_uint);
-    fn glGetUniformLocation(program: c_uint, name: *const c_char) -> c_int;
-    fn glUniform4f(loc: c_int, x: f32, y: f32, z: f32, w: f32);
-    fn glUniform2f(loc: c_int, x: f32, y: f32);
-    fn glUniform3f(loc: c_int, x: f32, y: f32, z: f32);
-    fn glUniform1f(loc: c_int, x: f32);
-    fn glUniform4fv(loc: c_int, count: c_int, value: *const f32);
-    fn glUniform1i(loc: c_int, x: c_int);
-    fn glGenBuffers(n: c_int, buffers: *mut c_uint);
-    fn glBindBuffer(target: c_uint, buffer: c_uint);
-    fn glBufferData(target: c_uint, size: isize, data: *const c_void, usage: c_uint);
-    fn glEnableVertexAttribArray(index: c_uint);
-    fn glVertexAttribPointer(
-        index: c_uint,
+        length: *const c_int,); ();
+    fn glCompileShader(shader: c_uint); ();
+    fn glGetShaderiv(shader: c_uint, pname: c_uint, params: *mut c_int); ();
+    fn glGetShaderInfoLog(shader: c_uint, bufsize: c_int, length: *mut c_int, infolog: *mut c_char); ();
+    fn glCreateProgram() -> c_uint; 0;
+    fn glAttachShader(program: c_uint, shader: c_uint); ();
+    fn glBindAttribLocation(program: c_uint, index: c_uint, name: *const c_char); ();
+    fn glLinkProgram(program: c_uint); ();
+    fn glGetProgramiv(program: c_uint, pname: c_uint, params: *mut c_int); ();
+    fn glUseProgram(program: c_uint); ();
+    fn glGetUniformLocation(program: c_uint, name: *const c_char) -> c_int; 0;
+    fn glUniform4f(loc: c_int, x: f32, y: f32, z: f32, w: f32); ();
+    fn glUniform2f(loc: c_int, x: f32, y: f32); ();
+    fn glUniform3f(loc: c_int, x: f32, y: f32, z: f32); ();
+    fn glUniform1f(loc: c_int, x: f32); ();
+    fn glUniform4fv(loc: c_int, count: c_int, value: *const f32); ();
+    fn glUniform1i(loc: c_int, x: c_int); ();
+    fn glGenBuffers(n: c_int, buffers: *mut c_uint); ();
+    fn glBindBuffer(target: c_uint, buffer: c_uint); ();
+    fn glBufferData(target: c_uint, size: isize, data: *const c_void, usage: c_uint); ();
+    fn glEnableVertexAttribArray(index: c_uint); ();
+    fn glVertexAttribPointer(index: c_uint,
         size: c_int,
         ty: c_uint,
         normalized: u8,
         stride: c_int,
-        pointer: *const c_void,
-    );
+        pointer: *const c_void,); ();
     /// The raw import. Nothing but [`glDrawArrays`] below (and the straighten pass's own quads over the
     /// boxes the frame drew into, which are not content) calls it: see that wrapper.
-    #[link_name = "glDrawArrays"]
-    fn glDrawArrays_raw(mode: c_uint, first: c_int, count: c_int);
-    fn glBindTexture(target: c_uint, texture: c_uint);
-    fn glActiveTexture(texture: c_uint);
-    fn glEnable(cap: c_uint);
-    fn glDisable(cap: c_uint);
-    fn glScissor(x: c_int, y: c_int, w: c_int, h: c_int);
-    fn glBlendFuncSeparate(src_rgb: c_uint, dst_rgb: c_uint, src_a: c_uint, dst_a: c_uint);
-    fn glClearColor(r: f32, g: f32, b: f32, a: f32);
+    fn glDrawArrays_raw link "glDrawArrays" (mode: c_uint, first: c_int, count: c_int); ();
+    fn glBindTexture(target: c_uint, texture: c_uint); ();
+    fn glActiveTexture(texture: c_uint); ();
+    fn glEnable(cap: c_uint); ();
+    fn glDisable(cap: c_uint); ();
+    fn glScissor(x: c_int, y: c_int, w: c_int, h: c_int); ();
+    fn glBlendFuncSeparate(src_rgb: c_uint, dst_rgb: c_uint, src_a: c_uint, dst_a: c_uint); ();
+    fn glClearColor(r: f32, g: f32, b: f32, a: f32); ();
     /// The raw import: only [`glClear`] below calls it.
-    #[link_name = "glClear"]
-    fn glClear_raw(mask: c_uint);
+    fn glClear_raw link "glClear" (mask: c_uint); ();
     #[cfg(feature = "devtriggers")]
-    fn glFinish();
+    fn glFinish(); ();
     #[cfg(feature = "devtriggers")]
-    fn glFlush();
-    fn glGenTextures(n: c_int, textures: *mut c_uint);
-    // `#[allow(dead_code)]` — the same shape as `plx_shell_sdl`'s SDL text-input externs (`sys.rs`): the sole
-    // caller (`delete_tex`, below) compiles its real call out under `cfg(test)`, so this
-    // declaration loses its only use in the TEST build alone and warns there. It stays live on
-    // device and in the simulator, where `delete_tex` still calls it for real.
+    fn glFlush(); ();
+    fn glGenTextures(n: c_int, textures: *mut c_uint); ();
+    // `#[allow(dead_code)]` — the same shape as `plx_shell_sdl`'s SDL text-input externs (`sys.rs`).
+    // `delete_tex`, below, is the sole caller in this file and still compiles its real call out under
+    // `cfg(any(test, feature = "test-support"))`, so this name can lose its only use in a rendering
+    // build of some feature set. It stays live on device and in the simulator, where `delete_tex`
+    // calls it for real; the host-test half declares an inert one that `delete_tex` never reaches.
     #[allow(dead_code)]
-    fn glDeleteTextures(n: c_int, textures: *const c_uint);
-    fn glPixelStorei(pname: c_uint, param: c_int);
-    fn glTexImage2D(
-        target: c_uint,
+    fn glDeleteTextures(n: c_int, textures: *const c_uint); ();
+    fn glPixelStorei(pname: c_uint, param: c_int); ();
+    fn glTexImage2D(target: c_uint,
         level: c_int,
         ifmt: c_int,
         w: c_int,
@@ -424,44 +441,36 @@ extern "C" {
         border: c_int,
         format: c_uint,
         ty: c_uint,
-        pixels: *const c_void,
-    );
-    fn glTexParameteri(target: c_uint, pname: c_uint, param: c_int);
+        pixels: *const c_void,); ();
+    fn glTexParameteri(target: c_uint, pname: c_uint, param: c_int); ();
     // UI self-capture (the "cap_*" section at the bottom of this file)
-    fn glGenFramebuffers(n: c_int, ids: *mut c_uint);
-    fn glDeleteFramebuffers(n: c_int, ids: *const c_uint);
+    fn glGenFramebuffers(n: c_int, ids: *mut c_uint); ();
+    fn glDeleteFramebuffers(n: c_int, ids: *const c_uint); ();
     /// The raw import: only [`glBindFramebuffer`] below calls it.
-    #[link_name = "glBindFramebuffer"]
-    fn glBindFramebuffer_raw(target: c_uint, framebuffer: c_uint);
-    fn glFramebufferTexture2D(
-        target: c_uint,
+    fn glBindFramebuffer_raw link "glBindFramebuffer" (target: c_uint, framebuffer: c_uint); ();
+    fn glFramebufferTexture2D(target: c_uint,
         attachment: c_uint,
         textarget: c_uint,
         texture: c_uint,
-        level: c_int,
-    );
-    fn glCheckFramebufferStatus(target: c_uint) -> c_uint;
-    fn glReadPixels(
-        x: c_int,
+        level: c_int,); ();
+    fn glCheckFramebufferStatus(target: c_uint) -> c_uint; 0;
+    fn glReadPixels(x: c_int,
         y: c_int,
         w: c_int,
         h: c_int,
         format: c_uint,
         ty: c_uint,
-        pixels: *mut c_void,
-    );
-    fn glCopyTexSubImage2D(
-        target: c_uint,
+        pixels: *mut c_void,); ();
+    fn glCopyTexSubImage2D(target: c_uint,
         level: c_int,
         xoff: c_int,
         yoff: c_int,
         x: c_int,
         y: c_int,
         w: c_int,
-        h: c_int,
-    );
-    fn glGetError() -> c_uint;
-    fn glViewport(x: c_int, y: c_int, w: c_int, h: c_int);
+        h: c_int,); ();
+    fn glGetError() -> c_uint; 0;
+    fn glViewport(x: c_int, y: c_int, w: c_int, h: c_int); ();
 }
 
 /// **Every draw call this module issues, with the extent it writes.** `glDrawArrays` is shadowed by this
@@ -1010,17 +1019,36 @@ static mut AL_DITHER: c_int = 0;
 /// The dithered wash program's ink-ramp uniforms (`u_ink`, `u_inka`) — see [`draw_ambient_inked`].
 static mut AL_INK: c_int = -1;
 static mut AL_INKA: c_int = -1;
-/// ...and its scrim field (`u_sc`, `u_scn`: [`scrim::GroundShade`]).
-static mut AL_SCRIM: ScrimLoc = ScrimLoc::NONE;
-/// The scrim LAYER program ([`draw_scrim_layer`]) and its uniforms; 0 when the link failed.
-static mut SCRIM_PROG: c_uint = 0;
-static mut SCL_RECT: c_int = -1;
-static mut SCL_INK: c_int = -1;
-static mut SCL_SCRIM: ScrimLoc = ScrimLoc::NONE;
-/// What each of the three programs that carry a scrim field (`APROG`, the art wash, the layer) was
-/// last given, so a frame's dozen cells upload it once. A fresh program's uniforms are zero, which
-/// is [`scrim::GroundShade::NONE`], so that is what an unwritten slot holds; `init_*` resets them.
-static mut SCRIM_SENT: [scrim::GroundShade; 3] = [scrim::GroundShade::NONE; 3];
+/// Dithered wash variants that also carry a ground scrim (`PLX_SCRIM_EDGE` / `PLX_SCRIM_BLOCKS`).
+static mut APROG_EDGE: Option<AmbientScrimProgram> = None;
+static mut APROG_BLOCKS: Option<AmbientScrimProgram> = None;
+/// The scrim LAYER programs ([`draw_scrim_layer`]); `None` when the link failed.
+static mut SCRIM_PROG: Option<ScrimLayerProgram> = None;
+static mut SCRIM_EDGE_PROG: Option<ScrimLayerProgram> = None;
+/// What each of the six scrim-carrying programs (`APROG_EDGE`, `APROG_BLOCKS`, `ART_WASH_EDGE`,
+/// `ART_WASH_BLOCKS`, `SCRIM_EDGE_PROG`, `SCRIM_PROG`) was last given, so a frame's dozen cells
+/// upload it once. A fresh program's uniforms are zero, which is [`scrim::GroundShade::NONE`], so
+/// that is what an unwritten slot holds; `init_*` resets them.
+static mut SCRIM_SENT: [scrim::GroundShade; 6] = [scrim::GroundShade::NONE; 6];
+
+#[derive(Clone, Copy)]
+struct AmbientScrimProgram {
+    prog: c_uint,
+    rect: c_int,
+    corners: [c_int; 4],
+    dither: c_int,
+    ink: c_int,
+    inka: c_int,
+    scrim: ScrimLoc,
+}
+
+#[derive(Clone, Copy)]
+struct ScrimLayerProgram {
+    prog: c_uint,
+    rect: c_int,
+    ink: c_int,
+    scrim: ScrimLoc,
+}
 /// The ambient field's PLAIN program (`FS_AMBIENT_PLAIN`) — the corner fade's (`draw_grad4`), never
 /// the wash's — and its uniforms; 0 when the link failed, in which case `APROG` serves the fade
 /// with `u_dither` at 0.
@@ -1165,6 +1193,8 @@ struct ImageUniforms {
 static mut DISSOLVE_IMAGE: Option<(c_uint, ImageUniforms, c_int)> = None;
 static mut DISSOLVE_PLAIN: Option<(c_uint, ImageUniforms, c_int)> = None;
 static mut DISSOLVE_TRIED: bool = false;
+static mut ROTATED_IMAGE: Option<(c_uint, ImageUniforms, c_int)> = None;
+static mut ROTATED_TRIED: bool = false;
 /// Optional focused-card specialization with a contained picture ([`FS_INSET`], over [`VS_FOCUS`]):
 /// the program, its uniforms and its `u_inset` location. Linked at init beside [`FOCUS_IMAGE`], never
 /// on the first focused draw (that is mid-animation); `None` when it did not link, and the caller
@@ -1174,6 +1204,9 @@ static mut STILL_IMAGE: Option<(c_uint, ImageUniforms, c_int, c_int)> = None;
 /// Optional FOCUSED-card specialization ([`VS_FOCUS`]/[`FS_FOCUS`]) — [`IPROG`] remains the
 /// fallback (the plain look, same as before this program existed) if this fails to link.
 static mut FOCUS_IMAGE: Option<(c_uint, ImageUniforms)> = None;
+/// Optional lean interior program for a split focused card ([`VS_FOCUS`]/[`FS_TEX_GLOSS`]):
+/// runs only `texture2D * u_tint` + affine `v_gloss` mix without `FS_FOCUS`'s SDF/rim/shadow registers.
+static mut FOCUS_INTERIOR: Option<(c_uint, ImageUniforms)> = None;
 /// What the plain texture program reads per draw: the quad ([`VS_IMG`]'s `u_trect`), the source
 /// window it samples (`u_uvrect`) and the tint (`fs_tex.frag`'s `u_tint`). Its screen size and
 /// sampler unit are set once at link time, like every image program's. Nothing else: no card
@@ -1205,6 +1238,8 @@ static mut PLAIN_RC_SEEN: u32 = u32::MAX;
 /// first use would be a compile stall on the first frame of the very motion it exists to keep
 /// inside budget. `None` (a driver that refused it) keeps the two layers, which is the same picture.
 static mut ART_WASH: Option<ArtWashProgram> = None;
+static mut ART_WASH_EDGE: Option<ArtWashProgram> = None;
+static mut ART_WASH_BLOCKS: Option<ArtWashProgram> = None;
 
 #[derive(Clone, Copy)]
 struct ArtWashProgram {
@@ -1220,10 +1255,9 @@ struct ArtWashProgram {
     dither: c_int,
 }
 
-/// Where a program built from `vs_ambient.vert` with `PLX_SCRIM` keeps the ground shade: its blocks
-/// (`u_sc`, [`scrim::VEC4S`] vectors) and how many of them are live (`u_scn`), which is what lets
-/// the vertex shader stop at the last live block instead of running all six
-/// ([`scrim::GroundShade::live`]). `-1` where the program has neither.
+/// Where a program built from `vs_ambient.vert` with `PLX_SCRIM_EDGE` or `PLX_SCRIM_BLOCKS` keeps
+/// the ground shade: `u_sc` (`5` vectors for edge, [`scrim::VEC4S`] for blocks) and `u_scn`
+/// (`-1` for edge; live-block count for blocks).
 #[derive(Clone, Copy)]
 struct ScrimLoc {
     sc: c_int,
@@ -1231,8 +1265,6 @@ struct ScrimLoc {
 }
 
 impl ScrimLoc {
-    const NONE: ScrimLoc = ScrimLoc { sc: -1, scn: -1 };
-
     /// The locations in `prog`, which need not be the program in use.
     unsafe fn of(prog: c_uint) -> ScrimLoc {
         ScrimLoc {
@@ -1521,25 +1553,30 @@ fn rclip_note_unmasked(p: c_uint) {
 
 static QUAD: [f32; 8] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
 
-/// Cells per side of the FIELD MESH — the grid the four-corner programs (`draw_ambient`,
-/// `draw_grad4`) are drawn as instead of one quad. See [`field_mesh`].
+/// Cells per side of the full-resolution field mesh — the grid the four-corner programs
+/// (`draw_ambient`, `draw_grad4`) and block-scrim cells are drawn as instead of one quad.
 const FIELD_N: usize = 16;
-/// Vertices in the field mesh: two triangles a cell.
+/// Vertices in the unindexed reference `field_mesh`: two triangles a cell.
+#[cfg(any(test, feature = "test-support"))]
 const FIELD_VERTS: usize = FIELD_N * FIELD_N * 6;
 
+/// VBO vertex offset of the `16×16` `GL_TRIANGLE_STRIP` field mesh (right after the 4-vertex unit
+/// quad): stride `2 * FIELD_N + 4 = 36` vertices per row, 16 rows (`576` vertices).
+const STRIP_16_BASE: usize = 4;
+/// VBO vertex offset of the `4×12` `GL_TRIANGLE_STRIP` mesh for `EdgeShade` cells (stride `12`,
+/// 12 rows = `144` vertices).
+const STRIP_4X12_BASE: usize = STRIP_16_BASE + FIELD_N * (2 * FIELD_N + 4);
+/// VBO vertex offset of the `4×4` `GL_TRIANGLE_STRIP` mesh for unreached ground cells (stride `12`,
+/// 4 rows = `48` vertices).
+const STRIP_4X4_BASE: usize = STRIP_4X12_BASE + 12 * (2 * 4 + 4);
+/// VBO vertex offset of the `1×12` column `GL_TRIANGLE_STRIP` for x-invariant `EdgeShade` cells
+/// (`13 * 2 = 26` vertices).
+const STRIP_1X12_BASE: usize = STRIP_4X4_BASE + 4 * (2 * 4 + 4);
+
 /// **The unit square as `FIELD_N`² cells of two triangles each**, as `GL_TRIANGLES` positions.
-///
-/// The four-corner field is bilinear, and the cheapest place to evaluate it is per VERTEX: the
-/// fragment then reads one interpolated colour and does no arithmetic on it at all. One quad
-/// cannot carry that — a triangle interpolates linearly and the field is not linear — which is why
-/// the quad form kept `top(u)`/`bot(u)` as two varyings plus `v_uv` and mixed them per fragment.
-/// On a grid the linear interpolant is within `twist·h²/4` of the field (`h = 1/FIELD_N`), under
-/// half an 8-bit code at 16 for the largest twist a colour can have; the test
-/// `the_field_mesh_is_the_bilinear_field_within_half_a_code` walks this very list.
-///
-/// Measured on the set (2026-09-19, `plxnative-hwcnt`, `docs/backdrop-blur-profiling.md`): the
-/// full-screen wash drawn this way cost ~0.4M fewer GPU cycles a frame on Home's fold and grid —
-/// four varyings down to two — for 1536 vertices the vertex stage does not notice.
+/// Retained under `test` / `test-support` as the reference triangle set for `mesh_error` and strip
+/// verification; runtime draws use the `GL_TRIANGLE_STRIP` grids built by [`strip_grid_mesh`].
+#[cfg(any(test, feature = "test-support"))]
 fn field_mesh() -> Vec<f32> {
     let mut v = Vec::with_capacity(FIELD_VERTS * 2);
     let f = |i: usize| i as f32 / FIELD_N as f32;
@@ -1548,6 +1585,38 @@ fn field_mesh() -> Vec<f32> {
             let (x0, x1, y0, y1) = (f(i), f(i + 1), f(j), f(j + 1));
             v.extend_from_slice(&[x0, y0, x1, y0, x0, y1, x1, y0, x1, y1, x0, y1]);
         }
+    }
+    v
+}
+
+/// **The unit square as `cols × rows` cells stored row-by-row as a `GL_TRIANGLE_STRIP`**, matching
+/// `field_mesh()`'s exact `(0, y1)-(x1, y0)` diagonal in every cell. Each row stores a leading
+/// bridge vertex `(0, y0)`, `2 * (cols + 1)` strip vertices alternating `(x_i, y0), (x_i, y1)`, and
+/// a trailing bridge vertex `(1, y1)` (`stride = 2 * cols + 4`, always even), so any contiguous run
+/// `r0..r1` issues in one `glDrawArrays(GL_TRIANGLE_STRIP, base + r0 * stride + 1, rows * stride - 2)`.
+fn strip_grid_mesh(cols: usize, rows: usize) -> Vec<f32> {
+    let stride = 2 * cols + 4;
+    let mut v = Vec::with_capacity(rows * stride * 2);
+    for j in 0..rows {
+        let y0 = j as f32 / rows as f32;
+        let y1 = (j + 1) as f32 / rows as f32;
+        v.extend_from_slice(&[0.0, y0]);
+        for i in 0..=cols {
+            let x = i as f32 / cols as f32;
+            v.extend_from_slice(&[x, y0, x, y1]);
+        }
+        v.extend_from_slice(&[1.0, y1]);
+    }
+    v
+}
+
+/// **A single-column `1 × rows` `GL_TRIANGLE_STRIP`** (`2 * (rows + 1)` vertices), for
+/// x-invariant `EdgeShade` cells where only vertical subdivision is needed.
+fn strip_col_mesh(rows: usize) -> Vec<f32> {
+    let mut v = Vec::with_capacity((rows + 1) * 4);
+    for j in 0..=rows {
+        let y = j as f32 / rows as f32;
+        v.extend_from_slice(&[0.0, y, 1.0, y]);
     }
     v
 }
@@ -1595,11 +1664,14 @@ pub fn init_gl() -> Result<(), GfxFault> {
         let mut vbo: c_uint = 0;
         glGenBuffers(1, &mut vbo);
         glBindBuffer(GL_ARRAY_BUFFER, vbo);
-        // ONE buffer, one attribute layout: the unit quad at vertex 0 and the field mesh right
-        // after it at vertex 4, so a field draw is `glDrawArrays(GL_TRIANGLES, 4, ..)` against the
-        // same pointer and nothing is ever rebound (the desktop's one vertex array is the platform's, `after_context`).
+        // ONE buffer, one attribute layout: the unit quad at vertex 0 followed by the static
+        // `GL_TRIANGLE_STRIP` meshes (`STRIP_16_BASE`, `STRIP_4X12_BASE`, `STRIP_4X4_BASE`,
+        // `STRIP_1X12_BASE`), so every draw shares the same bound VBO and vertex attrib pointer.
         let mut verts: Vec<f32> = QUAD.to_vec();
-        verts.extend(field_mesh());
+        verts.extend(strip_grid_mesh(FIELD_N, FIELD_N));
+        verts.extend(strip_grid_mesh(4, 12));
+        verts.extend(strip_grid_mesh(4, 4));
+        verts.extend(strip_col_mesh(12));
         glBufferData(
             GL_ARRAY_BUFFER,
             std::mem::size_of_val(verts.as_slice()) as isize,
@@ -1624,20 +1696,54 @@ pub fn init_gl() -> Result<(), GfxFault> {
             AL_DITHER = dither_uniforms(APROG);
             AL_INK = glGetUniformLocation(APROG, c"u_ink".as_ptr());
             AL_INKA = glGetUniformLocation(APROG, c"u_inka".as_ptr());
-            AL_SCRIM = ScrimLoc::of(APROG);
         }
-        SCRIM_SENT = [scrim::GroundShade::NONE; 3];
-        SCRIM_PROG = degrade_on_link_failure(
-            link_program(VS_SCRIM_LAYER.as_ptr(), FS_AMBIENT_PLAIN.as_ptr()),
+        let init_ambient_scrim = |vs: &CStr, msg: &str| -> Result<Option<AmbientScrimProgram>, GfxFault> {
+            let prog = degrade_on_link_failure(link_program(vs.as_ptr(), FS_AMBIENT.as_ptr()), msg)?;
+            if prog == 0 {
+                return Ok(None);
+            }
+            let dither = dither_uniforms(prog); // binds `prog`
+            glUniform2f(glGetUniformLocation(prog, c"u_screen".as_ptr()), SCR_W, SCR_H);
+            Ok(Some(AmbientScrimProgram {
+                prog,
+                rect: glGetUniformLocation(prog, c"u_rect".as_ptr()),
+                corners: [
+                    glGetUniformLocation(prog, c"u_atl".as_ptr()),
+                    glGetUniformLocation(prog, c"u_atr".as_ptr()),
+                    glGetUniformLocation(prog, c"u_abr".as_ptr()),
+                    glGetUniformLocation(prog, c"u_abl".as_ptr()),
+                ],
+                dither,
+                ink: glGetUniformLocation(prog, c"u_ink".as_ptr()),
+                inka: glGetUniformLocation(prog, c"u_inka".as_ptr()),
+                scrim: ScrimLoc::of(prog),
+            }))
+        };
+        APROG_EDGE = init_ambient_scrim(VS_AMBIENT_EDGE, "ambient (edge) prog link failed")?;
+        APROG_BLOCKS = init_ambient_scrim(VS_AMBIENT_BLOCKS, "ambient (blocks) prog link failed")?;
+        SCRIM_SENT = [scrim::GroundShade::NONE; 6];
+        let init_scrim_layer = |vs: &CStr, msg: &str| -> Result<Option<ScrimLayerProgram>, GfxFault> {
+            let prog = degrade_on_link_failure(link_program(vs.as_ptr(), FS_AMBIENT_PLAIN.as_ptr()), msg)?;
+            if prog == 0 {
+                return Ok(None);
+            }
+            use_prog(prog);
+            glUniform2f(glGetUniformLocation(prog, c"u_screen".as_ptr()), SCR_W, SCR_H);
+            Ok(Some(ScrimLayerProgram {
+                prog,
+                rect: glGetUniformLocation(prog, c"u_rect".as_ptr()),
+                ink: glGetUniformLocation(prog, c"u_ink".as_ptr()),
+                scrim: ScrimLoc::of(prog),
+            }))
+        };
+        SCRIM_PROG = init_scrim_layer(
+            VS_SCRIM_LAYER,
             "scrim layer prog link failed — a layered hero draws no scrim over its art",
         )?;
-        if SCRIM_PROG != 0 {
-            SCL_RECT = glGetUniformLocation(SCRIM_PROG, c"u_rect".as_ptr());
-            SCL_INK = glGetUniformLocation(SCRIM_PROG, c"u_ink".as_ptr());
-            SCL_SCRIM = ScrimLoc::of(SCRIM_PROG);
-            use_prog(SCRIM_PROG);
-            glUniform2f(glGetUniformLocation(SCRIM_PROG, c"u_screen".as_ptr()), SCR_W, SCR_H);
-        }
+        SCRIM_EDGE_PROG = init_scrim_layer(
+            VS_SCRIM_LAYER_EDGE,
+            "scrim layer (edge) prog link failed — a layered hero draws no edge scrim over its art",
+        )?;
         bind_dither_tile();
 
         APROG_PLAIN = degrade_on_link_failure(
@@ -2218,6 +2324,30 @@ fn draw_ambient_impl(
         // (`bind_dither_tile`), so the dithered draw is one uniform and no binding.
         let amp = DITHER_LSB;
         let (prog, l_rect, l_tl, l_tr, l_br, l_bl) = ambient_program(amp);
+        let has_scrim = !scrim.is_none() && scrim.reaches([x, y, w, h]);
+        let mesh = plan_ground_mesh(w, h, scrim, has_scrim);
+        if prog == APROG && APROG != 0 && has_scrim {
+            let variant = if scrim.is_edge() {
+                std::ptr::addr_of!(APROG_EDGE).read().map(|p| (p, 0usize))
+            } else {
+                std::ptr::addr_of!(APROG_BLOCKS).read().map(|p| (p, 1usize))
+            };
+            if let Some((v, slot)) = variant {
+                use_prog(v.prog); // u_screen is set once per program at init
+                let ext = set_rect(v.rect, x, y, w, h);
+                glUniform4f(v.corners[0], c3(tl, 0) * dim, c3(tl, 1) * dim, c3(tl, 2) * dim, 1.0);
+                glUniform4f(v.corners[1], c3(tr, 0) * dim, c3(tr, 1) * dim, c3(tr, 2) * dim, 1.0);
+                glUniform4f(v.corners[2], c3(br, 0) * dim, c3(br, 1) * dim, c3(br, 2) * dim, 1.0);
+                glUniform4f(v.corners[3], c3(bl, 0) * dim, c3(bl, 1) * dim, c3(bl, 2) * dim, 1.0);
+                glUniform1f(v.dither, amp);
+                let (ink, inka) = ink.unwrap_or(([0.0; 3], [0.0; 2]));
+                glUniform3f(v.ink, ink[0], ink[1], ink[2]);
+                glUniform2f(v.inka, inka[0], inka[1]);
+                send_scrim(slot, v.scrim, scrim);
+                draw_scrim_mesh(mesh, ext);
+                return;
+            }
+        }
         use_prog(prog); // u_screen is set once per program at init
         let ext = set_rect(l_rect, x, y, w, h);
         glUniform4f(l_tl, c3(tl, 0) * dim, c3(tl, 1) * dim, c3(tl, 2) * dim, 1.0);
@@ -2229,9 +2359,8 @@ fn draw_ambient_impl(
             let (ink, inka) = ink.unwrap_or(([0.0; 3], [0.0; 2]));
             glUniform3f(AL_INK, ink[0], ink[1], ink[2]);
             glUniform2f(AL_INKA, inka[0], inka[1]);
-            send_scrim(0, AL_SCRIM, scrim);
         }
-        draw_field_mesh(ext);
+        draw_scrim_mesh(mesh, ext);
     }
 }
 
@@ -2321,20 +2450,25 @@ unsafe fn clear_flat_ground(x: f32, y: f32, w: f32, h: f32, rgb: [f32; 3]) {
     set_clear_color(held[0], held[1], held[2], held[3]);
 }
 
-/// Can the wash carry an ink ramp ([`draw_ambient_inked`])? Only the dithered program has one; if
-/// it failed to link, the plain twin draws the wash and the caller keeps the ramp as its own layer.
+/// Can the wash carry an ink ramp and scrim ([`draw_ambient_inked`])? Only the dithered programs
+/// have them; if any failed to link, the caller keeps the ramp and scrim as separate layers.
 #[inline]
 pub fn wash_ink_ok() -> bool {
     // SAFETY: written once at init on the render thread, read on the render thread.
-    unsafe { APROG != 0 }
+    unsafe {
+        APROG != 0
+            && std::ptr::addr_of!(APROG_EDGE).read().is_some()
+            && std::ptr::addr_of!(APROG_BLOCKS).read().is_some()
+    }
 }
 
-/// Give the program in use its scrim field if it does not hold it already (`slot`: 0 the wash, 1 the
-/// art wash, 2 the layer): one `glUniform4fv` of [`scrim::VEC4S`] vectors and the live-block count
-/// (`u_scn`), and none at all for the next cell of the same frame — nor, for a screen with no scrim,
-/// on any frame after the first. The cache compares the whole shade, which fixes the count with it,
-/// so the two uniforms are never out of step; a fresh program holds a count of 0, which is
-/// [`scrim::GroundShade::NONE`]'s.
+/// Give the program in use its scrim field if it does not hold it already (`slot`: 0/1 the wash
+/// edge/blocks, 2/3 the art wash edge/blocks, 4/5 the scrim layer edge/blocks): one `glUniform4fv`
+/// of [`scrim::EDGE_VEC4S`] vectors when `loc.scn < 0` (`EDGE` variant), or [`scrim::VEC4S`]
+/// vectors plus `u_scn` (`BLOCKS` variant), and none at all for the next cell of the same frame —
+/// nor, for a screen with no scrim, on any frame after the first. The cache compares the whole
+/// shade, which fixes the count with it, so the two uniforms are never out of step; a fresh
+/// program holds zeros, which is [`scrim::GroundShade::NONE`]'s.
 #[inline]
 unsafe fn send_scrim(slot: usize, loc: ScrimLoc, want: &scrim::GroundShade) {
     let sent = &mut *std::ptr::addr_of_mut!(SCRIM_SENT[slot]);
@@ -2342,8 +2476,12 @@ unsafe fn send_scrim(slot: usize, loc: ScrimLoc, want: &scrim::GroundShade) {
         return;
     }
     let u = want.uniforms();
-    glUniform4fv(loc.sc, scrim::VEC4S as c_int, u.as_ptr().cast());
-    glUniform1f(loc.scn, want.shader_count());
+    if loc.scn < 0 {
+        glUniform4fv(loc.sc, scrim::EDGE_VEC4S as c_int, u.as_ptr().cast());
+    } else {
+        glUniform4fv(loc.sc, scrim::VEC4S as c_int, u.as_ptr().cast());
+        glUniform1f(loc.scn, want.shader_count());
+    }
     *sent = *want;
 }
 
@@ -2383,7 +2521,10 @@ pub fn draw_ambient_inked(
 #[inline]
 pub fn scrim_layer_ok() -> bool {
     // SAFETY: written once at init on the render thread, read on the render thread.
-    unsafe { SCRIM_PROG != 0 }
+    unsafe {
+        std::ptr::addr_of!(SCRIM_PROG).read().is_some()
+            && std::ptr::addr_of!(SCRIM_EDGE_PROG).read().is_some()
+    }
 }
 
 /// **The ground scrim alone, blended over whatever is under it**: `ink` (rgb) at the stacked alpha
@@ -2396,71 +2537,244 @@ pub fn scrim_layer_ok() -> bool {
 /// band, as [`draw_grad4`]'s). It draws nothing when the program did not link
 /// ([`scrim_layer_ok`] says so; no caller needs to ask first).
 ///
-/// **It draws only where the shade is.** The field mesh is 1536 vertices a call, each running one
-/// rounded-rect distance per live block (`u_scn`, [`scrim::GroundShade::live`]), and a hero's shade
-/// is a few soft blocks: most of the panel's cells hold nothing but zeros. A rect the shade cannot reach ([`scrim::GroundShade::reaches`]:
-/// exact where it says no, so every vertex would have been alpha 0) is dropped before any GL state
-/// is touched, and of one it reaches only the mesh rows from the first strip the shade reaches to
-/// the last are drawn ([`scrim::GroundShade::reached_rows`]; the rows left out are all zeros too).
-/// That changes no pixel; [`scrim::GroundShade::NONE`] draws nothing at all. On the set
-/// (Home `hero-pong` and `grid-pong`, release, HWCNT, 2026-11-10) the layer drawn over the whole
-/// panel was the whole rise of the vertex/tiler slot (JS1) over `main`: masking the `grad` class took
-/// it from 2.4-2.9M to 0.2-0.3M a frame. The caller still declares every cell (`Painter::scrim_layer`
-/// records before it gets here), so the recorded stream does not depend on this skip.
+/// **It draws only where the shade is, with adaptive strip meshes.** A full `16×16` strip grid
+/// is 574 vertices (down from 1,536 `GL_TRIANGLES`), and cells the shade cannot reach (including
+/// against the live source-pass `CULL_RECT`) are dropped before any GL state is touched. For
+/// reached block-scrim cells only [`scrim::GroundShade::reached_rows`] intersected with `CULL_RECT`
+/// are drawn; for [`scrim::EdgeShade`] cells, [`scrim::GroundShade::edge_invariance`] picks a
+/// 4-vertex quad when constant on both axes (or skips when zero), a `1×12` column strip when
+/// x-invariant, or a `4×12` strip grid otherwise. The caller still declares every cell
+/// (`Painter::scrim_layer` records before it gets here), so the recorded stream does not depend on
+/// this optimization.
 pub fn draw_scrim_layer(x: f32, y: f32, w: f32, h: f32, ink: [f32; 3], scrim: &scrim::GroundShade) {
-    if culled(x, y, w, h) {
+    if scrim.is_none() || culled(x, y, w, h) {
         return;
     }
-    let Some(rows) = scrim.reached_rows([x, y, w, h], FIELD_N) else {
+    let cull = unsafe { std::ptr::addr_of!(CULL_RECT).read() };
+    let Some(mesh) = plan_scrim_layer_mesh([x, y, w, h], cull, scrim) else {
         return;
     };
     if gate(Class::Grad, x, y, w, h) {
         return;
     }
     unsafe {
-        if SCRIM_PROG == 0 {
+        let (p, slot) = if scrim.is_edge() {
+            (std::ptr::addr_of!(SCRIM_EDGE_PROG).read(), 4usize)
+        } else {
+            (std::ptr::addr_of!(SCRIM_PROG).read(), 5usize)
+        };
+        let Some(p) = p else {
             return;
-        }
-        use_prog(SCRIM_PROG);
-        let ext = set_rect(SCL_RECT, x, y, w, h);
-        glUniform3f(SCL_INK, ink[0], ink[1], ink[2]);
-        send_scrim(2, SCL_SCRIM, scrim);
-        draw_field_mesh_rows(rows, ext);
+        };
+        use_prog(p.prog);
+        let ext = set_rect(p.rect, x, y, w, h);
+        glUniform3f(p.ink, ink[0], ink[1], ink[2]);
+        send_scrim(slot, p.scrim, scrim);
+        draw_scrim_mesh(mesh, ext);
     }
 }
 
-/// Issue the field mesh (see [`field_mesh`]) — every four-corner draw goes through this.
-#[inline]
-unsafe fn draw_field_mesh(ext: straighten::Extent) {
-    draw_field_mesh_rows(0..FIELD_N, ext);
+/// Static strip mesh chosen for a scrim layer or ground draw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ScrimMesh {
+    Quad,
+    Col1x12(std::ops::Range<usize>),
+    Grid4x12(std::ops::Range<usize>),
+    Grid4x4(std::ops::Range<usize>),
+    Grid16x16(std::ops::Range<usize>),
 }
 
-/// Issue rows `rows` of the field mesh (`0..FIELD_N`, top to bottom). [`field_mesh`] stores it row
-/// by row, `FIELD_N` squares of 6 vertices to a row, after the unit quad's 4 vertices, so a run of
-/// rows is one contiguous `glDrawArrays` and draws exactly the vertices the whole mesh holds there.
-/// `ext` is the rect the program places the WHOLE mesh over ([`set_rect`]'s answer); the draw books
-/// the part of it the rows reach ([`rows_extent`]).
+#[cfg(test)]
+impl ScrimMesh {
+    fn vertex_count(&self) -> usize {
+        match self {
+            ScrimMesh::Quad => 4,
+            ScrimMesh::Col1x12(rows) => (rows.len() + 1) * 2,
+            ScrimMesh::Grid4x12(rows) | ScrimMesh::Grid4x4(rows) => rows.len() * (2 * 4 + 4) - 2,
+            ScrimMesh::Grid16x16(rows) => rows.len() * (2 * FIELD_N + 4) - 2,
+        }
+    }
+}
+
+/// Restrict `rows` (in `0..total_rows` over `rect`) to rows whose vertical span intersects
+/// `cull` expanded by `SLACK = 4.0`, matching [`culled`].
+fn clip_rows_to_cull(
+    rect: [f32; 4],
+    total_rows: usize,
+    rows: std::ops::Range<usize>,
+    cull: Option<[f32; 4]>,
+) -> Option<std::ops::Range<usize>> {
+    if rows.is_empty() || total_rows == 0 {
+        return None;
+    }
+    let Some([_, cy, _, ch]) = cull else {
+        return Some(rows);
+    };
+    const SLACK: f32 = 4.0;
+    let [_, y, _, h] = rect;
+    let lo = cy - SLACK;
+    let hi = cy + ch + SLACK;
+    let edge = |j: usize| y + h * j as f32 / total_rows as f32;
+    let mut kept = rows.filter(|&j| edge(j + 1) > lo && edge(j) < hi);
+    let first = kept.next()?;
+    Some(first..kept.last().unwrap_or(first) + 1)
+}
+
+/// Choose the coarsest exact/bounded-error strip mesh for [`draw_scrim_layer`], or `None` when
+/// the visible intersection is outside the shade's support.
+fn plan_scrim_layer_mesh(
+    rect: [f32; 4],
+    cull: Option<[f32; 4]>,
+    scrim: &scrim::GroundShade,
+) -> Option<ScrimMesh> {
+    if scrim.is_none() {
+        return None;
+    }
+    let [x, y, w, h] = rect;
+    if !(w > 0.0 && h > 0.0) {
+        return None;
+    }
+    let vis = match cull {
+        Some([cx, cy, cw, ch]) => {
+            const SLACK: f32 = 4.0;
+            let (vx0, vy0) = (x.max(cx - SLACK), y.max(cy - SLACK));
+            let (vx1, vy1) = ((x + w).min(cx + cw + SLACK), (y + h).min(cy + ch + SLACK));
+            if !(vx1 > vx0 && vy1 > vy0) {
+                return None;
+            }
+            [vx0, vy0, vx1 - vx0, vy1 - vy0]
+        }
+        None => rect,
+    };
+    if !scrim.reaches(vis) {
+        return None;
+    }
+    if !scrim.is_edge() {
+        let rows = scrim.reached_rows(rect, FIELD_N)?;
+        let rows = clip_rows_to_cull(rect, FIELD_N, rows, cull)?;
+        return Some(ScrimMesh::Grid16x16(rows));
+    }
+    let (x_inv, y_inv) = scrim.edge_invariance(rect);
+    if x_inv && y_inv {
+        if scrim.at(x, y) <= 0.0 {
+            return None;
+        }
+        return Some(ScrimMesh::Quad);
+    }
+    if x_inv {
+        const COL_ROWS: usize = 12;
+        let rows = scrim.reached_rows(rect, COL_ROWS)?;
+        let rows = clip_rows_to_cull(rect, COL_ROWS, rows, cull)?;
+        return Some(ScrimMesh::Col1x12(rows));
+    }
+    if w <= 500.0 && h <= 300.0 {
+        const EDGE_ROWS: usize = 12;
+        let rows = scrim.reached_rows(rect, EDGE_ROWS)?;
+        let rows = clip_rows_to_cull(rect, EDGE_ROWS, rows, cull)?;
+        Some(ScrimMesh::Grid4x12(rows))
+    } else {
+        let rows = scrim.reached_rows(rect, FIELD_N)?;
+        let rows = clip_rows_to_cull(rect, FIELD_N, rows, cull)?;
+        Some(ScrimMesh::Grid16x16(rows))
+    }
+}
+
+/// Choose the strip mesh for a ground wash (`draw_ambient_impl`, `draw_art_wash`). Small cells
+/// with an edge scrim use `4×12`, unreached scrim cells drop to `4×4`, and full-screen or
+/// block-scrimmed draws keep `16×16`.
+fn plan_ground_mesh(w: f32, h: f32, scrim: &scrim::GroundShade, has_scrim: bool) -> ScrimMesh {
+    if !has_scrim {
+        if w <= 500.0 && h <= 300.0 && !scrim.is_none() {
+            ScrimMesh::Grid4x4(0..4)
+        } else {
+            ScrimMesh::Grid16x16(0..FIELD_N)
+        }
+    } else if scrim.is_edge() && w <= 500.0 && h <= 300.0 {
+        ScrimMesh::Grid4x12(0..12)
+    } else {
+        ScrimMesh::Grid16x16(0..FIELD_N)
+    }
+}
+
+/// Issue the chosen [`ScrimMesh`] as a single `GL_TRIANGLE_STRIP` draw.
 #[inline]
-unsafe fn draw_field_mesh_rows(rows: std::ops::Range<usize>, ext: straighten::Extent) {
-    const ROW_VERTS: usize = FIELD_N * 6;
+unsafe fn draw_scrim_mesh(mesh: ScrimMesh, ext: straighten::Extent) {
+    match mesh {
+        ScrimMesh::Quad => glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, ext),
+        ScrimMesh::Col1x12(rows) => draw_strip_col_rows(rows, 12, ext),
+        ScrimMesh::Grid4x12(rows) => draw_strip_grid_rows(STRIP_4X12_BASE, 4, 12, rows, ext),
+        ScrimMesh::Grid4x4(rows) => draw_strip_grid_rows(STRIP_4X4_BASE, 4, 4, rows, ext),
+        ScrimMesh::Grid16x16(rows) => draw_strip_grid_rows(STRIP_16_BASE, FIELD_N, FIELD_N, rows, ext),
+    }
+}
+
+/// Issue the `16×16` `GL_TRIANGLE_STRIP` mesh (see [`strip_grid_mesh`]) for `draw_grad4`;
+/// four-corner ground washes (`draw_ambient*`, `draw_art_wash`) and `draw_scrim_layer` dispatch
+/// through [`draw_scrim_mesh`].
+#[inline]
+unsafe fn draw_field_mesh(ext: straighten::Extent) {
+    draw_strip_grid_rows(STRIP_16_BASE, FIELD_N, FIELD_N, 0..FIELD_N, ext);
+}
+
+/// Issue rows `rows` of a `cols × total_rows` strip grid stored at `base` (stride `2 * cols + 4`).
+/// `ext` is the rect the program places the whole mesh over ([`set_rect`]'s answer); the draw
+/// books the part of it the rows reach ([`rows_extent_n`]).
+#[inline]
+unsafe fn draw_strip_grid_rows(
+    base: usize,
+    cols: usize,
+    total_rows: usize,
+    rows: std::ops::Range<usize>,
+    ext: straighten::Extent,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let stride = 2 * cols + 4;
     glDrawArrays(
-        GL_TRIANGLES,
-        (4 + rows.start * ROW_VERTS) as c_int,
-        (rows.len() * ROW_VERTS) as c_int,
-        rows_extent(ext, &rows),
+        GL_TRIANGLE_STRIP,
+        (base + rows.start * stride + 1) as c_int,
+        (rows.len() * stride - 2) as c_int,
+        rows_extent_n(ext, &rows, total_rows),
     );
 }
 
-/// The part of the mesh's rect `ext` that rows `rows` cover: row `j` spans `j / FIELD_N .. (j + 1) /
-/// FIELD_N` of the rect's height ([`field_mesh`]). A whole-target extent has no rect to cut.
-fn rows_extent(ext: straighten::Extent, rows: &std::ops::Range<usize>) -> straighten::Extent {
+/// Issue rows `rows` of the `1 × total_rows` column strip stored at [`STRIP_1X12_BASE`].
+#[inline]
+unsafe fn draw_strip_col_rows(rows: std::ops::Range<usize>, total_rows: usize, ext: straighten::Extent) {
+    if rows.is_empty() {
+        return;
+    }
+    glDrawArrays(
+        GL_TRIANGLE_STRIP,
+        (STRIP_1X12_BASE + rows.start * 2) as c_int,
+        ((rows.len() + 1) * 2) as c_int,
+        rows_extent_n(ext, &rows, total_rows),
+    );
+}
+
+/// The part of the mesh's rect `ext` that rows `rows` cover: row `j` spans `j / total_rows ..
+/// (j + 1) / total_rows` of the rect's height. A whole-target extent has no rect to cut.
+fn rows_extent_n(
+    ext: straighten::Extent,
+    rows: &std::ops::Range<usize>,
+    total_rows: usize,
+) -> straighten::Extent {
     match ext {
         straighten::Extent::Quad([x, y, w, h]) => {
-            let n = FIELD_N as f32;
+            if rows.start == 0 && rows.end == total_rows {
+                return ext;
+            }
+            let n = total_rows as f32;
             straighten::Extent::quad(x, y + h * rows.start as f32 / n, w, h * rows.len() as f32 / n)
         }
         whole => whole,
     }
+}
+
+#[cfg(test)]
+fn rows_extent(ext: straighten::Extent, rows: &std::ops::Range<usize>) -> straighten::Extent {
+    rows_extent_n(ext, rows, FIELD_N)
 }
 
 /// Which of the two ambient programs draws a field, with its uniform locations: the dithered one
@@ -2907,6 +3221,18 @@ pub fn init_image() -> Result<(), GfxFault> {
         if std::ptr::addr_of!(FOCUS_IMAGE).read().is_none() {
             log("focus image prog unavailable — focused cards keep the plain look");
         }
+        FOCUS_INTERIOR = link_optional_program(VS_FOCUS.as_ptr(), FS_TEX_GLOSS.as_ptr()).map(|program| {
+            let loc = |name: &CStr| glGetUniformLocation(program, name.as_ptr());
+            let uniforms = ImageUniforms {
+                rect: loc(c"u_trect"), tint: loc(c"u_tint"), uvrect: loc(c"u_uvrect"),
+                card: loc(c"u_card"), rimw: -1, rimcol: -1,
+                shinv: -1, shcol: -1, focus: loc(c"u_focus"),
+            };
+            use_prog(program);
+            glUniform2f(loc(c"u_tscreen"), SCR_W, SCR_H);
+            glUniform1i(loc(c"u_tex"), 0);
+            (program, uniforms)
+        });
 
         INSET_IMAGE = link_optional_program(VS_FOCUS.as_ptr(), FS_INSET.as_ptr()).map(|program| {
             let loc = |name: &CStr| glGetUniformLocation(program, name.as_ptr());
@@ -2953,26 +3279,33 @@ pub fn init_image() -> Result<(), GfxFault> {
             log("plain image rclip prog unavailable — icons under a rounded clip are bounded by its scissor box only");
         }
 
-        ART_WASH = link_optional_program(VS_ART_WASH.as_ptr(), FS_ART_WASH.as_ptr()).map(|prog| {
-            let loc = |name: &CStr| glGetUniformLocation(prog, name.as_ptr());
-            // Binds `prog`, which the two constant uniforms below are then written to.
-            let dither = dither_uniforms(prog);
-            glUniform2f(loc(c"u_screen"), SCR_W, SCR_H);
-            glUniform1i(loc(c"u_tex"), 0);
-            ArtWashProgram {
-                prog,
-                rect: loc(c"u_rect"),
-                corners: [loc(c"u_atl"), loc(c"u_atr"), loc(c"u_abr"), loc(c"u_abl")],
-                art: loc(c"u_art"),
-                uvrect: loc(c"u_uvrect"),
-                tint: loc(c"u_tint"),
-                ink: loc(c"u_ink"),
-                inka: loc(c"u_inka"),
-                scrim: ScrimLoc::of(prog),
-                dither,
-            }
-        });
-        if std::ptr::addr_of!(ART_WASH).read().is_none() {
+        let init_art_wash = |vs: &CStr| -> Option<ArtWashProgram> {
+            link_optional_program(vs.as_ptr(), FS_ART_WASH.as_ptr()).map(|prog| {
+                let loc = |name: &CStr| glGetUniformLocation(prog, name.as_ptr());
+                // Binds `prog`, which the two constant uniforms below are then written to.
+                let dither = dither_uniforms(prog);
+                glUniform2f(loc(c"u_screen"), SCR_W, SCR_H);
+                glUniform1i(loc(c"u_tex"), 0);
+                ArtWashProgram {
+                    prog,
+                    rect: loc(c"u_rect"),
+                    corners: [loc(c"u_atl"), loc(c"u_atr"), loc(c"u_abr"), loc(c"u_abl")],
+                    art: loc(c"u_art"),
+                    uvrect: loc(c"u_uvrect"),
+                    tint: loc(c"u_tint"),
+                    ink: loc(c"u_ink"),
+                    inka: loc(c"u_inka"),
+                    scrim: ScrimLoc::of(prog),
+                    dither,
+                }
+            })
+        };
+        ART_WASH = init_art_wash(VS_ART_WASH);
+        ART_WASH_EDGE = init_art_wash(VS_ART_WASH_EDGE);
+        ART_WASH_BLOCKS = init_art_wash(VS_ART_WASH_BLOCKS);
+        SCRIM_SENT[2] = scrim::GroundShade::NONE;
+        SCRIM_SENT[3] = scrim::GroundShade::NONE;
+        if !art_wash_ok() {
             log("art-wash prog unavailable — the wash and its artwork stay two passes");
         }
 
@@ -2986,7 +3319,11 @@ pub fn init_image() -> Result<(), GfxFault> {
 #[inline]
 pub fn art_wash_ok() -> bool {
     // SAFETY: written once at init on the render thread, read on the render thread.
-    unsafe { std::ptr::addr_of!(ART_WASH).read().is_some() }
+    unsafe {
+        std::ptr::addr_of!(ART_WASH).read().is_some()
+            && std::ptr::addr_of!(ART_WASH_EDGE).read().is_some()
+            && std::ptr::addr_of!(ART_WASH_BLOCKS).read().is_some()
+    }
 }
 
 /// **The wash with a photograph dissolved into it, in ONE opaque pass**: the four-corner field
@@ -3025,11 +3362,28 @@ pub fn draw_art_wash(
     inka: [f32; 2],
     scrim: &scrim::GroundShade,
 ) {
+    let has_scrim = !scrim.is_none() && scrim.reaches([x, y, w, h]);
     // SAFETY: render thread; see `art_wash_ok`.
-    let Some(g) = (unsafe { std::ptr::addr_of!(ART_WASH).read() }) else { return };
+    let (g, slot) = unsafe {
+        if !has_scrim {
+            (std::ptr::addr_of!(ART_WASH).read(), None)
+        } else if scrim.is_edge() {
+            match std::ptr::addr_of!(ART_WASH_EDGE).read() {
+                Some(g) => (Some(g), Some(2usize)),
+                None => (std::ptr::addr_of!(ART_WASH).read(), None),
+            }
+        } else {
+            match std::ptr::addr_of!(ART_WASH_BLOCKS).read() {
+                Some(g) => (Some(g), Some(3usize)),
+                None => (std::ptr::addr_of!(ART_WASH).read(), None),
+            }
+        }
+    };
+    let Some(g) = g else { return };
     if tex == 0 || culled(x, y, w, h) || gate(Class::Ambient, x, y, w, h) {
         return;
     }
+    let mesh = plan_ground_mesh(w, h, scrim, has_scrim);
     let inv = |d: f32| if d.abs() > 0.001 { 1.0 / d } else { 0.0 };
     unsafe {
         use_prog(g.prog);
@@ -3043,9 +3397,11 @@ pub fn draw_art_wash(
         glUniform4fv(g.tint, 1, tint);
         glUniform3f(g.ink, ink[0], ink[1], ink[2]);
         glUniform2f(g.inka, inka[0], inka[1]);
-        send_scrim(1, g.scrim, scrim);
+        if let Some(slot) = slot {
+            send_scrim(slot, g.scrim, scrim);
+        }
         glBindTexture(GL_TEXTURE_2D, tex);
-        draw_field_mesh(ext);
+        draw_scrim_mesh(mesh, ext);
     }
 }
 
@@ -3338,8 +3694,12 @@ static mut WARM_TARGET: Option<Option<(c_uint, c_uint)>> = None;
 /// lldb — `EXC_BAD_ACCESS` inside `libGL.dylib`, not anywhere in this crate). The device and the
 /// simulator both keep the real delete (`cfg(not(test))` is false for both — the ARM cross build
 /// doesn't run `cargo test`, and `make sim` boots through a live SDL/GL context before anything
-/// calls this), so nothing about actual texture lifetime on either target changes. Removing this
-/// guard resurrects the crash the moment a host test calls `delete_tex` with a nonzero id again.
+/// calls this), so nothing about actual texture lifetime on either target changes.
+///
+/// `crate::gl_boundary` has since made this boundary structural: EVERY GL import is inert in a
+/// host test build, so removing the guard immediately below would no longer resurrect the crash on
+/// its own. It stays because it is also what keeps the ledger's delete from reaching a driver, and
+/// because the reasoning above is the finding the whole boundary rests on.
 pub fn delete_tex(tex: c_uint) {
     if tex != 0 {
         tex_ledger::deleted(tex);
@@ -3510,7 +3870,7 @@ fn draw_tex_core(
 ) {
     draw_tex_core_in(
         class, tex, qx, qy, qw, qh, uv, radius, tint, rimw, rimcol, chw, chh, shinv, shcol, focus, dy,
-        image, CardCut::None,
+        image, CardCut::None, None,
     );
 }
 
@@ -3555,8 +3915,10 @@ fn draw_tex_core_in(
     dy: f32,
     image: Option<(c_uint, ImageUniforms)>,
     card: CardCut,
+    cull_bounds: Option<[f32; 4]>,
 ) {
-    if tex == 0 || culled(qx, qy, qw, qh) || gate(class, qx, qy, qw, qh) {
+    let bounds = cull_bounds.unwrap_or([qx, qy, qw, qh]);
+    if tex == 0 || culled(bounds[0], bounds[1], bounds[2], bounds[3]) || gate(class, bounds[0], bounds[1], bounds[2], bounds[3]) {
         return;
     }
     unsafe {
@@ -3590,6 +3952,7 @@ fn draw_tex_core_in(
             glUniform4f(loc.rect, qx, qy, qw, qh);
         }
         glBindTexture(GL_TEXTURE_2D, tex);
+        let mut focus_split = false;
         let boxes = match card {
             CardCut::None => None,
             CardCut::Whole(path) => {
@@ -3597,7 +3960,28 @@ fn draw_tex_core_in(
                 if card_whole_refused(path, masked_part) {
                     return;
                 }
-                None
+                if path == CardPath::Focus
+                    && card_split()
+                    && radius >= 0.5
+                    && std::ptr::addr_of!(FOCUS_IMAGE).read().is_some_and(|(fp, _)| fp == program)
+                    && std::ptr::addr_of!(FOCUS_INTERIOR).read().is_some()
+                {
+                    let card_rect = [
+                        qx + qw * 0.5 - chw,
+                        qy + qh * 0.5 - dy - chh,
+                        2.0 * chw,
+                        2.0 * chh,
+                    ];
+                    match card_boxes([qx, qy, qw, qh], card_rect, radius.max(12.0), rimw) {
+                        Ok(b) => {
+                            focus_split = true;
+                            Some(b)
+                        }
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                }
             }
             CardCut::Pieces(rect) => match card_boxes([qx, qy, qw, qh], rect, radius, rimw) {
                 Ok(boxes) => {
@@ -3611,10 +3995,14 @@ fn draw_tex_core_in(
             },
         };
         let Some(boxes) = boxes else {
-            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, straighten::Extent::Quad(quad));
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, straighten::Extent::Quad(bounds));
             return;
         };
-        let plan = card_plan(&boxes, LIVE_SCISSOR, masked_part);
+        let plan = if focus_split {
+            card_plan(&boxes, LIVE_SCISSOR, |_| false)
+        } else {
+            card_plan(&boxes, LIVE_SCISSOR, masked_part)
+        };
         // A card wholly outside the clip the caller holds, or whose every piece a `drawmask` leg
         // refuses, shades nothing: leave the scissor alone.
         if plan.pieces.iter().all(Option::is_none) {
@@ -3631,9 +4019,21 @@ fn draw_tex_core_in(
             // The UNMASKED plain program, never the clip's variant: the ring is on the image program,
             // which has no clip slot, and a card is masked wholly or bounded by its scissor wholly.
             if piece.interior {
-                match interior_plain_program(plain_unmasked, image.is_some()) {
-                    Some((program, loc)) => bind_plain_image(program, loc, tint, uv, quad),
-                    None => glUniform4fv(loc.card, 1, image_card_geometry(chw, chh, 0.0).as_ptr()),
+                if focus_split {
+                    if let Some((fprog, floc)) = std::ptr::addr_of!(FOCUS_INTERIOR).read() {
+                        use_prog(fprog);
+                        glUniform4fv(floc.tint, 1, tint);
+                        glUniform4f(floc.uvrect, uv[0], uv[1], uv[2], uv[3]);
+                        glUniform4fv(floc.card, 1, image_card_geometry(chw, chh, radius).as_ptr());
+                        let uf = image_focus_geometry(focus, chw, chh, dy);
+                        glUniform3f(floc.focus, uf[0], uf[1], uf[2]);
+                        glUniform4f(floc.rect, qx, qy, qw, qh);
+                    }
+                } else {
+                    match interior_plain_program(plain_unmasked, image.is_some()) {
+                        Some((program, loc)) => bind_plain_image(program, loc, tint, uv, quad),
+                        None => glUniform4fv(loc.card, 1, image_card_geometry(chw, chh, 0.0).as_ptr()),
+                    }
                 }
             }
             let b = piece.scissor;
@@ -3873,6 +4273,7 @@ fn draw_tex_impl(
         dy,
         image,
         card,
+        None,
     );
 }
 
@@ -3941,6 +4342,82 @@ pub fn draw_tex_premultiplied(tex: c_uint, x: f32, y: f32, w: f32, h: f32, tint:
     let tint = premultiplied_tint(tint);
     let _blend = PremultipliedBlend::enter();
     draw_tex_uv(tex, UV_FULL, x, y, w, h, 0.0, tint.as_ptr());
+}
+
+/// Axis-aligned bounding box of `(x, y, w, h)` after rotating around its center by `angle_rad`.
+fn rotated_bounds(x: f32, y: f32, w: f32, h: f32, angle_rad: f32) -> [f32; 4] {
+    let c = angle_rad.cos().abs();
+    let s = angle_rad.sin().abs();
+    let bw = w * c + h * s;
+    let bh = w * s + h * c;
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5;
+    [cx - bw * 0.5, cy - bh * 0.5, bw, bh]
+}
+
+/// Draw a rounded-corner textured card rotated around its center by `angle_rad` (radians,
+/// screen-space clockwise positive, so `-14°` tilts counter-clockwise like CSS `rotate(-14deg)`).
+/// Uses a lazily linked `VS_ROTATED` + `FS_IMG` program so ordinary card programs stay untouched.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tex_rotated(
+    tex: c_uint,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    angle_rad: f32,
+    radius: f32,
+    tint: [f32; 4],
+) {
+    if tex == 0 {
+        return;
+    }
+    unsafe {
+        if !ROTATED_TRIED {
+            ROTATED_TRIED = true;
+            ROTATED_IMAGE = link_optional_program(VS_ROTATED.as_ptr(), FS_IMG.as_ptr()).map(|program| {
+                let loc = |name: &CStr| glGetUniformLocation(program, name.as_ptr());
+                let uniforms = ImageUniforms {
+                    rect: loc(c"u_trect"), tint: loc(c"u_tint"), uvrect: loc(c"u_uvrect"),
+                    card: loc(c"u_card"), rimw: loc(c"u_rimw"), rimcol: loc(c"u_rimcol"),
+                    shinv: loc(c"u_shinv"), shcol: loc(c"u_shcol"), focus: loc(c"u_focus"),
+                };
+                use_prog(program);
+                glUniform2f(loc(c"u_tscreen"), SCR_W, SCR_H);
+                glUniform1i(loc(c"u_tex"), 0);
+                (program, uniforms, loc(c"u_rot"))
+            });
+        }
+        let Some((program, uniforms, rot_loc)) = std::ptr::addr_of!(ROTATED_IMAGE).read() else {
+            draw_tex(tex, x, y, w, h, radius, tint.as_ptr());
+            return;
+        };
+        let bounds = rotated_bounds(x, y, w, h, angle_rad);
+        use_prog(program);
+        glUniform2f(rot_loc, angle_rad.cos(), angle_rad.sin());
+        draw_tex_core_in(
+            Class::Image,
+            tex,
+            x,
+            y,
+            w,
+            h,
+            UV_FULL,
+            radius,
+            tint.as_ptr(),
+            0.0,
+            NO_RIM.as_ptr(),
+            w * 0.5,
+            h * 0.5,
+            0.0,
+            NO_RIM.as_ptr(),
+            0.0,
+            0.0,
+            Some((program, uniforms)),
+            CardCut::None,
+            Some(bounds),
+        );
+    }
 }
 
 /// Two equally sized images through the ordinary card compositor. One coverage/opacity
@@ -6073,6 +6550,9 @@ static mut GLASS_UNIFORMS: GlassUniforms = GlassUniforms::NONE;
 /// refused it) leaves every glass surface on [`GPROG`], and [`glass_frost_linked`] tells the frost's
 /// owner not to build a frost nobody can draw.
 static mut GLASS_FROST: Option<(c_uint, GlassUniforms, FrostBake)> = None;
+/// Lean settled-frost glass program ([`FS_GLASS_SETTLED`]), bound by `draw_glass_frozen` when a
+/// frosted menu is at rest (no morph join, no clear face, no specular lobe).
+static mut GLASS_FROST_SETTLED: Option<(c_uint, GlassUniforms)> = None;
 
 /// **The frost's body bake program** (`fs_frost_bake.frag` on [`VS_IMG`], the blur chain's own vertex
 /// half) and its locations, linked with [`GLASS_FROST`]'s variant and part of the same optional unit: a
@@ -6455,6 +6935,11 @@ fn blur_lazy_init() -> bool {
             let u = GlassUniforms::of(program);
             u.init(program);
             Some((program, u, bake))
+        });
+        GLASS_FROST_SETTLED = link_optional_program(VS_IMG_DITHERED.as_ptr(), FS_GLASS_SETTLED.as_ptr()).map(|program| {
+            let u = GlassUniforms::of(program);
+            u.init(program);
+            (program, u)
         });
         if !glass_frost_linked() {
             log("glass frost prog unavailable — menus keep the field ground and the heavier face");
@@ -7939,6 +8424,25 @@ pub fn culled(x: f32, y: f32, w: f32, h: f32) -> bool {
     }
 }
 
+/// Temporarily overrides [`CULL_RECT`] for host tests that exercise source-pass culling without
+/// constructing a GL FBO. Restores the previous rect on drop.
+#[cfg(any(test, feature = "test-support"))]
+pub fn with_cull_rect<R>(rect: Option<[f32; 4]>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<[f32; 4]>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            unsafe { CULL_RECT = self.0; }
+        }
+    }
+    let prev = unsafe {
+        let prev = CULL_RECT;
+        CULL_RECT = rect;
+        prev
+    };
+    let _restore = Restore(prev);
+    f()
+}
+
 /// Restores framebuffer 0 and everything the source pass changed, ON EVERY EXIT PATH.
 ///
 /// This is a `Drop` guard and not straight-line code for one specific reason: `home_draw` opens
@@ -8758,8 +9262,22 @@ pub fn draw_glass_frozen(
         // draw WITH a frost takes the frost variant of the glass program (the one that draws the
         // baked body as it is); every other glass draw keeps the plain program, and a driver that
         // refused the variant leaves a frost nobody can draw, so it falls back to the field here too.
-        let (gu, framed) =
-            glass_program(frost.tex != 0 && frost.rect[2] > 0.0 && frost.rect[3] > 0.0);
+        let want_frost = frost.tex != 0 && frost.rect[2] > 0.0 && frost.rect[3] > 0.0;
+        let (bevel, lens, spec) = rim.params();
+        let settled_frost = want_frost
+            && morph.merge.is_none()
+            && morph.clear <= 0.0
+            && spec[3] <= 0.0;
+        let (gu, framed) = if settled_frost {
+            if let Some((prog, u)) = std::ptr::addr_of!(GLASS_FROST_SETTLED).read() {
+                use_prog(prog);
+                (u, true)
+            } else {
+                glass_program(want_frost)
+            }
+        } else {
+            glass_program(want_frost)
+        };
         let body = if framed { frost.tex } else { ground };
         // A frost body is the BAKED texel (`FrameCache::frost_bake_owed`): its dim and its ceiling are in
         // it, and the variant's composite carries neither. The dim set below is for the SHARP source
@@ -8810,7 +9328,6 @@ pub fn draw_glass_frozen(
         glUniform1f(gu.rimclear, rim.rimclear());
         // The field is already the softest picture of the page there is: no deep cross.
         glUniform2f(gu.deep, 0.0, 0.0);
-        let (bevel, lens, spec) = rim.params();
         glUniform1f(gu.bevel, bevel);
         glUniform1f(gu.lens, lens);
         glUniform4fv(gu.spec, 1, spec.as_ptr());
@@ -9790,8 +10307,9 @@ mod tests {
     /// holding a storage keyword as a whole word is multi-declarator when a comma sits outside
     /// every `(…)` and `[…]`, which keeps an array size such as `u_sc[12]` out of the count and
     /// catches `u_a[2], u_b` and a statement that runs over several lines.
-    fn multi_declarator_statements(src: &str) -> Vec<(usize, String)> {
-        // Pass 1: blank comments and preprocessor lines, keeping every newline so line numbers hold.
+    /// Pass 1 of the shader source scanners: blank `//` and `/* ... */` comments and `#...`
+    /// preprocessor lines, keeping every newline so line numbers hold.
+    fn strip_comments_and_directives(src: &str) -> String {
         let mut code = String::with_capacity(src.len());
         let mut chars = src.chars().peekable();
         let mut line_start = true;
@@ -9839,6 +10357,11 @@ mod tests {
                 }
             }
         }
+        code
+    }
+
+    fn multi_declarator_statements(src: &str) -> Vec<(usize, String)> {
+        let code = strip_comments_and_directives(src);
         // Pass 2: statements, and the commas at depth 0 of the storage-qualified ones.
         let mut found = Vec::new();
         let mut line = 1;
@@ -9958,6 +10481,110 @@ mod tests {
             "a multi-declarator made the TV 10.0 emulator (YaGL) reject `vs_ambient.vert` until it \
              was split, so a `uniform` / `varying` / `attribute` statement names one variable; \
              split these:\n{}",
+            found.join("\n")
+        );
+    }
+
+    fn dynamic_uniform_array_subscripts(src: &str) -> Vec<(usize, String)> {
+        let code = strip_comments_and_directives(src);
+        let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let mut names: Vec<String> = Vec::new();
+        for stmt in code.split([';', '{', '}']) {
+            let has_uniform = stmt
+                .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                .any(|w| w == "uniform");
+            if !has_uniform {
+                continue;
+            }
+            let bytes = stmt.as_bytes();
+            for (idx, &b) in bytes.iter().enumerate() {
+                if b != b'[' {
+                    continue;
+                }
+                let mut end = idx;
+                while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+                    end -= 1;
+                }
+                let mut start = end;
+                while start > 0 && is_ident(bytes[start - 1]) {
+                    start -= 1;
+                }
+                if start < end {
+                    let name = &stmt[start..end];
+                    if !names.iter().any(|n| n == name) {
+                        names.push(name.to_string());
+                    }
+                }
+            }
+        }
+        if names.is_empty() {
+            return Vec::new();
+        }
+        let mut hits = Vec::new();
+        let bytes = code.as_bytes();
+        let mut line = 1usize;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\n' {
+                line += 1;
+                i += 1;
+                continue;
+            }
+            if is_ident(bytes[i]) {
+                let start = i;
+                while i < bytes.len() && is_ident(bytes[i]) {
+                    i += 1;
+                }
+                let ident = &code[start..i];
+                if names.iter().any(|n| n == ident) {
+                    let mut j = i;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'[' {
+                        let sub_start = j + 1;
+                        let mut depth = 1usize;
+                        let mut k = sub_start;
+                        while k < bytes.len() && depth > 0 {
+                            match bytes[k] {
+                                b'[' => depth += 1,
+                                b']' => depth -= 1,
+                                _ => {}
+                            }
+                            if depth > 0 {
+                                k += 1;
+                            }
+                        }
+                        if depth == 0 {
+                            let inner = &code[sub_start..k];
+                            if inner.trim().is_empty()
+                                || !inner
+                                    .chars()
+                                    .all(|c| c.is_ascii_digit() || c.is_whitespace())
+                            {
+                                hits.push((line, format!("{ident}[{inner}]")));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            i += 1;
+        }
+        hits
+    }
+
+    #[test]
+    fn no_shader_dynamically_indexes_a_uniform_array() {
+        let mut found = Vec::new();
+        for (path, text) in shader_files() {
+            for (line, expr) in dynamic_uniform_array_subscripts(&text) {
+                found.push(format!("{}:{line}: {expr}", path.display()));
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "dynamic uniform-array indexing triggers stack-spill / DRAM write stalls on Mali:\n{}",
             found.join("\n")
         );
     }
@@ -10148,8 +10775,8 @@ mod tests {
     }
 
     /// **The mesh is stored row by row**, `FIELD_N` squares of 6 vertices to a row, top to bottom —
-    /// which is what lets [`draw_field_mesh_rows`] (and the scrim layer, which draws only the rows its
-    /// shade reaches) address a run of rows as one contiguous `glDrawArrays` range.
+    /// and [`strip_grid_mesh`] preserves that row-by-row order so [`draw_strip_grid_rows`] can
+    /// address any run of rows as one contiguous `GL_TRIANGLE_STRIP` `glDrawArrays` range.
     #[test]
     fn the_field_mesh_is_stored_row_by_row() {
         let v = field_mesh();
@@ -10162,6 +10789,231 @@ mod tests {
             }
             assert!(row.chunks(2).any(|p| p[1] == top) && row.chunks(2).any(|p| p[1] == bottom), "row {j} spans its strip");
         }
+    }
+
+    #[test]
+    fn strip_grid_mesh_matches_field_mesh_triangles_exactly() {
+        fn decode_strip(verts: &[f32], first: usize, count: usize) -> Vec<[(u32, u32); 3]> {
+            let mut tris = Vec::new();
+            for k in 0..count.saturating_sub(2) {
+                let pt = |idx: usize| [verts[(first + idx) * 2], verts[(first + idx) * 2 + 1]];
+                let (a, b, c) = (pt(k), pt(k + 1), pt(k + 2));
+                let area2 = ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs();
+                if area2 <= 1e-12 {
+                    continue;
+                }
+                let mut tri = [
+                    (a[0].to_bits(), a[1].to_bits()),
+                    (b[0].to_bits(), b[1].to_bits()),
+                    (c[0].to_bits(), c[1].to_bits()),
+                ];
+                tri.sort();
+                tris.push(tri);
+            }
+            tris
+        }
+
+        let v16 = strip_grid_mesh(FIELD_N, FIELD_N);
+        let v4x12 = strip_grid_mesh(4, 12);
+        let v4x4 = strip_grid_mesh(4, 4);
+        let v1x12 = strip_col_mesh(12);
+        assert_eq!(STRIP_16_BASE, QUAD.len() / 2);
+        assert_eq!(STRIP_4X12_BASE, STRIP_16_BASE + v16.len() / 2);
+        assert_eq!(STRIP_4X4_BASE, STRIP_4X12_BASE + v4x12.len() / 2);
+        assert_eq!(STRIP_1X12_BASE, STRIP_4X4_BASE + v4x4.len() / 2);
+
+        let ref_mesh = field_mesh();
+        let row_floats = FIELD_N * 6 * 2;
+        for rows in [0..FIELD_N, 0..1, 3..9, 6..16] {
+            let stride = 2 * FIELD_N + 4;
+            let first = rows.start * stride + 1;
+            let count = rows.len() * stride - 2;
+            let mut got = decode_strip(&v16, first, count);
+            let mut want = Vec::new();
+            for tri in ref_mesh[rows.start * row_floats..rows.end * row_floats].chunks_exact(6) {
+                let mut t = [
+                    (tri[0].to_bits(), tri[1].to_bits()),
+                    (tri[2].to_bits(), tri[3].to_bits()),
+                    (tri[4].to_bits(), tri[5].to_bits()),
+                ];
+                t.sort();
+                want.push(t);
+            }
+            assert_eq!(got.len(), rows.len() * FIELD_N * 2, "rows {rows:?}");
+            got.sort();
+            want.sort();
+            assert_eq!(got, want, "strip_grid_mesh(16, 16) rows {rows:?} mismatch field_mesh()");
+        }
+
+        for (verts, cols, total_rows, range) in [
+            (&v4x12, 4usize, 12usize, 0..12),
+            (&v4x12, 4, 12, 4..9),
+            (&v4x4, 4, 4, 0..4),
+        ] {
+            let stride = 2 * cols + 4;
+            let got = decode_strip(verts, range.start * stride + 1, range.len() * stride - 2);
+            assert_eq!(got.len(), range.len() * cols * 2);
+            let area: f32 = got
+                .iter()
+                .map(|tri| {
+                    let p = tri.map(|(x, y)| (f32::from_bits(x), f32::from_bits(y)));
+                    ((p[1].0 - p[0].0) * (p[2].1 - p[0].1) - (p[2].0 - p[0].0) * (p[1].1 - p[0].1)).abs() * 0.5
+                })
+                .sum();
+            assert!((area - range.len() as f32 / total_rows as f32).abs() < 1e-5, "area {area}");
+        }
+
+        for range in [0..12, 3..9] {
+            let got = decode_strip(&v1x12, range.start * 2, (range.len() + 1) * 2);
+            assert_eq!(got.len(), range.len() * 2);
+            let area: f32 = got
+                .iter()
+                .map(|tri| {
+                    let p = tri.map(|(x, y)| (f32::from_bits(x), f32::from_bits(y)));
+                    ((p[1].0 - p[0].0) * (p[2].1 - p[0].1) - (p[2].0 - p[0].0) * (p[1].1 - p[0].1)).abs() * 0.5
+                })
+                .sum();
+            assert!((area - range.len() as f32 / 12.0).abs() < 1e-5, "col area {area}");
+        }
+    }
+
+    #[test]
+    fn edge_scrim_cells_cut_vertex_count_by_over_ninety_percent_and_hold_precision() {
+        use scrim::{EdgeShade, GroundShade, SideShade};
+
+        let home = GroundShade::from_edge(EdgeShade::new(
+            SideShade::Box { horizontal: [850.0, 1650.0], vertical: [110.0, 405.0] },
+            None,
+            [(768.0, 0.0), (886.0, 0.25), (1012.0, 0.93)],
+            0.59,
+            0.10,
+        ));
+        let detail = GroundShade::from_edge(EdgeShade::new(
+            SideShade::ellipse([0.0, 1080.0], [2200.0, 960.0], 380.0),
+            None,
+            [(300.0, 0.0), (650.0, 0.66), (1080.0, 0.86)],
+            0.65,
+            0.10,
+        ));
+        let detail_mid = GroundShade::from_edge(EdgeShade::new(
+            SideShade::ellipse([0.0, 1080.0], [2200.0, 1090.0], 380.0),
+            Some(([20.0, 245.0], 0.45 * 1.35 * 0.5)),
+            [(410.0, 0.0), (640.0, 0.66), (1080.0, 0.86)],
+            0.65 * 0.5,
+            0.10,
+        ));
+
+        let v16 = strip_grid_mesh(FIELD_N, FIELD_N);
+        let v4x12 = strip_grid_mesh(4, 12);
+        let v4x4 = strip_grid_mesh(4, 4);
+        let v1x12 = strip_col_mesh(12);
+
+        let eval_mesh_worst = |shade: &GroundShade, cell: [f32; 4], mesh: &ScrimMesh| -> f32 {
+            let [cx, cy, cw, ch] = cell;
+            let (verts, first, count): (&[f32], usize, usize) = match mesh {
+                ScrimMesh::Quad => (&QUAD, 0, 4),
+                ScrimMesh::Col1x12(rows) => (&v1x12, rows.start * 2, (rows.len() + 1) * 2),
+                ScrimMesh::Grid4x12(rows) => {
+                    let stride = 2 * 4 + 4;
+                    (&v4x12, rows.start * stride + 1, rows.len() * stride - 2)
+                }
+                ScrimMesh::Grid4x4(rows) => {
+                    let stride = 2 * 4 + 4;
+                    (&v4x4, rows.start * stride + 1, rows.len() * stride - 2)
+                }
+                ScrimMesh::Grid16x16(rows) => {
+                    let stride = 2 * FIELD_N + 4;
+                    (&v16, rows.start * stride + 1, rows.len() * stride - 2)
+                }
+            };
+            let mut worst = 0.0f32;
+            for k in 0..count.saturating_sub(2) {
+                let pt = |idx: usize| [verts[(first + idx) * 2], verts[(first + idx) * 2 + 1]];
+                let (p0, p1, p2) = (pt(k), pt(k + 1), pt(k + 2));
+                let area2 = ((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1])).abs();
+                if area2 <= 1e-12 {
+                    continue;
+                }
+                let at_uv = |uv: [f32; 2]| shade.at(cx + uv[0] * cw, cy + uv[1] * ch);
+                let (f0, f1, f2) = (at_uv(p0), at_uv(p1), at_uv(p2));
+                for i in 0..=4 {
+                    for j in 0..=(4 - i) {
+                        let (a, b) = (i as f32 / 4.0, j as f32 / 4.0);
+                        let c = 1.0 - a - b;
+                        let u = a * p0[0] + b * p1[0] + c * p2[0];
+                        let v = a * p0[1] + b * p1[1] + c * p2[1];
+                        worst = worst.max((a * f0 + b * f1 + c * f2 - at_uv([u, v])).abs());
+                    }
+                }
+            }
+            worst
+        };
+
+        for (name, shade, cap) in [
+            ("home", home, 1_800usize),
+            ("detail", detail, 1_800usize),
+            ("detail_mid", detail_mid, 2_458usize),
+        ] {
+            let mut total_verts = 0usize;
+            let mut worst = 0.0f32;
+            for cj in 0..4 {
+                for ci in 0..4 {
+                    let cell = [ci as f32 * 480.0, cj as f32 * 270.0, 480.0, 270.0];
+                    match plan_scrim_layer_mesh(cell, None, &shade) {
+                        None => {
+                            for iy in 0..=16 {
+                                for ix in 0..=16 {
+                                    let px = cell[0] + cell[2] * ix as f32 / 16.0;
+                                    let py = cell[1] + cell[3] * iy as f32 / 16.0;
+                                    worst = worst.max(shade.at(px, py).abs());
+                                }
+                            }
+                        }
+                        Some(mesh) => {
+                            total_verts += mesh.vertex_count();
+                            worst = worst.max(eval_mesh_worst(&shade, cell, &mesh));
+                        }
+                    }
+                }
+            }
+            assert!(
+                total_verts < cap,
+                "{name}: expected < {cap} vertices across 16 cells, got {total_verts}"
+            );
+            assert!(
+                worst <= 0.020,
+                "{name}: worst deviation {worst:.5} ({:.2} codes) exceeds 0.020",
+                worst * 255.0
+            );
+        }
+
+        // Home's top-bar source pass must emit 0 vertices across all 16 cells.
+        let top_bar_cull = Some([28.0, 20.0, 1389.0, 84.0]);
+        let mut top_bar_verts = 0usize;
+        for cj in 0..4 {
+            for ci in 0..4 {
+                let cell = [ci as f32 * 480.0, cj as f32 * 270.0, 480.0, 270.0];
+                if let Some(mesh) = plan_scrim_layer_mesh(cell, top_bar_cull, &home) {
+                    top_bar_verts += mesh.vertex_count();
+                }
+            }
+        }
+        assert_eq!(top_bar_verts, 0, "Home top-bar source pass must emit 0 vertices");
+
+        let blocks = GroundShade::from_blocks(&[scrim::ShadeBlock::new([100.0, 100.0, 200.0, 80.0], 16.0, 80.0, 0.5)]);
+        assert_eq!(plan_ground_mesh(480.0, 270.0, &home, true), ScrimMesh::Grid4x12(0..12));
+        assert_eq!(plan_ground_mesh(480.0, 270.0, &home, false), ScrimMesh::Grid4x4(0..4));
+        assert_eq!(plan_ground_mesh(480.0, 270.0, &GroundShade::NONE, false), ScrimMesh::Grid16x16(0..FIELD_N));
+        assert_eq!(plan_ground_mesh(480.0, 270.0, &blocks, true), ScrimMesh::Grid16x16(0..FIELD_N));
+        assert_eq!(plan_ground_mesh(1920.0, 1080.0, &home, true), ScrimMesh::Grid16x16(0..FIELD_N));
+        assert_eq!(
+            clip_rows_to_cull([0.0, 0.0, 480.0, 270.0], 12, 0..12, Some([0.0, 50.0, 480.0, 60.0])),
+            Some(2..6)
+        );
+        assert_eq!(
+            clip_rows_to_cull([0.0, 270.0, 480.0, 270.0], 12, 0..12, Some([0.0, 0.0, 480.0, 100.0])),
+            None
+        );
     }
 
     /// **The shared output dither, graded across every program that carries it.**
@@ -10212,7 +11064,11 @@ mod tests {
         // measured to remove.
         for (name, vs) in [
             ("vs_ambient.vert", VS_AMBIENT_DITHERED),
+            ("vs_ambient.vert (edge)", VS_AMBIENT_EDGE),
+            ("vs_ambient.vert (blocks)", VS_AMBIENT_BLOCKS),
             ("vs_ambient.vert (art wash)", VS_ART_WASH),
+            ("vs_ambient.vert (art wash edge)", VS_ART_WASH_EDGE),
+            ("vs_ambient.vert (art wash blocks)", VS_ART_WASH_BLOCKS),
             ("vs_img.vert", VS_IMG_DITHERED),
             ("vs_src.vert", VS_SRC_DITHERED),
         ] {
@@ -10244,6 +11100,7 @@ mod tests {
             ("fs_field_panel.frag", FS_FIELD_PANEL),
             ("fs_glass.frag", FS_GLASS),
             ("fs_glass.frag (frost)", FS_GLASS_FROST),
+            ("fs_glass_settled.frag", FS_GLASS_SETTLED),
             ("fs_art_wash.frag", FS_ART_WASH),
         ] {
             let code = shader_code(src);
@@ -10306,24 +11163,139 @@ mod tests {
         assert!(fs.contains(", 1.0);"), "one opaque fragment: nothing below it is read");
     }
 
-    /// **Every program that carries the ground shade stops at its live blocks.** The three vertex
-    /// programs built with `PLX_SCRIM` (the wash, the art wash, the layer) declare the block array at
-    /// the size the Rust side uploads ([`scrim::VEC4S`]), take the live count as `u_scn`, and loop over
-    /// at most [`scrim::MAX_BLOCKS`] blocks, leaving at the count. The programs without it carry none
-    /// of it (the plain twin behind `draw_grad4`).
+    /// Evaluate `#define`, `#ifdef`, `#ifndef`, `#if defined(...)`, `#else`, `#endif` on `src` and
+    /// strip `//` comment lines, so tests can inspect the code a specific shader variant actually
+    /// compiles.
+    fn preprocessed_shader_code(src: &CStr) -> String {
+        let mut defines = std::collections::HashSet::<String>::new();
+        let mut stack: Vec<(bool, bool)> = Vec::new();
+        let mut out = String::new();
+        let is_active = |s: &[(bool, bool)]| s.iter().all(|&(a, _)| a);
+        let eval_if = |expr: &str, defs: &std::collections::HashSet<String>| {
+            expr.split("||").any(|term| {
+                let t = term.trim();
+                if let Some(rest) = t.strip_prefix("defined(").and_then(|r| r.strip_suffix(')')) {
+                    defs.contains(rest.trim())
+                } else {
+                    false
+                }
+            })
+        };
+        for line in src.to_str().unwrap().lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("#define ") {
+                if is_active(&stack) {
+                    if let Some(name) = rest.split_whitespace().next() {
+                        defines.insert(name.to_string());
+                    }
+                }
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("#ifdef ") {
+                let parent = is_active(&stack);
+                let cond = parent && defines.contains(rest.trim());
+                stack.push((cond, cond));
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("#ifndef ") {
+                let parent = is_active(&stack);
+                let cond = parent && !defines.contains(rest.trim());
+                stack.push((cond, cond));
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("#if ") {
+                let parent = is_active(&stack);
+                let cond = parent && eval_if(rest, &defines);
+                stack.push((cond, cond));
+                continue;
+            }
+            if trimmed == "#else" {
+                let parent = stack[..stack.len().saturating_sub(1)].iter().all(|&(a, _)| a);
+                if let Some((cur, taken)) = stack.last_mut() {
+                    let next = parent && !*taken;
+                    *cur = next;
+                    *taken |= next;
+                }
+                continue;
+            }
+            if trimmed == "#endif" {
+                stack.pop();
+                continue;
+            }
+            if is_active(&stack) {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// **Every program that carries the ground shade keeps edge and unrolled-block variants apart,
+    /// and plain washes carry no scrim at all.**
+    /// - `VS_AMBIENT_DITHERED`, `VS_ART_WASH`, and `VS_AMBIENT` carry neither `PLX_SCRIM_EDGE`,
+    ///   `PLX_SCRIM_BLOCKS`, nor `u_sc`.
+    /// - `VS_AMBIENT_EDGE`, `VS_ART_WASH_EDGE`, `VS_SCRIM_LAYER_EDGE` define `PLX_SCRIM_EDGE`,
+    ///   declare `uniform vec4 u_sc[5];`, and omit `shade_block` and `u_scn`.
+    /// - `VS_AMBIENT_BLOCKS`, `VS_ART_WASH_BLOCKS`, `VS_SCRIM_LAYER` define `PLX_SCRIM_BLOCKS`,
+    ///   declare `uniform vec4 u_sc[12];` and `u_scn`, unroll all 6 `shade_block(` calls with
+    ///   constant indices `0..=11`, and have no `for` loop.
     #[test]
     fn the_scrim_programs_stop_at_the_live_block_count() {
-        let blocks = scrim::MAX_BLOCKS;
-        for (name, src) in [("wash", VS_AMBIENT_DITHERED), ("art wash", VS_ART_WASH), ("layer", VS_SCRIM_LAYER)] {
-            let code = shader_code(src);
-            assert!(code.contains("#define PLX_SCRIM\n"), "{name}: built with the scrim");
-            assert!(code.contains(&format!("uniform vec4 u_sc[{}];", scrim::VEC4S)), "{name}: the array is the one uploaded");
-            assert!(code.contains("uniform float u_scn;"), "{name}: the live count");
-            assert!(code.contains(&format!("for (int i = 0; i < {blocks}; i++)")), "{name}: a constant bound, as GLSL ES 1.00 wants");
-            assert!(code.contains("if (float(i) >= u_scn) break;"), "{name}: leaves at the count");
-            assert!(code.contains("shade_block(2 * i, px)"), "{name}: two vectors a block");
+        for (name, src) in [
+            ("plain twin", VS_AMBIENT),
+            ("wash", VS_AMBIENT_DITHERED),
+            ("art wash", VS_ART_WASH),
+        ] {
+            let raw = shader_code(src);
+            assert!(!raw.contains("#define PLX_SCRIM_EDGE"), "{name}: no edge scrim");
+            assert!(!raw.contains("#define PLX_SCRIM_BLOCKS"), "{name}: no block scrim");
+            let pp = preprocessed_shader_code(src);
+            assert!(!pp.contains("PLX_SCRIM_EDGE"), "{name}: no PLX_SCRIM_EDGE");
+            assert!(!pp.contains("PLX_SCRIM_BLOCKS"), "{name}: no PLX_SCRIM_BLOCKS");
+            assert!(
+                !pp.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "u_sc"),
+                "{name}: no u_sc"
+            );
         }
-        assert!(!shader_code(VS_AMBIENT).contains("#define PLX_SCRIM"), "plain twin: no scrim");
+        for (name, src) in [
+            ("wash edge", VS_AMBIENT_EDGE),
+            ("art wash edge", VS_ART_WASH_EDGE),
+            ("layer edge", VS_SCRIM_LAYER_EDGE),
+        ] {
+            let raw = shader_code(src);
+            assert!(raw.contains("#define PLX_SCRIM_EDGE\n"), "{name}: built with PLX_SCRIM_EDGE");
+            let pp = preprocessed_shader_code(src);
+            assert!(
+                pp.contains(&format!("uniform vec4 u_sc[{}];", scrim::EDGE_VEC4S)),
+                "{name}: declares u_sc[{}]",
+                scrim::EDGE_VEC4S
+            );
+            assert!(!pp.contains("shade_block"), "{name}: no shade_block");
+            assert!(!pp.contains("u_scn"), "{name}: no u_scn");
+        }
+        for (name, src) in [
+            ("wash blocks", VS_AMBIENT_BLOCKS),
+            ("art wash blocks", VS_ART_WASH_BLOCKS),
+            ("layer", VS_SCRIM_LAYER),
+        ] {
+            let raw = shader_code(src);
+            assert!(raw.contains("#define PLX_SCRIM_BLOCKS\n"), "{name}: built with PLX_SCRIM_BLOCKS");
+            let pp = preprocessed_shader_code(src);
+            assert!(
+                pp.contains(&format!("uniform vec4 u_sc[{}];", scrim::VEC4S)),
+                "{name}: declares u_sc[{}]",
+                scrim::VEC4S
+            );
+            assert!(pp.contains("uniform float u_scn;"), "{name}: declares u_scn");
+            assert!(!pp.contains("for ("), "{name}: no dynamic loop");
+            for i in 0..scrim::MAX_BLOCKS {
+                let needle = format!("shade_block(u_sc[{}], u_sc[{}], px)", 2 * i, 2 * i + 1);
+                assert!(pp.contains(&needle), "{name}: unrolls block {i} ({needle})");
+            }
+        }
     }
 
     /// **The card composite's box test is an exact subset of its SDF early-out.** `fs_img.frag`
@@ -11028,7 +12000,7 @@ mod tests {
         };
         let draw = body("fn draw_tex_core_in(");
         let (gate, whole, interior) = (
-            draw.find("gate(class, qx, qy, qw, qh)").expect("the ledger's gate"),
+            draw.find("gate(class, bounds[0], bounds[1], bounds[2], bounds[3])").expect("the ledger's gate"),
             draw.find("plain_texture_program(plain, image.is_some(), radius)").expect("the whole-draw choice"),
             draw.find("interior_plain_program(plain_unmasked, image.is_some())").expect("the interior piece's choice"),
         );
@@ -11367,7 +12339,7 @@ mod tests {
     /// The tap geometry, against an independent statement of it: a texel is `dims / region` per
     /// authored px, counted from the region's origin, and from its bottom edge when the image is
     /// stored bottom-up. Both parities, at the two widths the bar takes (679 px at Home's narrower
-    /// tab sets, 1404 px at the widest, `widgets::TAB_VIEW_MAX` plus the track's inset).
+    /// tab sets, 1360 px at the widest, `widgets::TAB_VIEW_MAX` plus the track's inset).
     #[test]
     fn the_taps_land_in_the_band_image_at_its_own_scale() {
         for (x, w) in [(620.5f32, 679.0f32), (188.0, 1544.0)] {
@@ -12506,7 +13478,7 @@ mod tests {
         assert!(prod.contains("log(\"glass frost prog unavailable"), "a refusal logs one line");
         assert!(prod.contains("let u = GlassUniforms::of(program);"), "the variant looks its own locations up");
         assert!(
-            body("pub fn draw_glass_frozen(").contains("glass_program(frost.tex != 0 && frost.rect[2] > 0.0 && frost.rect[3] > 0.0)"),
+            body("pub fn draw_glass_frozen(").contains("let want_frost = frost.tex != 0 && frost.rect[2] > 0.0 && frost.rect[3] > 0.0;"),
             "a frozen glass asks for the variant only when it has a frost"
         );
         assert!(body("pub fn draw_blur_backdrop(").contains("glass_program(false)"), "the live glass never does");
@@ -12514,6 +13486,44 @@ mod tests {
         assert!(prod.contains("!self.off && !self.fbo_off && !self.frost_off && glass_frost_linked()"), "no variant, no frost owed");
         assert!(prod.contains("|| !blur_lazy_init() || !glass_frost_linked()"), "and none built");
         assert!(!prod.contains("static mut GL_"), "the glass's locations are GlassUniforms, not a static per uniform");
+    }
+
+    #[test]
+    fn the_settled_frost_glass_carries_no_morph_deep_wash_clear_or_spec() {
+        let code = shader_code(FS_GLASS_SETTLED);
+        for forbidden in [
+            "u_boff",
+            "u_mrg",
+            "u_mrg_rk",
+            "u_mrg_tint",
+            "u_deep",
+            "u_wash_on",
+            "u_clear",
+            "u_spec",
+            "pow(",
+        ] {
+            assert!(
+                !code.contains(forbidden),
+                "fs_glass_settled.frag must omit `{forbidden}` to avoid Midgard register spilling"
+            );
+        }
+        assert!(code.contains("plx_dither("), "settled frost keeps the shared output dither");
+    }
+
+    #[test]
+    fn the_focus_interior_program_matches_the_focus_shaders_gloss_exit() {
+        let gloss = shader_code(FS_TEX_GLOSS);
+        let focus = preprocess(FS_IMG.to_str().unwrap(), &["PLX_FOCUS"]);
+        const GLOSS_EXPR: &str =
+            "tex = mix(tex, vec3(1.0), clamp(1.0 - v_gloss / 0.34, 0.0, 1.0) * 0.14 * u_focus.x);";
+        assert!(focus.contains(GLOSS_EXPR), "fs_img.frag PLX_FOCUS gloss expression moved");
+        assert!(gloss.contains(GLOSS_EXPR), "fs_tex_gloss.frag must match PLX_FOCUS's gloss expression");
+        for forbidden in ["u_card", "u_rimw", "u_rimcol", "u_shinv", "u_shcol", "sdBox", "length("] {
+            assert!(
+                !gloss.contains(forbidden),
+                "fs_tex_gloss.frag must not carry `{forbidden}`"
+            );
+        }
     }
 
     /// Under a live rounded clip a flat or ramp rect is the rect program's SDF fill (its flat fast
@@ -13679,7 +14689,22 @@ mod fault_tests {
             .expect("the end of blur_lazy_init")
             .0;
         assert!(!body.contains(concat!("link_", "program(")), "a required program linked from the frame");
-        assert_eq!(body.matches(concat!("link_optional_", "program(")).count(), 3,
-            "the blur, the glass and the frost programs are all optional");
+        assert_eq!(body.matches(concat!("link_optional_", "program(")).count(), 4,
+            "the blur, the glass, the frost and the settled-frost programs are all optional");
+    }
+
+    #[test]
+    fn rotated_bounds_keeps_tilted_card_corners_visible_to_culling() {
+        // Card sits just to the left of x = 200 (unrotated right edge = 195), tilted 45°.
+        // Its rotated half-width is (100 + 200) * sqrt(2)/2 / 2 ≈ 106.07, so its right edge
+        // reaches ~251 and overlaps a region starting at x = 200.
+        let [rx, ry, rw, rh] = rotated_bounds(95.0, 100.0, 100.0, 200.0, std::f32::consts::FRAC_PI_4);
+        assert!(rx < 95.0, "rotated left edge expands past unrotated left edge");
+        assert!(rx + rw > 200.0, "rotated right corner crosses into x >= 200");
+        assert!(ry < 100.0 && ry + rh > 300.0, "rotated vertical bounds expand too");
+
+        // Zero rotation preserves the original rectangle exactly.
+        let zero = rotated_bounds(10.0, 20.0, 100.0, 200.0, 0.0);
+        assert_eq!(zero, [10.0, 20.0, 100.0, 200.0]);
     }
 }

@@ -14,8 +14,8 @@
 //!   consumes Tick and FocusMoved and reports Activate / Hold / Want; a screen that skips the call
 //!   gets no motion at all, which is visible, not subtle. It never says "handled": a screen still
 //!   observes `FocusMoved` itself for whatever else it keeps.
-//!   Three screens are exceptions to "reports Activate / Hold / Want": Home feeds `Tick` and
-//!   `FocusMoved` only and keeps its own press paths, because a Continue Watching press is
+//!   Three screens are exceptions to "reports Activate / Hold / Want": Home feeds `Tick`,
+//!   `FocusMoved` and key `Input` only and keeps its own press paths, because a Continue Watching press is
 //!   account-affecting; Library and Detail do feed every event but discard the returned
 //!   [`CardEvent`] and keep their own `Activate` / `PressCommit` / `PressHold` handling (Library's
 //!   item menu and review flow, Detail's section-aware activation). The `cards::Stack` pages
@@ -67,7 +67,8 @@
 //!   holds it, `card_row::line_reveal_for`), so it never stands at full strength under a tile that
 //!   has not lifted. An owner seating its page's ARRIVAL later (a
 //!   listing that answered after the dissolve lands its first poster) says so with
-//!   [`Grid::arrive`], and that one `FocusMoved` grows from rest like a deliberate move, band and all.
+//!   [`Grid::arrive`], and that one `FocusMoved` grows from rest like a deliberate move, band and all
+//!   ([`Shelf::arrive`] is the shelf's).
 //! - **One frame convention.** A [`SectionFrame`]'s `y` is screen space; the painter handed to
 //!   `draw` may carry any translate (see [`SectionFrame`]). It also says how far the heading under
 //!   the shelf is drawn above its place (`below_rise`), which a caption line stops short of.
@@ -583,7 +584,9 @@ impl Retry {
     }
 
     pub fn reset(&mut self) {
-        *self = Self::new();
+        self.at = 0;
+        self.n = 0;
+        self.fresh = false;
     }
 }
 
@@ -613,9 +616,24 @@ pub(crate) fn press_scale<H: Host>(pop: f32, i: usize, pressed: Option<usize>, c
 pub(crate) fn pop_progress<H: Host, S: CardSource<H>>(
     s: f32, i: usize, entry: EntryId, src: &S, cx: &Cx<'_, H>, focus_scale: f32,
 ) -> f32 {
+    pop_progress_with_pressed(s, i, pressed_index(cx, entry, src), cx, focus_scale)
+}
+
+pub(crate) fn pop_progress_with_pressed<H: Host>(
+    s: f32, i: usize, pressed: Option<usize>, cx: &Cx<'_, H>, focus_scale: f32,
+) -> f32 {
     let dip = cx.press.dip();
-    let popped = if dip > 0.0 && pressed_index(cx, entry, src) == Some(i) { s / dip } else { s };
+    let popped = if dip > 0.0 && pressed == Some(i) { s / dip } else { s };
     crate::widgets::pop_factor(popped, focus_scale)
+}
+
+/// Whether a shelf heading at `y` (painter space) should be measured and drawn in this pass.
+/// Always `true` when recording or discovering backdrop consumers; otherwise culls against
+/// `CULL_RECT` with generous vertical slack for badges and focus pills.
+pub fn heading_visible(p: Painter, y: f32) -> bool {
+    p.is_recording()
+        || crate::frame::backdrop::discovering()
+        || !plx_gfx::gfx::culled(0.0, y + p.dy() - 24.0, crate::consts::SCR_W, 96.0)
 }
 
 /// `r` (screen space) in painter `p`'s space: the painter's own translate undone, so a rect drawn

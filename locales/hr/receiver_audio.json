@@ -1,8 +1,0 @@
-{
-  "settings.playback.receiver_audio": "Prosljeđivanje zvuka na prijamnik",
-  "settings.playback.receiver_audio.copy": "Samo za kompatibilne prijamnike. DTS jezgra koristi ARC ili optički izlaz. HBR zahtijeva eARC i vanjski modul earc_route na webOS-u 6. Zaustavite reprodukciju prije promjene izlaza.",
-  "settings.playback.receiver_audio.off": "Isključeno",
-  "settings.playback.receiver_audio.core": "DTS 5.1 jezgra",
-  "settings.playback.receiver_audio.hbr": "HBR preko eARC-a",
-  "settings.playback.receiver_audio.both": "DTS jezgra i HBR"
-}

@@ -69,7 +69,7 @@ pub mod ff_test_support {
         observe_hls_deadline, open_input_failure_note,
         open_plain_progressive, packet_has_adts, park_read_fails_closed,
         read_cb, seek_cb, unproductive_exit_failed, AvioState, BlockingDeadline, BlockingDeadlineOwner, BlockingWake,
-        HealBudget, HlsAu, HlsCursor, HlsExit, HlsNet, HlsSegmentOutput,
+        HealBudget, HlsAu, HlsCursor, HlsExit, HlsNet, HlsSegmentOutput, LiveStartSkipBudget,
         MediaOpenFail, ReserveDeadlineState, SegmentTransfer,
         Src, StallAction, StallGuard, TransportWatchdog, VideoFraming,
         AUDIO_AHEAD_HEADROOM, AVSEEK_SIZE, BODY_HEAL_ATTEMPTS,
@@ -90,8 +90,6 @@ pub mod sink_fence;
 pub mod playurl;
 pub mod readout;
 pub mod pcm_lead;
-mod receiver;
-mod receiver_carrier;
 pub mod side_reader;
 pub mod shared;
 pub mod vp9_hdr;

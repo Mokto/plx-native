@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Which install a package is for — a transform from the tracked descriptors to a flavour's.
 
-Three builds of this app live on one television: `stable` is what users install
-(`com.beb.plxnative` — the id in every release, every manifest and the webosbrew channel listing),
-`debug` is the day-to-day developer build beside it (`com.beb.plxnative.debug`), with its own
-launcher tile, its own sign-in and its own `/tmp` root, and `nightly` (`com.beb.plxnative.nightly`)
-is a third install beside both — always a `RELEASE=1` build (no dev triggers, ever), with its own
-tile ("PlxNative Nightly"), its own sign-in and its own `/tmp` root, that additionally carries a
-PACKAGE version ahead of the tracked one (see `appinfo_for`'s nightly arm) and a dated REPORTED
-version (`rust-modules/build.rs::emit_version`'s `PLX_CHANNEL=nightly` arm). The Makefile's FLAVOR
-block is the account of why; this file is the part that has to be identical in three places at
-once.
+Three `com.beb.plxnative*` builds of this app live on one television (`ci/install-identities.json`),
+alongside an independent 4th `STORE=1` Official Store install identity (`tv.plyn.webos`, merged
+at Store build time from `store/install-identity.json` via `PLX_EXTRA_INSTALL_IDENTITIES`): `stable`
+is what free Homebrew/DevMode users install (`com.beb.plxnative` — the id in every OSS release, every
+manifest and the webosbrew channel listing), `debug` is the day-to-day developer build beside it
+(`com.beb.plxnative.debug`), with its own launcher tile, its own sign-in and its own `/tmp` root, and
+`nightly` (`com.beb.plxnative.nightly`) is a third install beside both — always a `RELEASE=1` build
+(no dev triggers, ever), with its own tile ("Plyn Nightly"), its own sign-in and its own `/tmp` root,
+that additionally carries a PACKAGE version ahead of the tracked one (see `appinfo_for`'s nightly
+arm) and a dated REPORTED version (`rust-modules/build.rs::emit_version`'s `PLX_CHANNEL=nightly`
+arm). The Makefile's FLAVOR block is the account of why; this file covers the three Homebrew/DevMode
+flavours (`len(FLAVORS) == 3`) and has to stay identical across the tracked places.
 
 **PATCH, DO NOT DUPLICATE.** `pkg/appinfo.json` has 15 fields and exactly TWO of them may differ
 between flavours — `id` and `title` — except for `nightly`, which also moves `version` (to
@@ -101,10 +103,10 @@ def appinfo_for(flavor: str, nightly_date: "str | None" = None) -> dict:
     if flavor == "stable":
         return a
     a["id"] = app_id(flavor)
-    # The launcher shows this under the tile. Two tiles reading `PlxNative` would be a coin flip
+    # The launcher shows this under the tile. Two tiles reading `Plyn` would be a coin flip
     # every time, and the badged icon only helps someone who is looking at the artwork rather than
     # at a list — `dev/listApps` and SAM's own dialogs show the title, not the icon. Nightly's own
-    # title is a product decision ("PlxNative Nightly", capitalised) rather than the bare lowercase
+    # title is a product decision ("Plyn Nightly", capitalised) rather than the bare lowercase
     # suffix debug uses, so it is spelled out rather than titlecased generically.
     suffix = "Nightly" if flavor == "nightly" else flavor
     a["title"] = f"{a['title']} {suffix}"

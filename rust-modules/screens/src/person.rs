@@ -1388,6 +1388,7 @@ impl<H: ContentLike + PersonLike> Screen<H> for PersonScreen {
         self.stack.view(&self.page).redraw_focused(f, focus);
     }
     fn glides(&self) -> bool { true }
+    fn held_step_ms(&self) -> Option<u32> { Some(crate::registry::CARD_REPEAT_MS) }
     fn name(&self) -> &'static str {
         // Filmography deliberately returns the same word: the manifest records that opaque modal
         // as the Person route with a separate `filmography=1` state bit.
@@ -1684,8 +1685,7 @@ mod tests {
         // run, so the old `assert!(!path.exists(), "needs an isolated runtime root")` was only as
         // true as the other processes on the machine were quiet.
         let (mut store, mut s) = plx_base::devtrig::with_private_triggers(|| {
-            let path = plx_base::devtrig::path("personbio");
-            std::fs::write(&path, "A populated biography whose words must pass through the recorded measurement capability. ".repeat(60)).unwrap();
+            plx_base::devtrig::write_test_file("personbio", "A populated biography whose words must pass through the recorded measurement capability. ".repeat(60));
             let (mut store, s) = seed(3, 2);
             store.install_credits_for_test(&[("Actor", 9)]);
             (store, s)

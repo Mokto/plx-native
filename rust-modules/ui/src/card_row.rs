@@ -61,6 +61,7 @@ pub struct RowStyle {
     /// **A seat grows from rest**: a focused card the shelf is handed without a deliberate move (a restore, a reconcile,
     /// the seat an opening page makes) is adopted at full pop for every row but a strip that OPENS with its seat
     /// ([`with_growing_seat`](Self::with_growing_seat)), which pops it in from 1.0 like a deliberate move does.
+    /// A seat made while the shelf sleeps ([`Shelf::dormant`](crate::cards::Shelf::dormant)) grows from rest on every row.
     pub seat_grows: bool,
     /// **A label block that hangs `Some(d)` px under the card's UNSCALED bottom edge and is whole from
     /// the first frame**, `None` for every row but the HUD's chapter strip (`docs/hud-plugins.md` D11):
@@ -995,19 +996,18 @@ pub fn draw_heading(
     measure: &dyn plx_machine::machine::Measure,
 ) {
     bounded_heading_flow(title, "", source, max_w, measure, |s, dx, sz, bold, ink| {
-        // the CString must outlive the draw call, not the closure (`ui/CLAUDE.md`'s first gotcha)
-        match std::ffi::CString::new(s) {
-            Ok(cs) => p.text(
-                cs.as_ptr(),
+        crate::with_cstr(s, |cs| {
+            p.text(
+                cs,
                 x + dx,
                 plx_gfx::text::baseline_y(sz, bold, theme::size::HEADLINE, 1, y),
                 sz,
                 ink,
                 0,
                 bold,
-            ),
-            Err(_) => 0.0,
-        }
+            )
+        })
+        .unwrap_or(0.0)
     });
 }
 
@@ -2456,6 +2456,28 @@ mod tests {
         let offscreen = super::Rect::new(100.0, -500.0, 400.0, 220.0);
         assert!(!super::paint_visible(super::Painter::root(), offscreen, 1.0, true));
         assert!(super::paint_visible(super::Painter::recording(), offscreen, 1.0, true));
+    }
+
+    #[test]
+    fn paint_visible_with_label_h_respects_cull_rect_except_when_recording_or_discovering() {
+        use crate::frame::backdrop::{self, Sources};
+        use std::{cell::RefCell, rc::Rc};
+        let _guard = plx_base::testlock::serial();
+        let card = super::Rect::new(100.0, 200.0, 250.0, 375.0);
+        // A cull rect strictly below the card and its label band (200 + 375 + 92 = 667).
+        plx_gfx::gfx::with_cull_rect(Some([0.0, 800.0, 1920.0, 200.0]), || {
+            assert!(!super::paint_visible_with_label_h(super::Painter::root(), card, 1.0, super::UNDER_LABEL_H));
+            assert!(super::paint_visible_with_label_h(super::Painter::recording(), card, 1.0, super::UNDER_LABEL_H));
+            let sources = Rc::new(RefCell::new(Sources::default()));
+            sources.borrow_mut().begin(vec![]);
+            let _walk = backdrop::discover(sources);
+            assert!(super::paint_visible_with_label_h(super::Painter::root(), card, 1.0, super::UNDER_LABEL_H));
+        });
+        // A cull rect overlapping only the focused label band keeps the card visible.
+        plx_gfx::gfx::with_cull_rect(Some([0.0, 645.0, 1920.0, 100.0]), || {
+            assert!(!super::paint_visible_with_label_h(super::Painter::root(), card, 1.0, 0.0));
+            assert!(super::paint_visible_with_label_h(super::Painter::root(), card, 1.0, super::UNDER_LABEL_H));
+        });
     }
 
     #[test]

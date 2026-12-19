@@ -201,8 +201,13 @@ the pinned Sentry Native cross-build), and `sshpass` (Homebrew; deploy/run use y
   the lab-diagnostics type-check and the ci/ self-tests that drive cargo) and `check-python` (every
   Python/shell/C gate, including `tests/test_harness.py`; it never invokes cargo and modifies no
   source or build input; only Python bytecode caches may appear). Each branch's output is held and printed whole in that order, so the log
-  never interleaves; a failing branch is printed first and stops the other. `make check-cargo` and
-  `make check-python` run one half alone. `check-cargo` is itself the serial union of
+  never interleaves; a failing branch is printed first and stops the other. While running, a 2-minute
+  heartbeat prints each active branch/step with the last non-empty line of its log (read with
+  `os.pread`), and `--timeout` bounds both modes (`PLX_CHECK_BRANCH_TIMEOUT` default 9300 s in
+  branch mode, `PLX_CHECK_STEP_TIMEOUT` default 2100 s in `--steps` mode; `0` disables; exit 124
+  with partial output). `make check-cargo` and
+  `make check-python` run one half alone (`ci/*.py` gates require Python 3.11+ for `tomllib`, so on
+  macOS ensure Homebrew Python is ahead of `/usr/bin/python3` in `PATH`). `check-cargo` is itself the serial union of
   `check-cargo-lint` (clippy + the lab-diagnostics type-check), `check-cargo-unit-default` and
   `check-cargo-unit-hostsim`. `check-python` is likewise two branches run side by side,
   `check-python-harness` (`tests/test_harness.py` alone, ~65-85 s) and `check-python-rest` (every
@@ -256,7 +261,10 @@ the pinned Sentry Native cross-build), and `sshpass` (Homebrew; deploy/run use y
   including its literal `test result:` line.
   It keeps the gate honest: every binary runs even after a failure (exit 101 if any failed), a
   package that produced no test executable, or a build that reported none, is an error, and a
-  failed build returns cargo's status. The opt-in `--require-match` (only `test-hostsim` passes it)
+  failed build returns cargo's status. Each binary is drained non-blockingly so libtest slow-test
+  warnings surface immediately to stderr, bounded by `PLX_TEST_TIMEOUT` / `--timeout` (default
+  1200 s; `0` disables; process group killed on timeout), and guarded by a 5 s post-exit pipe
+  grace if a `setsid` descendant holds stdout open. The opt-in `--require-match` (only `test-hostsim` passes it)
   also fails a run whose filter ran no test in any binary, because libtest prints `0 passed ...
   filtered out` and exits 0 for a mistyped name. `ci/test_cargo_test_parallel.py` pins those. CI is
   unchanged: its unit jobs call the same make targets. Measured the same day on the 10-core Mac
@@ -438,11 +446,12 @@ the pinned Sentry Native cross-build), and `sshpass` (Homebrew; deploy/run use y
     `[dev-dependencies]` entry switches on. A fourth, the line count of `rust-modules/src` and every
     layer crate's `src`, only warns. Each entry records the value it was set
     from, the date and its declared headroom. **To raise a budget deliberately, edit
-    the json in the same PR, update `measured`/`measured_on`, and justify the growth in the PR body**;
+    the json in the same PR, update `measured`/`measured_on`, and justify the growth in the PR body**
+    (raise per PR only to CI-measured + ~4–8 KB headroom; don't squeeze unrelated code);
     the failing message says the same. Run it locally with
     `python3 ci/check-build-budgets.py --graph --src rust-modules/src` plus one `--src` per layer crate,
     as `ci.yml` spells it (add `--binary <path>` to grade a stripped binary); `ci/test_build_budgets.py` covers pass, fail, warn and the json schema.
-  - *Live chart.* https://plxnative.com/ci/ (`site/ci/index.html`, noindex, not linked from the
+  - *Live chart.* https://plyn.tv/ci/ (`site/ci/index.html`, noindex, not linked from the
     landing page) is the working instrument for what a developer waits on: a "now" block (each
     metric's 7-day median, its change against the previous 7 days and 30 days ago: worse ones first,
     then the waits, the local loop and the longest jobs; a job under a minute, a part of a whole and a
@@ -552,7 +561,7 @@ the pinned Sentry Native cross-build), and `sshpass` (Homebrew; deploy/run use y
   changed. The benchmark now restores the file's original mtime, so only the first build of a run is
   an untimed warm-up. One record per day is appended to `build-history.json` on the `ci-metrics`
   branch (the same branch as `ci-history.json`, pushed with a retry because `ci-metrics.yml` writes it
-  too) and summarised into `ci-summary.json` beside it; the page at plxnative.com/ci/ reads those
+  too) and summarised into `ci-summary.json` beside it; the page at plyn.tv/ci/ reads those
   files. The numbers are for the trend of one runner type (3 vCPUs of a shared Apple M1 virtual
   machine; the record names it and the page prints that next to the charts), not the absolute time on
   a dev Mac. **Failures are loud and cost only their own rows.** A build that failed, or a leg that
@@ -872,7 +881,7 @@ the pinned Sentry Native cross-build), and `sshpass` (Homebrew; deploy/run use y
   headers by hand. Neither bug is visible from the other's side: `webosbrew-ipk-verify` reads a
   GNU-named archive fine, and the TV never gets far enough to miss a descriptor. `check-package.py`
   now asserts both. Full account: `docs/distribution.md` §9.
-- `make macapp` / `make macapp-zip` — **`pkg/PlxNative.app`: the app as a self-contained macOS
+- `make macapp` / `make macapp-zip` — **`pkg/Plyn.app`: the app as a self-contained macOS
   application**, for sending to somebody who has none of this installed. Same `sim` core the
   simulator runs, built `--release --no-default-features` (so no dev counter, no `/tmp` trigger
   surface, no FIFO, no capture listener), with every non-system dylib copied in and rewritten to
@@ -882,14 +891,18 @@ the pinned Sentry Native cross-build), and `sshpass` (Homebrew; deploy/run use y
   the recipe (its module doc names the three ways a Mac bundle silently ships broken);
   `docs/macos-app.md` is the design note, and `docs/macos-app-readme.md` is what ships beside the
   zip for the recipient.
-- **`FLAVOR`** selects **WHICH INSTALL** every TV-facing target talks to. Three builds live on one
-  television: `stable` (`com.beb.plxnative` — the app users install, the id in every release,
-  manifest and channel listing), `debug` (`com.beb.plxnative.debug` — the day-to-day developer
-  build beside it, with its own launcher tile, its own sign-in and its own runtime root), and
-  `nightly` (`com.beb.plxnative.nightly` — a third install beside both, tile "PlxNative Nightly",
-  own sign-in, own runtime root, but ALWAYS a `RELEASE=1` build — `release-guard` refuses one
-  without it, with no `ALLOW_DEV_ON_STABLE`-shaped hatch, because nightly ships no dev-trigger
-  surface ever).
+- **`FLAVOR`** selects **WHICH INSTALL** every TV-facing target talks to. Three `com.beb.plxnative*`
+  flavour builds live on one television alongside a fourth independent `STORE=1` Official Store
+  identity (`tv.plyn.webos`, configured via `store/install-identity.json` and
+  `PLX_EXTRA_INSTALL_IDENTITIES`): `stable` (`com.beb.plxnative` — the free Homebrew/DevMode app
+  users install, the id in every OSS release, manifest and channel listing), `debug`
+  (`com.beb.plxnative.debug` — the day-to-day developer build beside it, with its own launcher tile,
+  its own sign-in and its own runtime root), and `nightly` (`com.beb.plxnative.nightly` — a third
+  install beside both, tile "Plyn Nightly", own sign-in, own runtime root, but ALWAYS a `RELEASE=1`
+  build — `release-guard` refuses one without it, with no `ALLOW_DEV_ON_STABLE`-shaped hatch,
+  because nightly ships no dev-trigger surface ever). `STORE=1` (`tv.plyn.webos`, `RELEASE=1` +
+  `PLAYBACK_BACKENDS=feed` only, `/tmp/tv.plyn.webos`, port `8913`) sits independently outside
+  `ci/install-identities.json`'s three Homebrew flavours.
   **`FLAVOR ?= debug` in the tracked Makefile, and `stable`/`nightly` have to be TYPED.** That
   asymmetry is the safety argument, not a preference: every command in this repo's muscle memory is
   spelled `make deploy` / `make run` / `./tests/run.py` with no flavour, and each one used to
@@ -972,7 +985,7 @@ the pinned Sentry Native cross-build), and `sshpass` (Homebrew; deploy/run use y
   else's checkout. It type-checks the bare `--no-default-features` set, which drops `play-uri` and `play-feed` too (a build with
   no playback backend), so it does not replace `make check-nodef`, which passes the Makefile's `RUST_BACKEND_FEATURES`. It type-checks after
   every edit to a `rust-modules/src/**.rs` or any crate `src/` directory in the hook's `layer_srcs` (the layer crates and `platform-webos`, which it checks with `-p plx_platform_webos` beside the application; `platform-desktop` and `platform-tizen` are absent on purpose, their libraries are empty without `sim` and `tizen`; it does not watch `playback-contract`, `media-codecs`,
-  `play-feed` or `play-uri`, for which `make check-nodef` is the only gate that compiles them in the shipping set, nor `owp`, which the application does not link yet); it costs well under a second warm, because cargo keys
+  `play-feed` or `play-uri`, for which `make check-nodef` is the only gate that compiles them in the shipping set); it costs well under a second warm, because cargo keys
   fingerprints by feature set and the two configurations coexist in one `target/`. The hazard it
   guards is hand-written `#[cfg(feature = "devtriggers")]` PAIRS, where a spliced-in function
   swallows a neighbour's attribute — `devtrig::latched_flag!` exists to avoid most of them.
@@ -1211,15 +1224,15 @@ has the producers).** The client draws subtitles itself; the TV's subtitle engin
 buffer-feed. Every TEXT subtitle renders through the one bundled libass renderer (`player::ass`: a
 primary worker, plus up to two helpers while a moving cue is pipelined, each with its own libass instance),
 whether it is authored ASS/SSA, an embedded SubRip/WebVTT/mov_text/SAMI track or a sidecar `.srt`/`.vtt`:
-a text track gets a header `text_ass::header` synthesizes from the viewer's size, position and colour picks, and
+a text track gets a header `text_ass::header` synthesizes from the viewer's Subtitle style picks (`text_style::TextStyle`), and
 its cues become ASS events (`text_ass::convert`, `ass_source::push_text`). Such a source has
 `Origin::Text`: it renders into the full logical screen, the screen lifts its bottom-anchored regions
-clear of the transport, and a change of the size, position or colour pick restyles it (a change among white and the grays does not: a gray is a draw-time tint). An authored ASS source is
+clear of the transport, and a change of any of those picks restyles it (`TextStyle::generation`; a change among white and the grays does not: a gray is a draw-time tint). An authored ASS source is
 never moved. The old caption path is gone (`CaptionPlan`, `draw_subtitles`, the `SHARED.sub_cues`
 store, `active_subtitle*`): do not look for a second text renderer. Image subtitles
 (PGS/VobSub) keep their bitmap path. The one text the sidecar still draws itself is its failure notice
 (`sidecar::notice()`), drawn by the player screen with `appkit::player_hud::draw_subtitle_message`.
-Fonts are bundled Inter plus per-script Noto Bold faces; because libass runs with no font provider, a
+Fonts are bundled Inter plus per-script Noto Bold faces (and the viewer's Subtitle style font pick, `ass/fonts.rs`); because libass runs with no font provider, a
 missing or unloadable libass removes every text subtitle and the screen draws the libass fault message
 (`ass::Fault::message`, via `AssSubtitles::error`) instead; the sidecar's own failure notice
 (`sidecar::notice()`) is only for a sidecar that fetched or converted to nothing.
@@ -1450,7 +1463,7 @@ every thin back-edge with `file:line` (the work list for breaking it up); `--dot
   sha256 per platform, and what the app writes, reads and reaches on your television.
 - `site/` — the landing page (`index.html`/`styles.css`/`site.js`/`CNAME`); `.github/workflows/
   pages.yml` stages its screenshots, logo and fonts from their existing README/app locations
-  rather than copying them into `site/`. The close-up stills `site/media/closeup-*.jpg` and the
+  rather than copying them into `site/`. The published stable-release update feed at `plyn.tv/releases/latest.json` is generated alongside `nightly/latest.json` by `ci/release_latest.py` (see `docs/update-check.md`). The close-up stills `site/media/closeup-*.jpg` and the
   link-preview card `site/media/og-card.jpg` are `make screenshots` outputs (the page shows `closeup-glass` and `closeup-tiles` in its Features look panels; phones crop the wide `closeup-glass` rather than use `closeup-glass-narrow`; `closeup-player` and the narrow glass cut are no longer referenced, though still rendered and staged; the page's four app screenshots are `docs/screenshots/{home,library,search,player}.jpg`, staged by `pages.yml`) (`ui-sim` skill,
   "Documentation screenshots"): the card is `site/og/card.html` (not deployed) rendered around
   the home figure by `tools/render-og-card.sh`; re-render after editing the card. Their WebP and
@@ -1486,7 +1499,9 @@ every thin back-edge with `file:line` (the work list for breaking it up); `--dot
 - `tools/netcond.py` — **network-conditioning TCP proxy** (host-side), for the failures a healthy LAN
   cannot produce. Sits between the TV and the PMS (`--listen 32499 --target 127.0.0.1:32400
   --allow-client <TV_IP>`; the PMS runs on the dev Mac) and makes the server misbehave on demand
-  via `/tmp/netcond.mode`. A non-loopback listener refuses to start without an allowlisted client:
+  via the private control file printed as `control=` at startup. For a fixed path, pass
+  `--control` with a new filename in a private directory you own. A non-loopback listener
+  refuses to start without an allowlisted client:
   PMS request URLs carry credentials, so a LAN-wide forwarding proxy may never be open by default.
   Modes:
   `pass` / `stall` (accept, hold open, answer nothing — the case that turns a join into a parked
@@ -1836,7 +1851,7 @@ every thin back-edge with `file:line` (the work list for breaking it up); `--dot
   `SDL_GetTicks`** timestamps (and the SAM `exit_status`), not pmlog time.
 - **Storage diagnostics:** every flavour publishes `plxnative-diag.log` in its runtime root.
   This is a schema-versioned, at-most-16-KiB snapshot, atomically replaced at mode **0640**;
-  events, crash and stderr are **0640** too (owner rw, the app's group r, never world-readable —
+  events, crash and stderr are created at **0640** too (owner rw, the app's group r, never world-readable; existing files are never widened on reopen —
   `src/main.c`'s `open_fd_log` and `eventlog::open_log_append`; they were 0600 until 2026-10-04, and
   a Developer Mode user on an unrooted set could not fetch them with webOS Dev Manager at that
   mode; `docs/distribution.md` §4 and §6.9 hold the reasoning and the residual risk). It contains build/uid/gid identity, supplementary
@@ -2041,8 +2056,9 @@ you get without waking a television. What it covers today, by module:
   - `remote.rs` (3) — **the remote-FIFO token framing**: complete tokens fire while a partial
     trailing one is held over to the next drain, and a multi-byte whitespace separates tokens
     without panicking the tokenizer (the separator search is ASCII-only because the split that
-    follows is by BYTE index). The FIFO is world-writable in `/tmp` and drained every frame on every
-    boot, so a panic here unwinds out of the SDL loop and kills the app.
+    follows is by BYTE index). A `devtriggers` build creates the FIFO as an app-owned
+    mode-`0600` pipe in the install's runtime root and drains it every frame, so a panic here
+    unwinds out of the SDL loop and kills the app.
   - `ff.rs` (11) — the **pure** demuxer logic: the `nal_end` 32-bit bounds guard, AVCC→Annex-B
     conversion (keyframe detection, parameter-set prepending, truncation instead of panic), and the
     AVIO abort guards (a seek after teardown must not open a second connection — graded on an
@@ -2197,7 +2213,9 @@ can mean sixteen of the shapes that installation happens to own. Resolution happ
 writes `rk` back for the resolvable ones, so everything downstream still reads `case["rk"]`; a
 skipped case has NO `rk` at all and is partitioned out in `main()` before anything subscripts it.
 `tests/test_harness.py` (in `make check`) pins that partition, because the maintainer's own overlay
-resolves every key and so never enters the path. The full on-device suite is `./tests/run.py`
+resolves every key and so never enters the path. On macOS, invoke `/usr/bin/python3 tests/run.py`
+(not Homebrew Python, which the Application Firewall silently drops, causing `served 0 bodies` in
+synthetic pipeline runs). The full on-device suite is `./tests/run.py`
 (count it with `--list --server`, never from here; `--fps` for the perf gates), and `make test` = `deploy` + `run`.
 
 **Tier 2 is TWO SUITES on one television, and since 2026-08-22 the DEFAULT IS THE SYNTHETIC ONE.**
@@ -2554,12 +2572,12 @@ path. Never run only this one before a release. `tests/README.md` has the tier t
   device-verified on the stable install: no FIFO and nothing on `:8910`. This line used to assert
   the device measurement alone, which could only ever have probed the one port it knew about). The same feature gates `Remote::open` and
   `capture::init` — those are structural surfaces with no path literal, which is also why
-  `dev::any_trigger_present` (the whole-`/tmp` scan behind the picker suppression) lives there
+  `dev::any_trigger_present` (the whole-`/tmp` scan behind automated-boot detection) lives there
   rather than being greppable. The harness is unaffected: `tests/run.py` builds with plain `make`.
   Two behaviours bite:
   `make run` clears ONLY the event log (unlike `tests/run.py`, which glob-clears triggers), so a
-  by-hand run inherits whatever the last session armed; and any non-DIAG trigger left behind also
-  suppresses the who's-watching picker, silently changing which screen you boot to. The
+  by-hand run inherits whatever the last session armed; and any trusted non-DIAG trigger left behind also
+  marks the boot as automated (suppressing onboarding prompts; stored multi-user sessions still show the who's-watching picker unless Automatic Sign-In is enabled). The
   **`tv-session` skill** drives all of this (clear → arm → launch → assert) and owns the
   screen-to-trigger recipes. **`/tmp/plxnative-storepolicy`** gives a developer build the STORE's
   credential policy (`CredentialPolicy::HttpsOnly`, `plex/origin.rs`) for the whole launch: every
@@ -2667,6 +2685,12 @@ path. Never run only this one before a release. `tests/README.md` has the tier t
   and green on the simulator with a stored session; pair a `/tmp/plxnative-servers` entry's
   `"scheme":"https"` with its new `"pin":"<address>"` field to put a pinned TLS origin through the
   registry headlessly),
+  `/tmp/plxnative-owprelay=<http://host:port>` (an Open Watch Party relay base, normally a local
+  `owp-relay` in plain `ws://`; `DIAG`) with `/tmp/plxnative-owp=<create|join CODE|leave|accept|decline>` (one call to
+  the Watch Party runtime once a profile is seated, then the file is removed; not `DIAG`; refused
+  without `owprelay`, so a developer build never reaches the public relays, the page's Create room and
+  Join room included; the outcomes, events and state are logged as `watchparty:` lines, and
+  [owp-session.md](owp-session.md) has the recipe),
   `/tmp/plxnative-failtest[=verdict|audio|novideo|stream|connection|tv|jail|policy|disabled|no_backend|none]` (force one
   variant of the full-screen **failure read-out** — the one screen that cannot be reached on
   purpose, since it needs a server that refuses, and the one most meant to be LOOKED at: it is
@@ -2718,7 +2742,7 @@ path. Never run only this one before a release. `tests/README.md` has the tier t
   as `homeosc`; `libosc` shares the cadence and reverses at its document's ends instead, above). The
   oscillator does NOT reach the screen on its own: pair it with `plxnative-search`, and with a query
   the library actually matches, or `fps:search-type` has no shelves to sweep. Design, and the
-  on-screen-keyboard research behind the field (three traps, two dead ends): **`docs/search.md`**.
+  on-screen-keyboard research behind the field (four traps, two dead ends): **`docs/search.md`**.
   Plus
   `/tmp/plxnative-navosc[=<ratingKey>]` (bounce the ROUTE every 1400 ms through the real press path —
   the only scenes that change route, and so the only ones that sample the whole-screen page
@@ -2762,9 +2786,12 @@ path. Never run only this one before a release. `tests/README.md` has the tier t
   collection-hold 60 / 50 (41, 42.6), home-tap and collection-tap 8 / 40 with `bench_drift_ms` 4.0 (4 and 3
   missed). A tree WITHOUT the item-menu opener-lift fix (PR #561) reads 525 / 498 / 12 missed on home-hold /
   collection-hold / home-tap, so the hold scenes FAIL there and depend on #561 being on main.
-  Remote-driving: `/tmp/plxnative-remote` is **not** a trigger — the app mkfifos and drains it
-  every frame on every boot (so it never affects the picker; its DIAG entry is a permanent
-  requirement, not an exception). Write key tokens like `down`/`ok`, or pointer clicks `ck:X,Y`
+  Remote-driving: `plxnative-remote` in the install's runtime root is **not** a trigger. A build
+  with `devtriggers` creates an app-owned FIFO with mode `0600` and drains it every frame (the
+  DIAG entry keeps it from affecting the picker). TV tools write over SSH as root; simulator tools
+  use the app's uid. On upgrade, if a legacy FIFO is refused, stop the old app and have the
+  operator remove that FIFO from the install's runtime root before relaunching. Changing its mode
+  would leave any already open descriptors usable. Write key tokens like `down`/`ok`, or pointer clicks `ck:X,Y`
   in authored 1920x1080 coords, and they replay through the real key/pointer handlers. `ok` is a
   TAP (both edges at once); **`okdown` / `okup` are the split halves**, which is the only way to
   drive a press-and-**hold** — `okdown`, sleep past `press::LONG_MS` (500 ms), `okup` opens the
@@ -2809,17 +2836,17 @@ path. Never run only this one before a release. `tests/README.md` has the tier t
   and `media-codecs/src/venc.rs` (using `media-codecs/src/ffi.rs`'s verified FFmpeg ABI offsets and the RGBA→NV12-NEON
   colorspace path). `make deploy` also ships the NDK's NEON libjpeg-turbo next to the binary
   best-effort, which JPEG mode dlopen's).
-  **Any `plxnative-*` file in the install's runtime root marks the boot as automated and suppresses
-  the boot who's-watching picker** unless it is EXEMPT — and the exemption list is **`dev::DIAG` in
-  `rust-modules/src/dev.rs`, and only that**. This line used to transcribe it as the logs plus five
-  names, and the array had already grown well past that — the GPU-time log, the hardware-counter
-  pair, the GStreamer pair and the focus probe are exempt as well. A transcribed list, or a count,
-  rots here without anything failing, because nothing compiles this file. Read the array; its doc
-  comment carries the reasoning per entry, and it is the thing to extend when a new diagnostic must
-  not move the boot screen out from under the very session it was armed to watch.
+  A trusted non-diagnostic trigger marks the boot as automated for onboarding prompts.
+  Trigger files must be regular files owned by root or the app UID, with one link and no
+  group or other write permission. See `dev::DIAG` for the diagnostic exemptions.
+  Automation does not bypass the stored profile picker. For headless Home runs, supply
+  the harness test identity rather than relying on a stored profile; stored-session
+  automation (`tests/run.py` `session: stored` cases and `tools/tv-session.sh --server N`)
+  on a multi-user Plex Home requires either Automatic Sign-In enabled or an explicit
+  unprotected `plxnative-pickuser=<index>`.
   `/tmp/plxnative-token` beats the stored session entirely — so headless runs always land on a
   deterministic Home.
-  `/tmp/plxnative-pickuser=<index>` forces the picker anyway and auto-picks that roster tile.
+  `/tmp/plxnative-pickuser=<index>` requests the multi-user picker and selects the tile if it is not PIN protected.
 - **`/tmp/plxnative-consent` is the same escape hatch for the CONSENT question**, and it exists
   because that screen is suppressed BY the presence of any trigger — so without an override it is
   the one screen in the app that cannot be reached headlessly at all: arming anything to reach it

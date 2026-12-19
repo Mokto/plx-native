@@ -97,10 +97,19 @@ struct BrowseContext {
     tenure: u64,
     settled: bool,
     profile_key: String,
+    seat: plx_plex::plex::session::Seat,
+    live_tv_channels: usize,
+    live_tv_source: Option<plx_plex::plex::ServerId>,
 }
 
 impl BrowseContext {
-    fn capture(stores: &plx_data::stores::Stores) -> Self {
+    fn capture(stores: &plx_data::stores::Stores, feed_enabled: bool) -> Self {
+        let (live_tv_channels, live_tv_source) = if feed_enabled {
+            let live = stores.livetv_view();
+            (live.presence_channels(), live.presence_single_server())
+        } else {
+            (0, None)
+        };
         let tenure = plx_plex::plex::session::tenure();
         stores.browse.borrow().observe_pin_write();
         Self {
@@ -109,6 +118,9 @@ impl BrowseContext {
             tenure,
             settled: plx_plex::plex::session::peek_settled().is_some(),
             profile_key: plx_plex::plex::session::current_profile_key(),
+            seat: plx_plex::plex::session::current_seat(),
+            live_tv_channels,
+            live_tv_source,
         }
     }
 
@@ -116,6 +128,9 @@ impl BrowseContext {
         plx_data::browse::BrowseRosterInput { tenure: self.tenure,
             keys, session: &self.session, visible_generation: self.visible_generation,
             settled: self.settled, profile_key: &self.profile_key,
+            seat: &self.seat,
+            live_tv_channels: self.live_tv_channels,
+            live_tv_source: self.live_tv_source,
         }
     }
 }
@@ -131,7 +146,7 @@ fn is_settings(a: &AppArg) -> bool {
 }
 
 /// …and the first-run question, whatever stage it was rooted at.
-fn is_first_run_consent(a: &AppArg) -> bool {
+pub(crate) fn is_first_run_consent(a: &AppArg) -> bool {
     matches!(a, AppArg::FirstRunConsent(_))
 }
 
@@ -291,11 +306,15 @@ impl plx_screens::registry::ScreenInputsLike for AppHost {
 
 impl HomeLike for AppHost {
     fn clock_facts<'a>(cx: &Cx<'a, Self>) -> Option<&'a plx_plex::plex::ClockFacts> { Some(cx.views.clock) }
+    fn home_livetv<'a>(cx: &Cx<'a, Self>) -> Option<plx_data::livetv::LiveTvView<'a>> {
+        cx.views.inputs.backends.feed.then_some(cx.views.livetv)
+    }
+    fn home_wall(cx: &Cx<'_, Self>) -> Option<plx_ui::fmt::Wall> { cx.views.wall }
     fn hubs<'a>(cx: &Cx<'a, Self>) -> plx_data::pms::HubsView<'a> {
-        if !cx.views.inputs.backends.feed { return cx.views.hubs; }
+        if !cx.views.inputs.backends.feed || !cx.views.directory.live_tv_pinned() { return cx.views.hubs; }
         let live = cx.views.livetv;
         cx.views.hubs.with_shelf(plx_data::livetv::LIVE_TV_HUB,
-            plx_os::i18n::msg::browse_home_live_tv(), live.tiles, live.revision())
+            plx_os::i18n::msg::browse_livetv_recent(), live.recent_tiles, live.revision())
     }
 }
 
@@ -455,7 +474,9 @@ impl ConsentMachine {
 /// path (a stored boot, the boot picker's pick, a change of profile, a fresh sign-in, a sign-out) and
 /// puts the restore before the `Ready` of the same step, which is why `follow_auth_landing` no longer
 /// has one. A republication of the SAME seat (a roster refresh) restores nothing, so a pick in flight
-/// is not clobbered.
+/// is not clobbered — except once when the initial restore for that seat read an unloaded or
+/// mismatched session cache (e.g. after a failed Discovery write) and `TakeReady` or `RefreshCache`
+/// subsequently settles it ([`SeatWatch::refresh_if_settled`]).
 ///
 /// Process start is the first seat, `Unseated`: boot restores the cells for it itself
 /// (`boot::restore_player_preferences`), so a watch starts there too.
@@ -470,22 +491,44 @@ impl ConsentMachine {
 struct SeatWatch {
     restored: plx_plex::plex::session::Seat,
     arm_pending: bool,
+    /// True when the latest restore for a `Seated` profile ran while `session::peek_settled()` was
+    /// missing or belonged to another stamp (for example because a failed Discovery save unloaded
+    /// the cache before `ProfileReady` published the profile). Cleared once `TakeReady` or
+    /// `RefreshCache` settles the cache for `self.restored` and re-restores the profile cells/HUD.
+    cache_stale: bool,
 }
 
 impl SeatWatch {
     fn new() -> Self {
-        Self { restored: plx_plex::plex::session::Seat::Unseated, arm_pending: true }
+        Self { restored: plx_plex::plex::session::Seat::Unseated, arm_pending: true, cache_stale: false }
     }
 
-    /// The process now occupies `seat`. Restore for it if that is a change; say whether it was.
+    fn settled_for_seat(seat: &plx_plex::plex::session::Seat)
+        -> Option<std::sync::Arc<plx_plex::plex::session::Session>> {
+        let plx_plex::plex::session::Seat::Seated { stamp, .. } = seat else { return None };
+        let settled = plx_plex::plex::session::peek_settled()?;
+        if settled.client_id.is_empty()
+            || settled.account_token.is_empty()
+            || plx_plex::plex::session::account_stamp(&settled) != *stamp
+        {
+            return None;
+        }
+        Some(settled)
+    }
+
+    /// The process now occupies `seat`. Restore for it if that is a change (or if the seated
+    /// profile previously restored from an unloaded cache and that cache is now settled).
     fn arrive(&mut self, seat: plx_plex::plex::session::Seat) -> bool {
         if self.restored == seat {
-            return false;
+            return self.refresh_if_settled().is_some();
         }
-        plx_media::route::restore_profile_rows(&plx_plex::plex::session::peek(), &seat,
+        let settled = Self::settled_for_seat(&seat);
+        let record = settled.clone().unwrap_or_else(plx_plex::plex::session::peek);
+        plx_media::route::restore_profile_rows(&record, &seat,
             plx_media::route::Overrides { quality: crate::dev::playback_quality_override() });
         let seated = seat.user().is_some();
         self.restored = seat;
+        self.cache_stale = seated && settled.is_none();
         if seated && std::mem::take(&mut self.arm_pending) {
             crate::dev::scenarios::arm_audio_enhancements();
             if let Some(user) = self.restored.user() {
@@ -493,6 +536,19 @@ impl SeatWatch {
             }
         }
         true
+    }
+
+    /// Re-restore the currently seated profile's cells once a previously unloaded/stale session
+    /// cache settles for it. Returns the seat when a re-restore ran so the caller can refresh HUD.
+    fn refresh_if_settled(&mut self) -> Option<plx_plex::plex::session::Seat> {
+        if !self.cache_stale {
+            return None;
+        }
+        let settled = Self::settled_for_seat(&self.restored)?;
+        plx_media::route::restore_profile_rows(&settled, &self.restored,
+            plx_media::route::Overrides { quality: crate::dev::playback_quality_override() });
+        self.cache_stale = false;
+        Some(self.restored.clone())
     }
 }
 
@@ -614,11 +670,16 @@ pub(crate) struct Bridge<'a> {
     pub(super) store_runner: &'a mut super::adapters::stores::StoreRunner,
     pub(super) mounter: &'a mut AppMounter,
     pub(super) huds: &'a mut super::adapters::huds::HudDriver,
+    pub(super) watch_party: &'a mut super::watch_party::WatchParty,
+    pub(super) companion: &'a mut super::adapters::companion::CompanionOwner,
+    pub(super) update: &'a mut super::adapters::update::UpdateDriver,
     pub(super) retained: &'a mut BridgeRetained,
 }
 
 /// Per-App publications, capture scratch and resource bookkeeping, never machine owners.
 /// These remain separate from RuntimeOwners and are lent at the same App boundary.
+type CatalogKey = (u64, String, String, Vec<plx_plex::plex::session::CachedServerCatalog>);
+
 pub(crate) struct BridgeRetained {
     #[cfg(feature = "devtriggers")]
     api_profile_correlation: u32,
@@ -642,16 +703,29 @@ pub(crate) struct BridgeRetained {
     initial_subhash: u64,
 
     session_ready: Option<(u64, plx_session::auth::owner::ProfileScope, plx_plex::plex::session::ServerRef, String, plx_session::auth::owner::ReadyInstall)>,
+    published_profile: Option<std::sync::Arc<plx_plex::plex::session::CurrentProfile>>,
     /// The seat the per-profile cells (the player settings and trailer autoplay) were last restored for ([`SeatWatch`]).
     seat_watch: SeatWatch,
+    /// Last server catalog inputs observed (`(tenure, visible_gen, user, stamp, browse_stamp, live_definitive)`),
+    /// skipping catalog export and `Session` lookups on steady frames.
+    last_catalog_check: Option<(u64, u64, String, String, (u32, u32, usize, usize), Vec<(plx_plex::plex::ServerId, u32)>)>,
+    /// Last server catalog snapshot confirmed persisted (`(tenure, stamp, user, catalog)`),
+    /// deduplicating frame-rate writes once saved.
+    last_catalog_written: Option<CatalogKey>,
+    /// Last server catalog snapshot whose write failed (`Ok(false)` / disconnected), suppressed
+    /// until the catalog, seat, or tenure changes so an unwritable store cannot spin cache drops.
+    last_catalog_failed: Option<CatalogKey>,
+    /// In-flight server catalog persistence ticket awaiting confirmation (`Ok(true)`) before latching `last_catalog_written`.
+    pending_catalog_write: Option<(CatalogKey, plx_base::storage_worker::TypedTicket<bool>)>,
 
     /// The open Player HUD page's channel and what it was last sent ([`Bridge::huds_publish`]).
     huds_pages: Vec<(std::sync::mpsc::Sender<plx_screens::hud_settings::HudList>, u64, Option<bool>)>,
     huds_profile_seated: bool,
     /// What the last install or removal said, for the page, until it is opened again.
     huds_notice: Option<plx_data::hudpacks::Notice>,
+    media_delete: super::adapters::media_delete::MediaDeleteRunner,
+    deleted_media: Vec<plx_screens::registry::MediaDeleteRequest>,
     trace_save: Option<(MachineId, u64, plx_base::storage_worker::TypedTicket<plx_os::playback_trace::Status>)>,
-
     /// Host IO chosen at boot: production trigger reader, or an explicit neutral/scripted reader.
     metadata_alt_host: fn(plx_data::metadata::AltStandInReq, Option<&str>) -> plx_data::metadata::AltStandInAnswer,
     /// How many store jobs a pump had to start because their sender left them on a store's outbox
@@ -677,6 +751,7 @@ pub(crate) struct BridgeRetained {
     /// Root's grant choices retain settled authority while readable public defaults may move.
     screen_grant_session: std::sync::Arc<plx_plex::plex::session::Session>,
     live_screen_inputs: bool,
+    watch_party_notice_seat: Option<(plx_plex::plex::session::Seat, u32)>,
     pub(crate) card_motion_policy: super::card_motion_policy::Capture,
 
     /// This frame's publication of the playback session — see `AppViews::session`. Refreshed by
@@ -843,6 +918,14 @@ impl BridgeRetained {
     /// read now (`route::recall_all`) and kept nowhere, so a profile publication, this process's own
     /// write and a re-seeded mirror are all seen by the next step without a refresh to forget.
     fn livetv_input<'a>(&'a self, keys: &'a plx_plex::plex::ClientKeys) -> plx_data::livetv::LiveTvInput<'a> {
+        self.livetv_input_seeded(keys, &[])
+    }
+
+    fn livetv_input_seeded<'a>(
+        &'a self,
+        keys: &'a plx_plex::plex::ClientKeys,
+        seeded: &'a [(plx_plex::plex::ServerId, u32)],
+    ) -> plx_data::livetv::LiveTvInput<'a> {
         plx_data::livetv::LiveTvInput {
             keys,
             now: self.clock.map(super::clock::Reading::unix_s),
@@ -850,6 +933,7 @@ impl BridgeRetained {
                 None => plx_data::livetv::RecentSeat::Unseated,
                 Some(user) => plx_data::livetv::RecentSeat::Seated(plx_media::route::recall_all::<RecentChannelEntry>(user)),
             },
+            seeded,
         }
     }
 
@@ -906,7 +990,8 @@ impl BridgeRetained {
                 hubs, listing:plx_data::stores::browse::ListingSnapshot::empty(),
                 directory:Default::default(), section_hubs:plx_data::stores::browse::HubsSnapshot::empty(),
                 search:Default::default(),
-            }, stores, false);
+            }, stores, false, super::adapters::companion::CompanionOwner::disabled(),
+            super::adapters::update::UpdateDriver::disabled());
         retained.screen_inputs.runtime_policy = initial.runtime_policy.map(super::bootstrap::RuntimePolicy::inputs).unwrap_or_default();
         retained.screen_inputs.preferences = initial.ui_preferences.clone();
         // Frozen historical boots derive only their captured install language, never ambient state.
@@ -929,7 +1014,9 @@ impl BridgeRetained {
         static TTF: plx_gfx::text::TtfMeasure = plx_gfx::text::TtfMeasure;
         Self::with_measure(&TTF, now_us, shell, init, super::adapters::session::SessionAdapter::live(mt),
             consent, super::adapters::consent::ConsentAdapter::live(),
-            super::adapters::stores::StoreRunner::live())
+            super::adapters::stores::StoreRunner::live(),
+            super::adapters::companion::CompanionOwner::live(plx_base::paths::flavour()),
+            super::adapters::update::UpdateDriver::live())
     }
 
     /// The same bridge over a measure that needs no fonts — the ONLY constructor a host test may
@@ -950,7 +1037,9 @@ impl BridgeRetained {
             plx_session::auth::SessionInit::captured(plx_plex::plex::session::Session::default()),
             super::adapters::session::SessionAdapter::fixture(), Default::default(),
             super::adapters::consent::ConsentAdapter::fixture(),
-            super::adapters::stores::StoreRunner::held());
+            super::adapters::stores::StoreRunner::held(),
+            super::adapters::companion::CompanionOwner::disabled(),
+            super::adapters::update::UpdateDriver::disabled());
         retained.metadata_alt_host = |request, _| request.answer(None);
         retained.card_motion_policy = super::card_motion_policy::Capture::neutral();
         // Keep the test SessionMachine unseated; Search's initial household input, like
@@ -963,12 +1052,16 @@ impl BridgeRetained {
         init: plx_session::auth::SessionInit, session_adapter: super::adapters::session::SessionAdapter,
         consent: plx_telemetry::telemetry::consent::Consent,
         consent_adapter: super::adapters::consent::ConsentAdapter,
-        store_runner: super::adapters::stores::StoreRunner) -> (super::runtime_owners::RuntimeOwners, Self) {
+        store_runner: super::adapters::stores::StoreRunner,
+        companion: super::adapters::companion::CompanionOwner,
+        update: super::adapters::update::UpdateDriver) -> (super::runtime_owners::RuntimeOwners, Self) {
         let stores = plx_data::stores::Stores::default();
         let mut directory = plx_data::stores::browse::DirectorySnapshot::default();
         let browse = stores.capture_browse(&mut directory, &plx_data::browse::BrowseRosterInput { tenure: plx_plex::plex::session::tenure(),
             keys: &Default::default(), session: &init.persisted,
             visible_generation: 0, settled: false, profile_key: "",
+            seat: &plx_plex::plex::session::Seat::Unseated,
+            live_tv_channels: 0, live_tv_source: None,
         });
 
         let (mut runtime, mut retained) = Self::with_publications_and_stores(measure, now_us, shell, init, session_adapter, consent,
@@ -977,7 +1070,7 @@ impl BridgeRetained {
             hubs: stores.hubs.snapshot(), listing: browse.listing,
             directory: browse.directory, section_hubs: browse.section_hubs,
             search: Default::default(),
-        }, stores, true);
+        }, stores, true, companion, update);
         super::adapters::stores::refill_client_keys(&mut retained.client_keys);
         retained.search = runtime.bridge(&mut retained).capture_search_publication();
         (runtime, retained)
@@ -1032,7 +1125,9 @@ impl BridgeRetained {
         reads: StorePublications) -> (super::runtime_owners::RuntimeOwners, Self) {
         let (runtime, mut retained) = Self::with_publications_and_stores(measure, now_us, super::platform::Platform::HOST_TEST.shell, init,
             session_adapter, consent,
-            consent_adapter, super::adapters::stores::StoreRunner::held(), reads, Default::default(), true);
+            consent_adapter, super::adapters::stores::StoreRunner::held(), reads, Default::default(), true,
+            super::adapters::companion::CompanionOwner::disabled(),
+            super::adapters::update::UpdateDriver::disabled());
         retained.metadata_alt_host = |request, _| request.answer(None);
         retained.card_motion_policy = super::card_motion_policy::Capture::neutral();
         (runtime, retained)
@@ -1043,9 +1138,11 @@ impl BridgeRetained {
         consent: plx_telemetry::telemetry::consent::Consent,
         consent_adapter: super::adapters::consent::ConsentAdapter,
         store_runner: super::adapters::stores::StoreRunner,
-        reads: StorePublications, stores: plx_data::stores::Stores, live_screen_inputs: bool) -> (super::runtime_owners::RuntimeOwners, Self) {
+        reads: StorePublications, stores: plx_data::stores::Stores, live_screen_inputs: bool,
+        companion: super::adapters::companion::CompanionOwner,
+        update: super::adapters::update::UpdateDriver) -> (super::runtime_owners::RuntimeOwners, Self) {
         let mut runtime = super::runtime_owners::RuntimeOwners::new(
-            init, session_adapter, consent, consent_adapter, stores, store_runner);
+            init, session_adapter, consent, consent_adapter, stores, store_runner, companion, update);
         let mut retained = Self {
             session_cache_generation: plx_plex::plex::session::visible_generation(),
             plex_visual_inputs: Default::default(),
@@ -1061,13 +1158,19 @@ impl BridgeRetained {
             #[cfg(feature = "devtriggers")]
             api_profile_admission: None,
             session_ready: None,
+            published_profile: None,
             seat_watch: SeatWatch::new(),
+            last_catalog_check: None,
+            last_catalog_written: None,
+            last_catalog_failed: None,
+            pending_catalog_write: None,
 
             huds_pages: Vec::new(),
             huds_profile_seated: false,
             huds_notice: None,
             trace_save: None,
-
+            media_delete: Default::default(),
+            deleted_media: Vec::new(),
             metadata_alt_host: crate::dev::scenarios::metadata_alt_stand_in,
             late_store_jobs: 0,
             client_keys: Default::default(),
@@ -1080,6 +1183,7 @@ impl BridgeRetained {
             clock_facts: Default::default(),
             clock_scratch: Default::default(),
             screen_inputs: Default::default(), screen_grant_key: None, screen_cache_revision: None, screen_grant_session: Default::default(), live_screen_inputs,
+            watch_party_notice_seat: None,
             card_motion_policy: if live_screen_inputs { Default::default() } else { super::card_motion_policy::Capture::neutral() },
 
             playback: plx_media::route::PlaybackSession::IDLE,
@@ -1157,6 +1261,9 @@ impl Bridge<'_> {
         let generation = plx_plex::plex::session::visible_generation();
         if self.retained.session_cache_generation != generation {
             self.retained.session_cache_generation = generation;
+            if let Some(seat) = self.retained.seat_watch.refresh_if_settled() {
+                self.huds_refresh_for(&seat);
+            }
             d.present.note_in_scope(plx_machine::present::Scope::Page,
                 plx_machine::present::PresentEvent::Damage(plx_machine::present::Provenance::Landing(MachineId::Session)));
         }
@@ -1669,8 +1776,11 @@ impl Bridge<'_> {
 
     /// The catalog row Home's focus is on, when it is on a card of one (`None`: the billboard, a
     /// heading, the top bar or no Home mounted).
-    pub(crate) fn home_focused_hub(&self, d: &Dispatcher<AppHost>) -> Option<usize> {
-        self.with_home(d, |home, cx, focus| home.grid_position::<AppHost>(focus, cx)).flatten().map(|(row, _)| row)
+    pub(crate) fn home_focused_hub(&self, d: &Dispatcher<AppHost>) -> Option<plx_data::pms::CatalogRow> {
+        self.with_home(d, |home, cx, focus| {
+            let (row, _) = home.grid_position::<AppHost>(focus, cx)?;
+            <AppHost as HomeLike>::hubs(cx).catalog_hub_index(row)
+        }).flatten()
     }
 
     #[cfg(feature = "devtriggers")]
@@ -1709,7 +1819,7 @@ impl Bridge<'_> {
             d.nav.tabs.strip_fallback = Some(match route {
                 AppArg::Search => plx_ui::widgets::TAB_KEY_SEARCH,
                 AppArg::Watchlist => plx_ui::widgets::TAB_KEY_WATCHLIST,
-                AppArg::LiveTv => plx_ui::widgets::TAB_KEY_LIVETV,
+                AppArg::LiveTv if live_tv => plx_ui::widgets::TAB_KEY_LIVETV,
                 _ => plx_screens::home::STRIP_HOME_ELEM,
             });
             if let Some(io) = &self.retained.home_io {
@@ -1733,7 +1843,8 @@ impl Bridge<'_> {
     /// **Publish the strip's members and the pill that is the page's own** — one write, so the
     /// landing rule (`TabContainer::strip_selected`) cannot name a pill the members do not hold.
     fn publish_strip(&mut self, d: &mut Dispatcher<AppHost>, selected: i32) {
-        self.retained.chrome.members(selected, Self::home_focus(d), self.retained.strip.scroll_pos(), &mut d.nav.tabs.strip);
+        self.retained.chrome.members(selected, Self::home_focus(d), self.retained.strip.scroll_pos(),
+            self.retained.strip.room_ride().pos, &mut d.nav.tabs.strip);
         d.nav.tabs.strip_selected = self.retained.chrome.key_at(selected);
     }
 
@@ -1758,6 +1869,85 @@ impl Bridge<'_> {
         self.retained.screen_inputs.backends = backends;
         self.retained.screen_inputs.revision = self.retained.screen_inputs.revision.wrapping_add(1);
         true
+    }
+
+    pub(crate) fn publish_extension_inputs(
+        &mut self,
+        allow_preview: bool,
+        extension_menu_row: Option<plx_screens::registry::ExtensionMenuRow>,
+    ) -> bool {
+        if !self.retained.live_screen_inputs { return false; }
+        if self.retained.screen_inputs.allow_preview == allow_preview
+            && self.retained.screen_inputs.extension_menu_row == extension_menu_row {
+            return false;
+        }
+        self.retained.screen_inputs.allow_preview = allow_preview;
+        self.retained.screen_inputs.extension_menu_row = extension_menu_row;
+        self.retained.screen_inputs.revision = self.retained.screen_inputs.revision.wrapping_add(1);
+        true
+    }
+
+    pub(crate) fn publish_watch_party(&mut self, now: u32) -> bool {
+        if !self.retained.live_screen_inputs { return false; }
+        let mut next = self.watch_party.view(now);
+        next.carry_from(&self.retained.screen_inputs.watch_party);
+        next.name = self.seated_profile_title().and_then(super::watch_party_ui::party_name).unwrap_or_default();
+        next.notice_due = !self.watch_party_notice_accepted();
+        next.offered = self.retained.screen_inputs.settled && plx_net::net::threaded_tls_ready();
+        let waiting = next.phase == plx_appkit::watch_party::Phase::Reconnecting;
+        let room = next.people_in_room().map(|count| super::chrome::BarRoom { count, waiting });
+        self.retained.chrome.set_room(room, &self.retained.measure);
+        if *self.retained.screen_inputs.watch_party == next { return false; }
+        self.retained.screen_inputs.watch_party = std::sync::Arc::new(next);
+        true
+    }
+
+    pub(crate) fn publish_update(&mut self) -> bool {
+        if !self.retained.live_screen_inputs { return false; }
+        let view = self.update.view();
+        let offered = self.update.offered();
+        let dot_changed = self.retained.chrome.set_update_notice(view.offer.as_ref().is_some_and(|o| o.dot));
+        let inputs_changed = self.retained.screen_inputs.update != view
+            || self.retained.screen_inputs.update_check_offered != offered;
+        if inputs_changed {
+            self.retained.screen_inputs.update = view;
+            self.retained.screen_inputs.update_check_offered = offered;
+            self.retained.screen_inputs.revision = self.retained.screen_inputs.revision.wrapping_add(1);
+        }
+        dot_changed || inputs_changed
+    }
+
+    pub(crate) fn update_pump(&mut self, now_ms: u32, main_ui: bool, playing: bool) {
+        let now_s = self.retained.instant();
+        self.update.pump(now_ms, now_s, main_ui, playing);
+    }
+
+    pub(crate) fn update_resumed(&mut self) {
+        self.update.resumed();
+    }
+
+    pub(crate) fn update_set_enabled(&mut self, on: bool) {
+        self.update.set_enabled(on);
+    }
+
+    pub(crate) fn update_menu_shown(&mut self) {
+        self.update.menu_shown();
+    }
+
+    pub(crate) fn update_erased(&mut self) {
+        self.update.erased();
+    }
+
+    pub(crate) fn update_request_open(&mut self) -> bool {
+        self.update.request_open()
+    }
+
+    pub(crate) fn update_poll_open(&mut self) -> Option<plx_os::tv::updater::Opened> {
+        self.update.poll_open()
+    }
+
+    pub(crate) fn update_view(&self) -> plx_data::update_check::UpdateView {
+        self.update.view()
     }
 
     fn capture_screen_inputs(&mut self) -> bool {
@@ -1790,16 +1980,19 @@ impl Bridge<'_> {
             deck_press: Some(plx_media::route::deck_press()),
             under_posters: Some(plx_media::route::under_posters()),
             instant_dpad_seeking: Some(plx_media::route::instant_dpad_seeking()),
+            remote_control: Some(plx_media::route::remote_control()),
             playback_quality: Some(plx_media::route::quality()),
             subtitle_size: Some(plx_media::route::subtitle_size()),
             subtitle_position: Some(plx_media::route::subtitle_position()),
+            subtitle_font: Some(plx_media::route::subtitle_font()),
+            subtitle_edge: Some(plx_media::route::subtitle_edge()),
+            subtitle_background: Some(plx_media::route::subtitle_background()),
             direct_play_mode: Some(plx_media::route::direct_play_mode()),
             subtitle_tone: Some(plx_media::player::subtitle_tone()),
             hdr_overlay_brightness: Some(plx_media::route::hdr_overlay_brightness()),
             next_episode_mode: Some(plx_media::route::next_episode_mode()),
             skip_interval: Some(plx_media::route::skip_interval()),
             uri_engine: Some(plx_media::route::uri_engine()),
-            receiver_audio: Some(plx_media::route::receiver_audio()),
             dolby_vision_mode: Some(plx_media::route::dolby_vision_mode()),
             ..Default::default()
         });
@@ -1812,11 +2005,20 @@ impl Bridge<'_> {
             next.servers = std::sync::Arc::new(self.retained.client_keys.iter().filter_map(|(sid, _)| self.retained.client_keys.facts(sid)
                 .map(|facts| (facts.machine_id.clone(), sid))).collect());
         }
+        let deletable = if next.settled && next.session.active_profile_is_admin()
+            && !next.session.account_token.is_empty() {
+            self.retained.client_keys.iter().filter_map(|(sid, key)| {
+                let owned = self.retained.client_keys.facts(sid).is_some_and(|f| f.described.is_some_and(|facts| facts.owned));
+                (owned && plx_plex::plex::serverinfo::facts_of(sid).allow_media_deletion).then_some((sid, key))
+            }).collect::<Vec<_>>()
+        } else { Vec::new() };
+        if *next.deletable != deletable { next.deletable = std::sync::Arc::new(deletable); }
         next.resolution_offered = plx_os::tv::device::ui_resolution_offered();
+        next.system_face = plx_media::player::text_style::system_face_letters();
         if self.retained.screen_grant_key != Some(key) {
             let session = &grant_session;
             let mut grants = plx_screens::inputs::GrantInputs { offers: grant::offers(),
-                choices: grant::choices(&session.prefs.plaintext_consent, &session.account_token),
+                choices: grant::choices_of(session),
                 connected: grant::granted_machines() };
             grants.connected.sort_unstable();
             if *next.grants != grants {
@@ -1881,9 +2083,9 @@ impl Bridge<'_> {
         if search_changed {
             self.retained.search = search;
         }
-        let before = (self.retained.hubs.view().generation, self.retained.hubs.view().state);
+        let before = (self.retained.hubs.view().view_key(), self.retained.hubs.view().state);
         self.retained.hubs = self.stores.hubs.snapshot();
-        let after = (self.retained.hubs.view().generation, self.retained.hubs.view().state);
+        let after = (self.retained.hubs.view().view_key(), self.retained.hubs.view().state);
         let home_clock_changed = clock_notice_changed(home_clock_before, &self.retained.clock_facts, self.retained.clock_facts.current_machine());
         let hubs_changed = before != after || home_clock_changed;
         (browse_changed || inputs_changed, hubs_changed || inputs_changed, search_changed)
@@ -1898,9 +2100,23 @@ impl Bridge<'_> {
         }
         let labels = self.retained.chrome.labels();
         let chrome_focus = self.retained.chrome.focus(focus);
+        let bar_shown = d.bar_presented(self.navigation_presentation(&d.nav)).is_some();
+        let plate_shown = self.retained.chrome
+            .read_riding(self.retained.strip.chip_expand_pos(), self.retained.strip.room_expand_pos(), self.retained.strip.room_ride())
+            .room.is_some_and(|room| plx_ui::widgets::room_button::plate_shows(&room, self.retained.strip.room_expand_pos()));
+        self.retained.strip.room_waiting(bar_shown && plate_shown && self.retained.chrome.room_waiting());
         self.retained.strip.update(labels, selected, chrome_focus, dt);
         glass.step_tab_band(dt);
         self.publish_strip(d, selected);
+    }
+
+    pub(crate) fn bar_pointer_mode(&mut self, pointer: bool) {
+        self.retained.strip.pointer_mode(pointer);
+    }
+
+    #[cfg(all(test, feature = "sim", feature = "play-feed"))]
+    pub(crate) fn bar_pointer_mode_for_test(&self) -> bool {
+        self.retained.strip.pointer_mode_on()
     }
 
     #[cfg(test)]
@@ -2067,9 +2283,16 @@ impl Bridge<'_> {
         use plx_plex::plex::session;
         let controlled = !self.retained.live_screen_inputs || plx_data::stores::tape::active();
         let owner = self.session.read().0;
+        let profile = if controlled {
+            self.retained.published_profile.clone().unwrap_or_else(|| self.retained.screen_inputs.profile.clone())
+        } else if !self.session_adapter.publishes_globally() {
+            self.retained.published_profile.clone().unwrap_or_else(session::current_snapshot)
+        } else {
+            session::current_snapshot()
+        };
         self.retained.pending_person_open = Some(PendingPersonOpen {
             command, sender, scope: owner.scope.0, owner_epoch: owner.flow_epoch, controlled,
-            profile: if controlled { self.retained.screen_inputs.profile.clone() } else { session::current_snapshot() },
+            profile,
             tenure: if controlled { 0 } else { session::tenure() },
             session: controlled.then(|| self.retained.screen_inputs.session.clone()),
         });
@@ -2163,7 +2386,7 @@ impl Bridge<'_> {
         let capture = &mut self.retained.store_session;
         let previous_session = capture.observed.clone();
         if controlled {
-            let profile = &self.retained.screen_inputs.profile;
+            let profile = self.retained.published_profile.as_ref().unwrap_or(&self.retained.screen_inputs.profile);
             let key = profile.user.as_ref().map_or("", |user| user.uuid.as_str());
             if !capture.controlled || capture.profile_generation != profile.generation || capture.profile_key != key
                 || (self.retained.screen_inputs.settled && (capture.observed.client_id != self.retained.screen_inputs.session.client_id
@@ -2173,12 +2396,18 @@ impl Bridge<'_> {
             capture.session = self.retained.screen_inputs.settled_session().cloned();
             capture.observed = self.retained.screen_inputs.session.clone();
             capture.visible_generation = self.retained.screen_inputs.visible_generation;
-            capture.profile_generation = self.retained.screen_inputs.profile.generation;
-            let key = self.retained.screen_inputs.profile.user.as_ref().map_or("", |user| user.uuid.as_str());
+            capture.profile_generation = profile.generation;
             if capture.profile_key != key { capture.profile_key.clear(); capture.profile_key.push_str(key); }
             capture.revision = None;
         } else {
             if !capture.refill_store_session(session::screen_input_revision) { return false; }
+            if !self.session_adapter.publishes_globally() {
+                if let Some(published) = &self.retained.published_profile {
+                    capture.profile_generation = published.generation;
+                    let key = published.user.as_ref().map_or("", |user| user.uuid.as_str());
+                    if capture.profile_key != key { capture.profile_key.clear(); capture.profile_key.push_str(key); }
+                }
+            }
         }
         if controlled && !std::sync::Arc::ptr_eq(&previous_session, &capture.observed) {
             capture.household = capture.observed.household_ids();
@@ -2219,7 +2448,9 @@ impl Bridge<'_> {
     }
 
     pub(crate) fn livetv_available(&self) -> bool {
-        self.retained.screen_inputs.backends.feed && !self.livetv_view().channels.is_empty()
+        self.retained.screen_inputs.backends.feed
+            && self.livetv_view().presence_channels() > 0
+            && self.retained.directory.view().live_tv_pinned()
     }
 
     /// Capture the clients at the boundary and step the store with the frame's time and seat, then
@@ -2227,7 +2458,8 @@ impl Bridge<'_> {
     pub(crate) fn livetv_pump(&mut self) -> bool {
         if !self.retained.screen_inputs.backends.feed { return false; }
         super::adapters::stores::refill_client_keys(&mut self.retained.client_keys);
-        let changed = self.stores.livetv_pump(&self.retained.livetv_input(&self.retained.client_keys));
+        let seeded = Self::seeded_live_tv(&self.retained.client_keys);
+        let changed = self.stores.livetv_pump(&self.retained.livetv_input_seeded(&self.retained.client_keys, &seeded));
         self.start_store_jobs_of(StoreId::LiveTv);
         changed
     }
@@ -2239,9 +2471,132 @@ impl Bridge<'_> {
                 && self.stores.livetv_run(cmd, &self.retained.livetv_input(&none));
         }
         super::adapters::stores::refill_client_keys(&mut self.retained.client_keys);
-        let changed = self.stores.livetv_run(cmd, &self.retained.livetv_input(&self.retained.client_keys));
+        let seeded = if matches!(cmd, plx_data::livetv::LiveTvCmd::Reset) {
+            Vec::new()
+        } else {
+            Self::seeded_live_tv(&self.retained.client_keys)
+        };
+        let changed = self.stores.livetv_run(cmd, &self.retained.livetv_input_seeded(&self.retained.client_keys, &seeded));
         self.start_store_jobs_of(StoreId::LiveTv);
         changed
+    }
+
+    fn seeded_live_tv(keys: &plx_plex::plex::ClientKeys) -> Vec<(plx_plex::plex::ServerId, u32)> {
+        let Some(session) = plx_plex::plex::session::peek_settled() else {
+            return Vec::new();
+        };
+        let seat = plx_plex::plex::session::current_seat();
+        let catalog = plx_plex::plex::session::stored_server_catalog(&session, &seat);
+        if catalog.is_empty() {
+            return Vec::new();
+        }
+        keys.slots()
+            .filter(|sid| *sid != plx_plex::plex::ServerId::UNSET && keys.stream_allowed(*sid))
+            .filter_map(|sid| {
+                let machine = keys.machine_of(sid)?;
+                let count = catalog
+                    .iter()
+                    .find(|entry| entry.machine_id == machine)
+                    .and_then(|entry| entry.live_tv_channels)?;
+                Some((sid, count))
+            })
+            .collect()
+    }
+
+    fn persist_server_catalog_if_changed(&mut self) {
+        if let Some((key, ticket)) = self.retained.pending_catalog_write.take() {
+            match ticket.try_recv() {
+                Ok(true) => {
+                    self.retained.last_catalog_written = Some(key);
+                    self.retained.last_catalog_failed = None;
+                }
+                Ok(false) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.retained.last_catalog_failed = Some(key);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.retained.pending_catalog_write = Some((key, ticket));
+                }
+            }
+        }
+        let Some(session) = plx_plex::plex::session::peek_settled() else {
+            return;
+        };
+        let seat = plx_plex::plex::session::current_seat();
+        let plx_plex::plex::session::Seat::Seated { ref user, ref stamp } = seat else {
+            return;
+        };
+        let tenure = plx_plex::plex::session::tenure();
+        let visible_gen = plx_plex::plex::session::visible_generation();
+        let browse_stamp = self.stores.browse.borrow().catalog_stamp();
+        let live_definitive = {
+            let live_view = self.stores.livetv_view();
+            let slice = live_view.definitive_presence();
+            if let Some((ct, cg, cu, cs, cb, cl)) = &self.retained.last_catalog_check {
+                if *ct == tenure
+                    && *cg == visible_gen
+                    && cu == user
+                    && cs == stamp
+                    && *cb == browse_stamp
+                    && cl.as_slice() == slice
+                {
+                    return;
+                }
+            }
+            slice.to_vec()
+        };
+        let existing = plx_plex::plex::session::stored_server_catalog(&session, &seat);
+        let Some(catalog) = self
+            .stores
+            .browse
+            .borrow()
+            .export_server_catalog(&live_definitive, existing)
+        else {
+            self.retained.last_catalog_check = Some((
+                tenure,
+                visible_gen,
+                user.clone(),
+                stamp.clone(),
+                browse_stamp,
+                live_definitive,
+            ));
+            return;
+        };
+        let candidate: CatalogKey = (tenure, stamp.clone(), user.clone(), catalog);
+        if self.retained.last_catalog_written.as_ref() == Some(&candidate)
+            || self.retained.last_catalog_failed.as_ref() == Some(&candidate)
+        {
+            self.retained.last_catalog_check = Some((
+                tenure,
+                visible_gen,
+                user.clone(),
+                stamp.clone(),
+                browse_stamp,
+                live_definitive,
+            ));
+            return;
+        }
+        if let Some((pending_key, _)) = &self.retained.pending_catalog_write {
+            if pending_key == &candidate {
+                return;
+            }
+        }
+        if self.retained.pending_catalog_write.is_some() {
+            return;
+        }
+        self.retained.last_catalog_check = Some((
+            tenure,
+            visible_gen,
+            user.clone(),
+            stamp.clone(),
+            browse_stamp,
+            live_definitive,
+        ));
+        let enqueued = candidate.3.clone();
+        if let Some(ticket) = super::preferences::keep_capability("server catalog", move |write| {
+            plx_plex::plex::session::persist_profile_server_catalog(write, enqueued)
+        }) {
+            self.retained.pending_catalog_write = Some((candidate, ticket));
+        }
     }
 
     /// A live channel's plan landed: note the channel it asked for. The landing is the gate: `pump_play`
@@ -2608,7 +2963,19 @@ fn start_jobs(&mut self, jobs: Vec<plx_data::stores::StoreJob>) -> usize {
             self.stores.notify_settle_admission(&mut pass, &mut turn);
             self.stores.notify_finish_turn(&mut pass, turn, &input);
         }
-        let out = self.stores.notify_end(pass);
+        let mut out = self.stores.notify_end(pass);
+        // A successful local delete owes the same per-server refresh as a server event, without the feed's quiet wait.
+        // This also works when that server's event stream is unavailable.
+        for target in self.retained.deleted_media.drain(..) {
+            use plx_plex::plex::notify::{LibraryEntry, LibraryKind, LibraryState};
+            // The server confirmed this delete, so its lists are re-read now, not after the feed's quiet.
+            out.confirmed.push(target.sid);
+            out.library.push(plx_data::stores::notify::NotifyLibrary { sid: target.sid, entries: vec![LibraryEntry {
+                item_id: if target.kind >= 2 && !target.show_rk.is_empty() { target.show_rk } else { target.rk },
+                kind: if target.kind == 0 { LibraryKind::Movie } else { LibraryKind::Show },
+                state: LibraryState::Deleted, section: None,
+            }] });
+        }
         self.stores.watchlist.observe_snapshot(self.store_runner.watchlist_snapshot(&self.retained.client_keys, &mut self.retained.watchlist_capture));
         let mut spent = self.stores.notify_map(&out, pages, shown, self.retained.directory.view(), &self.retained.client_keys);
         self.start_store_jobs_in(plx_data::stores::Stores::NOTIFY_FILLS);
@@ -2708,7 +3075,7 @@ fn start_jobs(&mut self, jobs: Vec<plx_data::stores::StoreJob>) -> usize {
     /// and the registry is read AFTER, so a saved write is never paired with a session from before it.
     /// The two lines must not swap, and the `Arc` is never kept across Bridge calls.
     fn browse_session(&self) -> BrowseContext {
-        BrowseContext::capture(&self.stores)
+        BrowseContext::capture(&self.stores, self.retained.screen_inputs.backends.feed)
     }
 
     /// The profile the Session owner has seated, as the scope counter it allocated and published
@@ -3052,6 +3419,17 @@ impl Bridge<'_> {
         self.retained.chrome.clock_read()
     }
 
+    pub(crate) fn bar_room(&self, pages: &plx_ui::dispatch::Dispatcher<AppHost>) -> Option<super::chrome::BarRoom> {
+        pages.bar_presented(Rig::navigation_presentation(self, &pages.nav))?;
+        self.retained.chrome.room()
+    }
+
+    #[cfg(all(test, feature = "sim"))]
+    pub(crate) fn bar_update_notice(&self, pages: &plx_ui::dispatch::Dispatcher<AppHost>) -> bool {
+        pages.bar_presented(Rig::navigation_presentation(self, &pages.nav)).is_some()
+            && self.retained.chrome.update_notice()
+    }
+
     /// The wall time of the clock reading last published ([`Self::publish_clock`]; `None` without a
     /// reading or without the zone's offset), for the app code that derives from it outside any
     /// screen's views (the HUD model's projected finish time).
@@ -3172,7 +3550,7 @@ impl Bridge<'_> {
                     if outcome.changed {
                         fx.invalidate(plx_machine::present::Provenance::Landing(to));
                         super::adapters::stores::refill_client_keys(&mut self.retained.client_keys);
-                        let context = BrowseContext::capture(&self.stores);
+                        let context = BrowseContext::capture(&self.stores, self.retained.screen_inputs.backends.feed);
                         self.stores.browse.borrow_mut().capture_directory(&mut self.retained.directory, &context.input(&self.retained.client_keys));
                     }
                     return Self::carry(&mut self.retained.endpoint_carry, endpoints);
@@ -3188,7 +3566,7 @@ impl Bridge<'_> {
                 }
                 AppMsg::StoreWork(plx_data::stores::StoreWork::BrowseDiscovery) => {
                     super::adapters::stores::refill_client_keys(&mut self.retained.client_keys);
-                    let context = BrowseContext::capture(&self.stores);
+                    let context = BrowseContext::capture(&self.stores, self.retained.screen_inputs.backends.feed);
                     self.stores.browse_controlled_discover(&context.input(&self.retained.client_keys));
                     Self::admit_home_jobs(&mut self.stores, &mut self.store_runner, io, StoreId::Browse);
                     return Handled::Yes;
@@ -3310,6 +3688,11 @@ impl Bridge<'_> {
         let observation = command_observer::Observation::begin(self, &command);
         let mut emitted = Vec::new();
         let outcome = match command.effect {
+                    Ok(ExternalAppFx::MediaDelete(request)) => {
+                        let mut out = Effects::new(&mut emitted, command.from, &mut d.present);
+                        self.execute_media_delete(command.from, request, &mut out);
+                        AppCommandOutcome::Completed
+                    }
                     Ok(ExternalAppFx::SessionEffect(effect)) => {
                         let mut out = Effects::new(&mut emitted, command.from, &mut d.present);
                         self.session_effect(effect, &mut out);
@@ -3321,6 +3704,10 @@ impl Bridge<'_> {
                         self.preference_effect(request, &mut out);
                         if self.controlled_failure().is_some() { AppCommandOutcome::Refused }
                         else { AppCommandOutcome::Completed }
+                    }
+                    Ok(ExternalAppFx::WatchParty(request)) => {
+                        self.execute_watch_party_request(request, now);
+                        AppCommandOutcome::Completed
                     }
                     Ok(ExternalAppFx::Catalog(request)) => {
                         self.catalog_effect(request);
@@ -3342,19 +3729,16 @@ impl Bridge<'_> {
                             }
                         }
                         Ok(ExternalAppFx::Player(request)) => {
-
                             let Some(resources) = resources else { return Some((command.id, AppCommandOutcome::Refused, emitted)) };
                             super::playback::execute_player_command(request, d, self, resources, now)
                         }
                         Ok(ExternalAppFx::Watchlist(request)) => {
-
                 let outcome = super::content::execute_watchlist_command(d, self, command.from,
                     request, command.return_state);
 
                 outcome
             }
             Ok(ExternalAppFx::Search(request)) => {
-
                 let outcome = super::content::execute_search_command(d, self, command.from,
                     request, command.return_state);
 
@@ -3458,6 +3842,329 @@ impl Rig<AppHost> for CommandRig<'_, '_, '_> {
     fn back_at_root(&mut self) { self.bridge.back_at_root(); }
 }
 
+struct ExtensionScreenAdapter {
+    inner: Box<dyn super::ExtensionScreen>,
+    entry: EntryId,
+}
+
+impl Machine<AppHost> for ExtensionScreenAdapter {
+    type Ev = ScreenEvent<AppHost>;
+    fn step(&mut self, ev: &Self::Ev, cx: &Cx<'_, AppHost>, fx: &mut Effects<'_, AppHost>) -> Handled {
+        use plx_machine::machine::{Edge, InputKind, Key, TextEdit};
+        use super::ExtensionInput;
+        let mut out = Vec::new();
+        let is_tick = matches!(ev, ScreenEvent::Tick(_));
+        let handled = match ev {
+            ScreenEvent::Enter(_) => self.inner.step(ExtensionInput::Enter, cx.measure, &mut out),
+            ScreenEvent::WillLeave(_) | ScreenEvent::Unmount => {
+                self.inner.step(ExtensionInput::Leave, cx.measure, &mut out)
+            }
+            ScreenEvent::Tick(t) => self.inner.step(
+                ExtensionInput::Tick { now_ms: t.ms, dt_us: t.dt_us },
+                cx.measure,
+                &mut out,
+            ),
+            ScreenEvent::FocusMoved { to, .. } => {
+                self.inner.step(ExtensionInput::FocusChanged(Some(to.elem)), cx.measure, &mut out)
+            }
+            ScreenEvent::Activate(elem) => self.inner.step(
+                ExtensionInput::PointerClick { elem: *elem, now_ms: cx.tick.ms },
+                cx.measure,
+                &mut out,
+            ),
+            ScreenEvent::PressCommit(_) => match cx.focus.current.filter(|key| key.entry == self.entry) {
+                Some(key) => self.inner.step(
+                    ExtensionInput::PointerClick { elem: key.elem, now_ms: cx.tick.ms },
+                    cx.measure,
+                    &mut out,
+                ),
+                None => Handled::No,
+            },
+            ScreenEvent::Input(ev) => match &ev.kind {
+                InputKind::Key { key: Key::Back, edge: Edge::Down, .. } => {
+                    self.inner.step(ExtensionInput::Back, cx.measure, &mut out)
+                }
+                InputKind::Key { key, edge, .. } => self.inner.step(
+                    ExtensionInput::Key { key: *key, edge: *edge, now_ms: cx.tick.ms },
+                    cx.measure,
+                    &mut out,
+                ),
+                InputKind::Text(TextEdit::Commit(text)) => {
+                    self.inner.step(ExtensionInput::Text(text), cx.measure, &mut out)
+                }
+                _ => Handled::No,
+            },
+            _ => Handled::No,
+        };
+        for act in out {
+            fx.push(Fx::App(AppFx::Loop(LoopReq::Extension(act))));
+        }
+        if handled == Handled::Yes {
+            if is_tick {
+                fx.note(plx_machine::present::PresentEvent::Motion);
+            } else {
+                fx.invalidate(plx_machine::present::Provenance::Input);
+            }
+        }
+        handled
+    }
+}
+
+impl Focusable<AppHost> for ExtensionScreenAdapter {
+    fn groups(&self, cx: &Cx<'_, AppHost>, out: &mut Vec<plx_ui::screen::GroupSpec>) {
+        self.inner.groups(cx.measure, out);
+    }
+    fn group_of(&self, key: &u32, _: &Cx<'_, AppHost>) -> Option<plx_machine::machine::GroupId> {
+        self.inner.group_of(*key)
+    }
+    fn neighbour(
+        &self,
+        from: FocusKey<u32>,
+        dir: plx_ui::screen::Dir,
+        _: &Cx<'_, AppHost>,
+    ) -> plx_ui::screen::Step<u32> {
+        self.inner.neighbour(from, dir)
+    }
+    fn place(&self, key: &u32, _: &Cx<'_, AppHost>, at: plx_ui::screen::At) -> Option<plx_ui::screen::Placed> {
+        self.inner.place(*key, at)
+    }
+    fn reconcile(&self, want: FocusKey<u32>, _: &Cx<'_, AppHost>) -> FocusKey<u32> {
+        self.inner.reconcile(want)
+    }
+    fn seat(
+        &self,
+        group: plx_machine::machine::GroupId,
+        placed: plx_ui::screen::Placed,
+        _: &Cx<'_, AppHost>,
+    ) -> FocusKey<u32> {
+        self.inner.seat(group, placed)
+    }
+    fn a11y(&self, key: &u32, _: &Cx<'_, AppHost>) -> Option<plx_ui::a11y::A11y<'_>> {
+        self.inner.a11y(*key)
+    }
+    fn a11y_elems(
+        &self,
+        g: plx_machine::machine::GroupId,
+        _: &Cx<'_, AppHost>,
+        out: &mut Vec<u32>,
+    ) {
+        self.inner.a11y_elems(g, out);
+    }
+    fn a11y_find(&self, path: &plx_ui::a11y::A11yPath, cx: &Cx<'_, AppHost>) -> Option<u32> {
+        self.inner
+            .a11y_find(path)
+            .or_else(|| plx_ui::a11y::default_walk(self, path, cx))
+    }
+}
+
+impl plx_ui::screen::Screen<AppHost> for ExtensionScreenAdapter {
+    fn name(&self) -> &'static str { self.inner.name() }
+    fn a11y_ns(&self) -> &'static str { self.inner.a11y_ns() }
+    fn state(&self) -> &dyn plx_machine::machine::LogicalState { self.inner.state() }
+    fn crumb(&self, _: &Cx<'_, AppHost>) -> Option<std::borrow::Cow<'_, str>> { None }
+    fn prepare(&mut self, _: &mut Budget, _: &Cx<'_, AppHost>) {}
+    fn draw(&mut self, f: &mut plx_ui::screen::DrawFrame<'_, '_, AppHost>) {
+        let mut painter = f.painter;
+        let mut out_stops = Vec::new();
+        let mut request_frame = false;
+        let focused = f.cx.focus.current.filter(|k| k.entry == self.entry).map(|k| k.elem);
+        self.inner.draw(super::ExtensionDrawArgs {
+            painter: &mut painter,
+            measure: f.cx.measure,
+            nav: f.route_navigation(),
+            is_visible_pass: f.is_visible_pass(),
+            request_frame: &mut request_frame,
+            page_alpha: f.page_alpha,
+            focused,
+            press: f.press,
+            now_ms: f.cx.tick.ms,
+            out_stops: &mut out_stops,
+        });
+        if request_frame {
+            f.request_frame();
+        }
+        for stop in out_stops {
+            f.stop(f.painter, stop);
+        }
+    }
+    fn render(&self) -> plx_ui::screen::RenderStrategy { plx_ui::screen::RenderStrategy::Page }
+}
+
+pub(crate) struct ExtensionMounter<'loan> {
+    inner: AppMounter,
+    ext: &'loan mut dyn super::ProductExtension,
+}
+
+impl plx_ui::screen::Mounter<AppHost> for ExtensionMounter<'_> {
+    fn mount(
+        &mut self,
+        id: InstanceId,
+        arg: &AppArg,
+        ret: &ReturnState<u32, PageMemory>,
+        cx: &Cx<'_, AppHost>,
+        fx: &mut Effects<'_, AppHost>,
+    ) -> Box<dyn plx_ui::screen::Screen<AppHost>> {
+        if let AppArg::Extension(kind) = arg {
+            let entry = match cx.owner {
+                plx_machine::machine::InputOwner::Entry(e) => e,
+                _ => EntryId(0),
+            };
+            if let Some(screen) = self.ext.mount_screen(*kind, entry) {
+                return Box::new(ExtensionScreenAdapter { inner: screen, entry });
+            }
+            return Box::new(plx_screens::registry::InertExtensionScreen);
+        }
+        self.inner.mount(id, arg, ret, cx, fx)
+    }
+}
+
+pub(crate) struct ExtensionRig<'loan, 'turn, 'owners, 'resources> {
+    command_rig: &'loan mut CommandRig<'turn, 'owners, 'resources>,
+    mounter: ExtensionMounter<'loan>,
+    actions: &'loan mut Vec<plx_screens::registry::ExtensionAction>,
+    pending_play: &'loan mut Option<super::PendingExtensionPlay>,
+}
+
+impl<'loan, 'turn, 'owners, 'resources> ExtensionRig<'loan, 'turn, 'owners, 'resources> {
+    fn new(
+        command_rig: &'loan mut CommandRig<'turn, 'owners, 'resources>,
+        ext: &'loan mut dyn super::ProductExtension,
+        actions: &'loan mut Vec<plx_screens::registry::ExtensionAction>,
+        pending_play: &'loan mut Option<super::PendingExtensionPlay>,
+    ) -> Self {
+        let inner = std::mem::take(command_rig.bridge.mounter);
+        Self {
+            command_rig,
+            mounter: ExtensionMounter { inner, ext },
+            actions,
+            pending_play,
+        }
+    }
+
+    fn with_synced_mounter<R>(
+        &mut self,
+        f: impl FnOnce(&mut CommandRig<'turn, 'owners, 'resources>) -> R,
+    ) -> R {
+        let _gate = super::run::ExtensionGateGuard::enter_with_actions(
+            self.mounter.ext,
+            self.pending_play,
+            self.actions,
+        );
+        std::mem::swap(&mut self.mounter.inner, self.command_rig.bridge.mounter);
+        let result = f(self.command_rig);
+        std::mem::swap(&mut self.mounter.inner, self.command_rig.bridge.mounter);
+        result
+    }
+}
+
+impl Drop for ExtensionRig<'_, '_, '_, '_> {
+    fn drop(&mut self) {
+        *self.command_rig.bridge.mounter = std::mem::take(&mut self.mounter.inner);
+    }
+}
+
+impl Rig<AppHost> for ExtensionRig<'_, '_, '_, '_> {
+    fn dispatch_tap(&mut self) -> plx_ui::dispatch::FrameObservers<'_, AppHost> {
+        self.command_rig.dispatch_tap()
+    }
+    fn split(&mut self) -> Split<'_, AppHost> {
+        let (views, measure) = self.command_rig.bridge.split_views_and_measure();
+        Split { mounter: &mut self.mounter, views, measure }
+    }
+    fn deliver(&mut self, to: MachineId, msg: &AppMsg, parts: &CxParts<u32>, fx: &mut Effects<'_, AppHost>) -> Handled {
+        self.with_synced_mounter(|rig| rig.deliver(to, msg, parts, fx))
+    }
+    fn deliver_from(
+        &mut self,
+        from: MachineId,
+        to: MachineId,
+        msg: &AppMsg,
+        parts: &CxParts<u32>,
+        fx: &mut Effects<'_, AppHost>,
+    ) -> Handled {
+        self.with_synced_mounter(|rig| rig.deliver_from(from, to, msg, parts, fx))
+    }
+    fn timer(&mut self, owner: MachineId, id: TimerId, parts: &CxParts<u32>, fx: &mut Effects<'_, AppHost>) {
+        self.with_synced_mounter(|rig| rig.timer(owner, id, parts, fx));
+    }
+    fn app_fx(&mut self, from: MachineId, fx: InlineAppFx, parts: &CxParts<u32>, out: &mut Effects<'_, AppHost>) {
+        self.with_synced_mounter(|rig| rig.app_fx(from, fx, parts, out));
+    }
+    fn app_return(&mut self, from: MachineId, ret: ReturnState<u32, PageMemory>) {
+        self.command_rig.app_return(from, ret);
+    }
+    fn app_command_done(
+        &mut self,
+        id: plx_machine::machine::AppCommandId,
+        from: MachineId,
+        outcome: plx_machine::machine::AppCommandOutcome,
+    ) {
+        self.command_rig.app_command_done(id, from, outcome);
+    }
+    fn run_yielded_app_command(
+        &mut self,
+        d: &mut Dispatcher<AppHost>,
+        report: &mut FrameReport,
+        tap: &mut dyn plx_ui::dispatch::Tap<AppHost>,
+    ) -> Option<u32> {
+        let completed = {
+            let _gate = super::run::ExtensionGateGuard::enter_with_actions(
+                self.mounter.ext,
+                self.pending_play,
+                self.actions,
+            );
+            std::mem::swap(&mut self.mounter.inner, self.command_rig.bridge.mounter);
+            let completed = self.command_rig.bridge.execute_yielded_command(
+                d,
+                Some(self.command_rig.resources),
+                self.command_rig.now,
+            );
+            std::mem::swap(&mut self.mounter.inner, self.command_rig.bridge.mounter);
+            completed
+        };
+        let (id, outcome, emitted) = completed?;
+        Some(
+            d.resume_app_command(self, id, outcome, emitted, report, tap)
+                .expect("the runner completes its taken FIFO head exactly once"),
+        )
+    }
+    fn system_keyboard(&mut self, up: bool) { self.command_rig.system_keyboard(up); }
+    fn adopt_system_keyboard(&mut self) { self.command_rig.adopt_system_keyboard(); }
+    fn navigation_presentation(&self, nav: &plx_ui::containers::Navigation<AppHost>) -> plx_ui::screen::NavPresentation {
+        self.command_rig.navigation_presentation(nav)
+    }
+    fn draw_chrome(
+        &mut self,
+        arg: &AppArg,
+        parts: &CxParts<u32>,
+        nav: plx_ui::screen::NavPresentation,
+        glass: Option<&mut plx_ui::frame::glass::GlassPlan>,
+        lifted: Option<u32>,
+    ) {
+        self.command_rig.draw_chrome(arg, parts, nav, glass, lifted);
+    }
+    fn bar_member_rect(&self, elem: u32, nav: plx_ui::screen::NavPresentation) -> Option<plx_ui::Rect> {
+        self.command_rig.bar_member_rect(elem, nav)
+    }
+    fn lift_bar_member(
+        &mut self,
+        elem: u32,
+        nav: plx_ui::screen::NavPresentation,
+        material: Option<plx_gfx::gfx::GlassFace>,
+        ground: &plx_ui::underlay::UnderlayField,
+    ) {
+        self.command_rig.lift_bar_member(elem, nav, material, ground);
+    }
+    fn surface_scope(&mut self) -> Option<plx_ui::popover::host::Live> { self.command_rig.surface_scope() }
+    fn log(&mut self, line: &str) { Rig::log(self.command_rig, line); }
+    fn prepare(&mut self, budget: &mut Budget, present: &mut Present) { self.command_rig.prepare(budget, present); }
+    fn ls2_pump(&mut self) { self.command_rig.ls2_pump(); }
+    fn opaque_route(&mut self, bound: bool) { self.command_rig.opaque_route(bound); }
+    fn clear_opaque_region(&mut self) { self.command_rig.clear_opaque_region(); }
+    fn now_us(&self) -> u64 { self.command_rig.now_us() }
+    fn back_at_root(&mut self) { self.command_rig.back_at_root(); }
+}
+
 impl Rig<AppHost> for Bridge<'_> {
     fn draw_chrome(&mut self, arg: &AppArg, _parts: &CxParts<u32>,
         nav: plx_ui::screen::NavPresentation,
@@ -3466,11 +4173,15 @@ impl Rig<AppHost> for Bridge<'_> {
         if !Self::draws_chrome_for(arg) { return; }
         let Some(glass) = glass else { return };
         let p = plx_ui::Painter::root().alpha(nav.chrome_alpha).translate(0.0, -nav.chrome_lift);
-        let chrome = self.retained.chrome.read(self.retained.strip.chip_expand_pos());
+        let chrome = self.retained.chrome.read_riding(self.retained.strip.chip_expand_pos(), self.retained.strip.room_expand_pos(), self.retained.strip.room_ride());
         self.retained.strip.draw(chrome.labels, p, glass.tab_band_mut(), nav);
         // The clock is a status on the bar, so it rides the bar's painter (the tuck, fade and lift)
         // and stays up when a menu consumes the chip below.
         if let Some(clock) = chrome.clock { plx_ui::widgets::draw_top_bar_clock(p, clock); }
+        if let Some(room) = chrome.room {
+            let chip = plx_ui::widgets::chip_cap(chrome.room_ride.clamp(0.0, 1.0), chrome.profile.name_w);
+            plx_ui::widgets::room_button::draw(p, room, chip, chrome.room_expand, self.retained.strip.room_wait_age(), glass.tab_face());
+        }
         // The chip a morphing menu consumed (`lifted`) is the lift's alone: left out here, it is not
         // under the dim and not in the host snapshot the panel's rim refracts.
         if lifted == Some(plx_ui::widgets::TAB_KEY_CHIP) { return; }
@@ -3485,7 +4196,7 @@ impl Rig<AppHost> for Bridge<'_> {
     /// through the host page's tuck (`presented`), exactly what [`Bridge::draw_chrome`] draws.
     fn bar_member_rect(&self, elem: u32, presented: plx_ui::screen::NavPresentation) -> Option<plx_ui::Rect> {
         (elem == plx_ui::widgets::TAB_KEY_CHIP).then(|| {
-            let chrome = self.retained.chrome.read(self.retained.strip.chip_expand_pos());
+            let chrome = self.retained.chrome.read(self.retained.strip.chip_expand_pos(), self.retained.strip.room_expand_pos());
             presented.chrome_rect(plx_ui::widgets::chip_cap(chrome.chip_expand.clamp(0.0, 1.0), chrome.profile.name_w))
         })
     }
@@ -3495,7 +4206,7 @@ impl Rig<AppHost> for Bridge<'_> {
     fn lift_bar_member(&mut self, elem: u32, presented: plx_ui::screen::NavPresentation,
         material: Option<plx_gfx::gfx::GlassFace>, ground: &plx_ui::underlay::UnderlayField) {
         if elem != plx_ui::widgets::TAB_KEY_CHIP { return; }
-        let chrome = self.retained.chrome.read(self.retained.strip.chip_expand_pos());
+        let chrome = self.retained.chrome.read(self.retained.strip.chip_expand_pos(), self.retained.strip.room_expand_pos());
         let p = plx_ui::Painter::root().alpha(presented.chrome_alpha).translate(0.0, -presented.chrome_lift);
         plx_ui::widgets::lift_profile_chip(p, chrome.profile, chrome.chip_expand, material, ground);
     }
@@ -3512,17 +4223,11 @@ impl Rig<AppHost> for Bridge<'_> {
         Some(plx_ui::popover::host::live())
     }
     fn split(&mut self) -> Split<'_, AppHost> {
+        let (views, measure) = Self::views_from(&self.retained, &self.stores, self.session);
         Split {
             mounter: self.mounter,
-            views: AppViews { inputs: &self.retained.screen_inputs, native_preview_available: self.retained.live_screen_inputs, clock: &self.retained.clock_facts, marker_prefs: self.retained.marker_prefs, auth: self.session.read(),
-                hubs: self.retained.hubs.view(),
-                listing: self.retained.listing.view(),
-                directory: self.retained.directory.view(),
-                section_hubs: self.retained.section_hubs.view(), search: self.retained.search.view(), metadata: self.stores.metadata_view(), person: self.stores.person_view(), collection: self.stores.collection_view(), livetv: self.stores.livetv_view(), subtitle_search: self.stores.subtitle_search_view(), session: &self.retained.playback,
-                transport_paused: self.retained.transport_paused,
-                today: self.retained.today, wall: self.retained.wall(), instant: self.retained.instant(), beneath: None,
-            },
-            measure: &self.retained.measure,
+            views,
+            measure,
         }
     }
     fn deliver_from(&mut self, from: MachineId, to: MachineId, msg: &AppMsg,
@@ -3551,7 +4256,6 @@ impl Rig<AppHost> for Bridge<'_> {
     fn app_fx(&mut self, from: MachineId, fx: InlineAppFx, _parts: &CxParts<u32>, out: &mut Effects<'_, AppHost>) {
         self.app_effect(from, fx, out);
     }
-
     fn app_command_done(&mut self, id: plx_machine::machine::AppCommandId, from: MachineId,
         outcome: plx_machine::machine::AppCommandOutcome) {
         if outcome != plx_machine::machine::AppCommandOutcome::Completed {
@@ -3619,6 +4323,43 @@ impl Rig<AppHost> for Bridge<'_> {
 }
 
 impl Bridge<'_> {
+    fn split_views_and_measure(&self) -> (AppViews<'_>, &dyn plx_machine::machine::Measure) {
+        Self::views_from(&self.retained, &self.stores, self.session)
+    }
+
+    fn views_from<'a>(
+        retained: &'a BridgeRetained,
+        stores: &'a plx_data::stores::Stores,
+        session: &'a plx_session::auth::owner::SessionMachine,
+    ) -> (AppViews<'a>, &'a dyn plx_machine::machine::Measure) {
+        (
+            AppViews {
+                inputs: &retained.screen_inputs,
+                native_preview_available: retained.live_screen_inputs,
+                clock: &retained.clock_facts,
+                marker_prefs: retained.marker_prefs,
+                auth: session.read(),
+                hubs: retained.hubs.view(),
+                listing: retained.listing.view(),
+                directory: retained.directory.view(),
+                section_hubs: retained.section_hubs.view(),
+                search: retained.search.view(),
+                metadata: stores.metadata_view(),
+                person: stores.person_view(),
+                collection: stores.collection_view(),
+                livetv: stores.livetv_view(),
+                subtitle_search: stores.subtitle_search_view(),
+                session: &retained.playback,
+                transport_paused: retained.transport_paused,
+                today: retained.today,
+                wall: retained.wall(),
+                instant: retained.instant(),
+                beneath: None,
+            },
+            &retained.measure,
+        )
+    }
+
     fn playback_trace_command(&mut self, from: MachineId, command: plx_os::playback_trace::Command)
         -> plx_os::playback_trace::Status {
         use plx_os::playback_trace::{self as trace, Command, Status};
@@ -3636,6 +4377,166 @@ impl Bridge<'_> {
                     SubmitError::StartFailed => Failure::StartFailed,
                 })
             }
+        }
+    }
+
+    pub(crate) fn watch_party_pump(
+        &mut self,
+        now: u32,
+        session: &mut plx_media::route::PlaybackSession,
+        adapter: &mut plx_media::player::adapter::PlayerAdapter,
+        in_player: bool,
+    ) -> Vec<super::watch_party_follow::FollowEffect> {
+        #[cfg(feature = "devtriggers")]
+        crate::dev::watch_party_trigger(self.watch_party, now);
+        self.watch_party.pump_with(now, &mut super::watch_party_player::LivePlayer { session, adapter, in_player });
+        self.watch_party.drain_feed();
+        self.publish_watch_party(now);
+        self.watch_party.take_following()
+    }
+
+    pub(crate) fn watch_party_background(&mut self, now: u32) {
+        self.watch_party.background(now);
+    }
+
+    pub(crate) fn watch_party_foreground(&mut self, now: u32) -> Option<i64> {
+        self.watch_party.foreground(now)
+    }
+
+    pub(crate) fn watch_party_launch(&mut self, now: u32) -> Option<super::watch_party::Launch> {
+        self.watch_party.launch(now)
+    }
+
+    pub(crate) fn watch_party_leave(&mut self, now: u32) {
+        self.watch_party.leave(now);
+    }
+
+    pub(crate) fn room_allows(&self) -> plx_appkit::player_hud::RoomAllows {
+        super::playback::room_allows(self.watch_party.seat())
+    }
+
+    pub(crate) fn seated_profile_title(&self) -> Option<&str> {
+        let inputs = &self.retained.screen_inputs;
+        match inputs.profile.user.as_ref() {
+            Some(user) => Some(user.title.as_str()),
+            None => inputs.settled.then_some(inputs.session.user.title.as_str()),
+        }
+    }
+
+    pub(crate) fn watch_party_notice_accepted(&self) -> bool {
+        let inputs = &self.retained.screen_inputs;
+        let seat = inputs.profile.seat();
+        let stored = plx_plex::plex::session::stored_watch_party_notice(&inputs.session, &seat);
+        stored >= Some(super::watch_party_ui::NOTICE_VERSION)
+            || self.retained.watch_party_notice_seat == Some((seat, inputs.profile.generation))
+    }
+
+    pub(crate) fn accept_watch_party_notice(&mut self) {
+        let profile = &self.retained.screen_inputs.profile;
+        self.retained.watch_party_notice_seat = Some((profile.seat(), profile.generation));
+        let version = super::watch_party_ui::NOTICE_VERSION;
+        let _ = super::preferences::keep_capability("watch party notice", move |write| {
+            plx_plex::plex::session::persist_profile_watch_party_notice(write, version)
+        });
+    }
+
+    pub(crate) fn watch_party_takes_presses(&self) -> bool {
+        self.watch_party.takes_presses()
+    }
+
+    pub(crate) fn watch_party_route(&mut self, now: u32, press: super::watch_party::Press) -> bool {
+        self.watch_party.route(now, press)
+    }
+
+    pub(crate) fn watch_party_leave_for_exit(&mut self, now: impl Fn() -> u32, sleep: impl Fn()) {
+        self.watch_party.leave_for_exit(now, sleep);
+    }
+
+    pub(crate) fn companion_set_identity(&mut self, tick_ms: u32, identity: super::companion::CompanionIdentity) {
+        self.companion.set_identity(tick_ms, identity);
+    }
+
+    pub(crate) fn companion_pump(
+        &mut self,
+        tick_ms: u32,
+        remote_control_on: bool,
+        session_ready: bool,
+        foreground: bool,
+        timeline: Option<super::companion::TimelineState>,
+    ) -> super::adapters::companion::CompanionPumpOut {
+        self.companion
+            .pump(tick_ms, remote_control_on, session_ready, foreground, timeline)
+    }
+
+    pub(crate) fn companion_sync_policy(
+        &mut self,
+        tick_ms: u32,
+        remote_control_on: bool,
+        session_ready: bool,
+        foreground: bool,
+    ) -> bool {
+        self.companion
+            .sync_policy(tick_ms, remote_control_on, session_ready, foreground)
+    }
+
+    pub(crate) fn companion_deliver_readout(&mut self, tick_ms: u32, timeline: super::companion::TimelineState) {
+        self.companion.deliver_readout(tick_ms, timeline);
+    }
+
+    pub(crate) fn companion_start_pq_refresh(
+        &mut self,
+        sid: plx_plex::plex::ServerId,
+        pq_id: String,
+        center_item_id: i64,
+    ) {
+        self.companion.start_pq_refresh(sid, pq_id, center_item_id);
+    }
+
+    pub(crate) fn companion_shutdown(&mut self, tick_ms: u32) {
+        self.companion.shutdown(tick_ms);
+    }
+
+    pub(crate) fn media_delete_poll(&mut self) -> Option<(MachineId, plx_screens::registry::MediaDeleteRequest, plx_plex::plex::DeleteResult)> {
+        let result = self.retained.media_delete.poll()?;
+        if result.2 == plx_plex::plex::DeleteResult::Deleted {
+            self.refresh_deleted_media_lists(result.1.sid);
+            self.retained.deleted_media.push(result.1.clone());
+        }
+        Some(result)
+    }
+
+    fn execute_media_delete(&mut self, from: MachineId, request: plx_screens::registry::MediaDeleteRequest,
+        out: &mut Effects<'_, AppHost>) {
+        let result = self.retained.media_delete.start(from, request);
+        out.push(Fx::Deliver(from, Delivery::Screen(ScreenEvent::App(AppMsg::MediaDelete(result)))));
+    }
+
+    /// A confirmed delete changes list membership. View-state read-back cannot remove missing
+    /// rows, so supersede retained list reads and reuse their ordinary server-backed open paths.
+    fn refresh_deleted_media_lists(&mut self, sid: plx_plex::plex::ServerId) {
+        use plx_data::stores::{search::SearchCmd, person::PersonCmd, collection::CollectionCmd};
+        let query = self.capture_search_publication().view().query().to_owned();
+        if !query.trim().is_empty() {
+            self.search_run(SearchCmd::Reset);
+            self.search_run(SearchCmd::SetQuery(query));
+        }
+        // Person and Search merge multiple servers. Reopening keeps their original subject and
+        // query while retiring every in-flight result that could still contain the deleted item.
+        if self.retained.pending_person_open.is_none() {
+            let person = self.stores.person_view().current().map(|p| PersonCmd::Open {
+                sid: p.sid, key: p.key.clone(), guid: p.guid.clone(), name: p.name.clone(), thumb: p.thumb.clone(),
+            });
+            if let Some(command) = person {
+                let owner = self.retained.person_owner;
+                self.person_run(PersonCmd::Reset);
+                self.person_run_from(owner, command);
+            }
+        }
+        let collection = self.stores.collection_view().current().filter(|c| c.id.sid == sid)
+            .map(|c| plx_data::collection::CollectionTarget { id: c.id.clone(), want: plx_data::collection::PAGE_SIZE });
+        if let Some(target) = collection {
+            self.collection_run(CollectionCmd::Reset);
+            self.collection_run(CollectionCmd::Open { target });
         }
     }
 
@@ -3762,12 +4663,18 @@ impl Bridge<'_> {
             }
             SessionFx::PublishProfile(publication) => {
                 if self.session.publication_is_current(&publication) {
+                    let published = std::sync::Arc::new(plx_plex::plex::session::CurrentProfile {
+                        user: publication.profile.clone(),
+                        generation: publication.scope.0,
+                        stamp: publication.stamp.clone(),
+                    });
                     if let Some(seat) = self.session_adapter.publish_profile(publication) {
                         let arrived = seat.clone();
                         if self.retained.seat_watch.arrive(seat) {
                             self.huds_refresh_for(&arrived);
                         }
                     }
+                    self.retained.published_profile = Some(published);
                     if let Some(io) = &mut self.retained.home_io {
                         io.profile = self.session_adapter.profile_resource_view().expect("controlled publisher");
                     }
@@ -3775,6 +4682,9 @@ impl Bridge<'_> {
             }
             SessionFx::Ready { epoch, scope, server, token, install } => {
                 if self.session.ready_is_current(epoch, scope) {
+                    if let Some(seat) = self.retained.seat_watch.refresh_if_settled() {
+                        self.huds_refresh_for(&seat);
+                    }
                     self.retained.session_ready = Some((epoch, scope, server, token, install));
                 }
             }
@@ -3896,9 +4806,11 @@ pub(crate) fn app_frame_with_tap(app: &mut super::App, tick: Tick, inputs: Vec<I
         playback: &mut super::playback::LivePlaybackResources,
                 repause_at: &mut app.repause_at, refresh_hubs: &mut app.refresh_hubs, ptr: &mut app.ptr,
                 rec: &mut app.rec, boot_initial: &mut app.boot_initial,
+                theme_music: &mut app.theme_music,
     }, tick, inputs, tap)
 }
 
+#[allow(dead_code)]
 pub(crate) fn frame_with_commands(
     d: &mut Dispatcher<AppHost>,
     rig: &mut Bridge,
@@ -3907,11 +4819,29 @@ pub(crate) fn frame_with_commands(
     inputs: Vec<InputEvent<u32>>,
     tap: &mut dyn plx_ui::dispatch::Tap<AppHost>,
 ) -> (&'static str, FrameReport) {
+    let mut no_ext = super::NoProductExtension;
+    let mut actions = Vec::new();
+    let mut pending_play = None;
+    frame_with_commands_ext(d, rig, resources, tick, inputs, tap, &mut no_ext, &mut actions, &mut pending_play)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn frame_with_commands_ext(
+    d: &mut Dispatcher<AppHost>,
+    rig: &mut Bridge,
+    resources: &mut super::content::CommandResources<'_>,
+    tick: Tick,
+    inputs: Vec<InputEvent<u32>>,
+    tap: &mut dyn plx_ui::dispatch::Tap<AppHost>,
+    ext: &mut dyn super::ProductExtension,
+    actions: &mut Vec<plx_screens::registry::ExtensionAction>,
+    pending_play: &mut Option<super::PendingExtensionPlay>,
+) -> (&'static str, FrameReport) {
     let _frame_scope = plx_base::task::FrameScope::enter();
     if matches!(d.top_arg(), Some(AppArg::Login | AppArg::Profiles)) && rig.session.needs_ready_commit() {
         execute_session_command(d, plx_session::auth::SessionCmd::TakeReady);
     }
-    frame_ingest(d, rig, resources, tick, inputs, |bridge| bridge.take_live_results(), tap)
+    frame_ingest_ext(d, rig, resources, tick, inputs, |bridge| bridge.take_live_results(), tap, ext, actions, pending_play)
 }
 
 pub(crate) type AppResults = Vec<(plx_machine::machine::Addr, AppMsg)>;
@@ -4035,6 +4965,7 @@ pub(crate) fn frame_with_results(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub(crate) fn frame_with_command_results(
     d: &mut Dispatcher<AppHost>,
     rig: &mut Bridge,
@@ -4044,21 +4975,78 @@ pub(crate) fn frame_with_command_results(
     take: impl FnOnce() -> AppResults,
     tap: &mut dyn plx_ui::dispatch::Tap<AppHost>,
 ) -> (&'static str, FrameReport) {
-    frame_ingest(d, rig, resources, tick, inputs, |_| take(), tap)
+    let mut no_ext = super::NoProductExtension;
+    let mut actions = Vec::new();
+    let mut pending_play = None;
+    frame_with_command_results_ext(d, rig, resources, tick, inputs, take, tap, &mut no_ext, &mut actions, &mut pending_play)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn frame_with_command_results_ext(
+    d: &mut Dispatcher<AppHost>,
+    rig: &mut Bridge,
+    resources: &mut super::content::CommandResources<'_>,
+    tick: Tick,
+    inputs: Vec<InputEvent<u32>>,
+    take: impl FnOnce() -> AppResults,
+    tap: &mut dyn plx_ui::dispatch::Tap<AppHost>,
+    ext: &mut dyn super::ProductExtension,
+    actions: &mut Vec<plx_screens::registry::ExtensionAction>,
+    pending_play: &mut Option<super::PendingExtensionPlay>,
+) -> (&'static str, FrameReport) {
+    frame_ingest_ext(d, rig, resources, tick, inputs, |_| take(), tap, ext, actions, pending_play)
 }
 
 /// Settle post-commit IO publications on the existing dispatcher FIFO and budget.
+#[allow(dead_code)]
 pub(crate) fn finish_product_turn(d: &mut Dispatcher<AppHost>, bridge: &mut Bridge,
     resources: &mut super::content::CommandResources<'_>, now: u32, report: &mut FrameReport) {
     finish_product_turn_with_tap(d, bridge, resources, now, report, &mut plx_ui::dispatch::NoTap);
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_product_turn_ext(
+    d: &mut Dispatcher<AppHost>,
+    bridge: &mut Bridge,
+    resources: &mut super::content::CommandResources<'_>,
+    now: u32,
+    report: &mut FrameReport,
+    ext: &mut dyn super::ProductExtension,
+    actions: &mut Vec<plx_screens::registry::ExtensionAction>,
+    pending_play: &mut Option<super::PendingExtensionPlay>,
+) {
+    finish_product_turn_with_tap_ext(d, bridge, resources, now, report, &mut plx_ui::dispatch::NoTap, ext, actions, pending_play);
+}
+
+#[allow(dead_code)]
 pub(crate) fn finish_product_turn_with_tap(d: &mut Dispatcher<AppHost>, bridge: &mut Bridge,
     resources: &mut super::content::CommandResources<'_>, now: u32, report: &mut FrameReport,
     tap: &mut dyn plx_ui::dispatch::Tap<AppHost>) {
-    d.finish_product_turn(&mut CommandRig { bridge, resources, now }, report, tap);
+    let mut no_ext = super::NoProductExtension;
+    let mut actions = Vec::new();
+    let mut pending_play = None;
+    finish_product_turn_with_tap_ext(d, bridge, resources, now, report, tap, &mut no_ext, &mut actions, &mut pending_play);
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_product_turn_with_tap_ext(
+    d: &mut Dispatcher<AppHost>,
+    bridge: &mut Bridge,
+    resources: &mut super::content::CommandResources<'_>,
+    now: u32,
+    report: &mut FrameReport,
+    tap: &mut dyn plx_ui::dispatch::Tap<AppHost>,
+    ext: &mut dyn super::ProductExtension,
+    actions: &mut Vec<plx_screens::registry::ExtensionAction>,
+    pending_play: &mut Option<super::PendingExtensionPlay>,
+) {
+    let mut command_rig = CommandRig { bridge, resources, now };
+    let mut ext_rig = ExtensionRig::new(&mut command_rig, ext, actions, pending_play);
+    d.finish_product_turn(&mut ext_rig, report, tap);
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn frame_ingest(
     d: &mut Dispatcher<AppHost>,
     rig: &mut Bridge,
@@ -4067,6 +5055,25 @@ fn frame_ingest(
     inputs: Vec<InputEvent<u32>>,
     take: impl FnOnce(&mut Bridge) -> AppResults,
     tap: &mut dyn plx_ui::dispatch::Tap<AppHost>,
+) -> (&'static str, FrameReport) {
+    let mut no_ext = super::NoProductExtension;
+    let mut actions = Vec::new();
+    let mut pending_play = None;
+    frame_ingest_ext(d, rig, resources, tick, inputs, take, tap, &mut no_ext, &mut actions, &mut pending_play)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn frame_ingest_ext(
+    d: &mut Dispatcher<AppHost>,
+    rig: &mut Bridge,
+    resources: &mut super::content::CommandResources<'_>,
+    tick: Tick,
+    inputs: Vec<InputEvent<u32>>,
+    take: impl FnOnce(&mut Bridge) -> AppResults,
+    tap: &mut dyn plx_ui::dispatch::Tap<AppHost>,
+    ext: &mut dyn super::ProductExtension,
+    actions: &mut Vec<plx_screens::registry::ExtensionAction>,
+    pending_play: &mut Option<super::PendingExtensionPlay>,
 ) -> (&'static str, FrameReport) {
     let _frame_scope = plx_base::task::FrameScope::enter();
     #[cfg(test)]
@@ -4083,8 +5090,10 @@ fn frame_ingest(
     if rig.retained.home_io.is_none() {
         plx_base::storage_worker::pump_retained();
         rig.land_session_cache(d);
+        rig.livetv_pump();
         let outcome = rig.browse_discover_pump();
         execute_endpoint_outcomes(d, outcome.endpoints);
+        rig.persist_server_catalog_if_changed();
     }
     // A Related window that landed is installed here, ahead of the notices below, so the Detail
     // page is told of it in the frame that first draws it (`MetadataStore::pump_related`).
@@ -4138,8 +5147,11 @@ fn frame_ingest(
     // Record committed navigation. Back can cancel a pending push, and a tab switch can
     // supersede a pending pop. Neither should change the remembered page before the floor.
     let previous = d.nav.top_page().map(|entry| entry.id);
+    let mut command_rig = CommandRig { bridge: rig, resources, now: tick.ms };
+    let mut ext_rig = ExtensionRig::new(&mut command_rig, ext, actions, pending_play);
     let report = plx_base::diag::spans::span("dframe", || d.frame_with(
-        &mut CommandRig { bridge: rig, resources, now: tick.ms }, tick, inputs, results, tap, false));
+        &mut ext_rig, tick, inputs, results, tap, false));
+    drop(ext_rig);
     rig.library_page_committed(d, previous, d.nav.top_page().map(|entry| entry.id));
     d.prune(&report.unmounted);
 
@@ -4310,7 +5322,7 @@ fn page_probe(d: &Dispatcher<AppHost>, rig: &Bridge) -> String {
         let position = home.grid_position::<AppHost>(focus, &cx);
         let (row, col) = position.map(|(r, c)| (r as i64, c as i64)).unwrap_or((-1, -1));
         let hf = match rig.retained.chrome.focus(focus) {
-            plx_ui::widgets::TopFocus::Chip => -1,
+            plx_ui::widgets::TopFocus::Chip | plx_ui::widgets::TopFocus::Room => -1,
             plx_ui::widgets::TopFocus::Pill(i) => -(i as i64 + 2),
             plx_ui::widgets::TopFocus::Away => focus.filter(|key| key.elem < 2).map_or(-1, |key| key.elem as i64),
         };
@@ -4379,6 +5391,7 @@ fn page_probe(d: &Dispatcher<AppHost>, rig: &Bridge) -> String {
         let top = rig.retained.chrome.focus(focus);
         let (zone, row, col, recent, card) = match top {
             plx_ui::widgets::TopFocus::Chip => ("Chip", -1i64, -1i64, -1i64, false),
+            plx_ui::widgets::TopFocus::Room => ("Room", -1i64, -1i64, -1i64, false),
             plx_ui::widgets::TopFocus::Pill(_) => ("Strip", -1i64, -1i64, -1i64, false),
             plx_ui::widgets::TopFocus::Away => search.probe(focus),
         };
@@ -4672,9 +5685,11 @@ pub(crate) fn player_section_up(d: &Dispatcher<AppHost>) -> bool {
 /// sits UNDER that route's own popovers (the account/item menu carries the same toggle there) —
 /// this is the player route catching up to a rule the rest of the app already keeps, now that one
 /// of its own panels carries a control too. Info and Chapters were surfaces when this rule was made and
-/// are sections now; the rule did not change, only where it reads them.
+/// are sections now; the rule did not change, only where it reads them. Nor while any other surface stands over the
+/// player: the Style editor row presents Settings' full-screen Subtitle style page there, and once the Tracks panel
+/// has faded nothing else held the panel back from painting over that page.
 pub(crate) fn player_diagnostics_visible(d: &Dispatcher<AppHost>) -> bool {
-    !player_overlay_up(d) && !player_section_up(d)
+    !player_overlay_up(d) && !player_section_up(d) && !d.surface_up()
 }
 
 /// Dismiss every player panel — the exit ritual's half of `close_player_overlays`.
@@ -4878,6 +5893,12 @@ pub(crate) fn open_account_menu(d: &mut Dispatcher<AppHost>) {
 /// Is the profile menu up (any phase)?
 pub(crate) fn account_menu_up(d: &Dispatcher<AppHost>) -> bool {
     surface_up(d, |a| matches!(a, AppArg::AccountMenu))
+}
+
+/// Is the fallback update panel up or already queued for presentation?
+pub(crate) fn update_panel_up(d: &Dispatcher<AppHost>) -> bool {
+    surface_up(d, |a| matches!(a, AppArg::UpdatePanel))
+        || d.has_parked_nav(|op| matches!(op, NavOp::Present(AppArg::UpdatePanel)))
 }
 
 /// The profile menu's own cursor, for the focus probe — the surface's state, read where the
@@ -5112,6 +6133,11 @@ pub(crate) fn show_page(d: &mut Dispatcher<AppHost>, want: AppArg) {
 /// **Stack a page** — a detail page, a person page, the player.
 pub(crate) fn nav_push(d: &mut Dispatcher<AppHost>, arg: AppArg) {
     d.request(MachineId::Nav, NavOp::Push(arg));
+}
+
+/// **Replace the top page** on the stack in-place.
+pub(crate) fn nav_replace(d: &mut Dispatcher<AppHost>, arg: AppArg) {
+    d.request(MachineId::Nav, NavOp::Replace(arg));
 }
 
 /// …with the outgoing page's `ReturnState` supplied rather than read off the engine, for a request
@@ -5666,6 +6692,16 @@ pub(crate) fn page_glides(d: &Dispatcher<AppHost>) -> bool {
     !d.surface_up() && d.owns_input() && d.top_screen().is_some_and(|screen| screen.glides())
 }
 
+/// **The held-direction repeat cadence of the active page**, in ms (`Screen::held_step_ms`).
+/// `None` while any surface is up (surfaces keep the loop's default gate or pace themselves)
+/// or when the page declares no faster cadence.
+pub(crate) fn held_step_ms(d: &Dispatcher<AppHost>) -> Option<u32> {
+    if d.surface_up() || !d.owns_input() {
+        return None;
+    }
+    d.top_screen()?.held_step_ms()
+}
+
 pub(crate) fn owns_input(d: &Dispatcher<AppHost>) -> bool {
     d.surface_up() || d.owns_input()
 }
@@ -6195,11 +7231,67 @@ mod sort_filter_vocabulary_route_tests;
 #[path = "account_menu_route_tests.rs"]
 mod account_menu_route_tests;
 #[cfg(test)]
+#[path = "room_button_route_tests.rs"]
+mod room_button_route_tests;
+#[cfg(test)]
 #[path = "card_rest_route_tests.rs"]
 mod card_rest_route_tests;
 #[cfg(test)]
 #[path = "deep_shelves_route_tests.rs"]
 mod deep_shelves_route_tests;
+
+#[cfg(test)]
+mod media_delete_refresh_tests {
+    use plx_data::stores::{collection::CollectionCmd, person::PersonCmd, search::SearchCmd};
+
+    #[test]
+    fn confirmed_delete_retires_retained_list_membership_without_changing_the_subjects() {
+        let _serial = plx_base::testlock::serial();
+        let session = plx_plex::plex::session::TempSession::new("media-delete-refresh");
+        session.watching("synthetic-delete-refresh");
+        plx_plex::plex::reset_servers_for_test();
+        let sid = plx_plex::plex::register_for_test("delete-refresh", "127.0.0.1", 9, "synthetic", "fixture");
+        let mut ownership = crate::app::runtime_owners::Harness::new(|| 0);
+        let mut bridge = ownership.bridge();
+        let item = plx_data::pms::PmsMovie { sid, rk: "42".into(), title: "Disposable item".into(), ..Default::default() };
+        bridge.search_run(SearchCmd::SetQuery("disposable".into()));
+        bridge.stores.search.publish_shelves_for_test(vec![plx_data::search::Shelf {
+            epoch: 0, window: Default::default(), kind: plx_data::search::Kind::Movie,
+            items: vec![plx_data::search::Item::Media(item.clone())],
+        }]);
+        let query_epoch = bridge.stores.search.query_gen();
+        bridge.person_run(PersonCmd::Open { sid, key: "7".into(), guid: String::new(), name: "Actor".into(), thumb: String::new() });
+        bridge.stores.person.install_for_test(vec![item.clone()], Vec::new());
+        let id = plx_plex::plex::collections::CollectionRef::by_tag(sid, 1, 7, "Disposable collection");
+        bridge.collection_run(CollectionCmd::Open { target: plx_data::collection::CollectionTarget {
+            id: id.clone(), want: plx_data::collection::PAGE_SIZE,
+        }});
+        bridge.stores.collection.install_for_test(vec![item], plx_data::collection::CollectionStatus::Ready);
+        let generation = bridge.stores.collection.generation_for_test();
+
+        bridge.refresh_deleted_media_lists(sid);
+
+        assert_eq!(bridge.stores.search.query(), "disposable");
+        assert!(bridge.stores.search.query_gen() > query_epoch, "retire in-flight search results");
+        assert!(bridge.stores.search.held_keys().is_empty(), "a missing tile must not remain actionable");
+        assert_eq!(bridge.stores.search.state(), plx_data::search::State::Searching);
+        let person = bridge.stores.person_view();
+        assert_eq!(person.current().unwrap().key, "7");
+        assert!(person.current().unwrap().shelves.iter().all(|shelf| shelf.items.is_empty()));
+        let collection = bridge.stores.collection_view();
+        let current = collection.current().unwrap();
+        assert_eq!(current.id, id);
+        assert!(current.generation() > generation, "retire in-flight collection pages");
+        assert_eq!(current.loaded_rows().count(), 0);
+        assert_eq!(current.status, plx_data::collection::CollectionStatus::Loading);
+
+        let other = plx_plex::plex::register_for_test("other-delete-refresh", "127.0.0.1", 9, "synthetic", "fixture");
+        let generation = current.generation();
+        bridge.refresh_deleted_media_lists(other);
+        assert_eq!(bridge.stores.collection_view().current().unwrap().generation(), generation,
+            "another server's collection must remain intact");
+    }
+}
 
 #[cfg(test)]
 mod preference_effect_tests {
@@ -6320,8 +7412,7 @@ mod screen_input_publication_tests {
         assert_eq!(bridge.retained.screen_inputs.install_language, chosen);
         plx_base::devtrig::with_private_triggers(|| {
             let ps = plx_media::route::PlaybackSession::IDLE;
-            let path = plx_base::devtrig::path("failtest");
-            std::fs::write(&path, "policy").unwrap();
+            plx_base::devtrig::write_test_file("failtest", "policy");
             let _step = plx_base::step::StepScope::enter();
             assert!(!bridge.publish_player_presentation(&ps), "controlled capture must perform no IO");
             assert_eq!(bridge.retained.screen_inputs.player_presentation, Default::default());
@@ -6352,6 +7443,67 @@ mod screen_input_publication_tests {
         ps.install_backends(BackendSet::BOTH);
         assert!(!bridge.publish_player_presentation(&ps), "a controlled host publishes nothing");
         assert_eq!(bridge.retained.screen_inputs.backends, BackendSet::NONE);
+    }
+
+    #[test]
+    fn the_party_view_reaches_the_screen_inputs_only_when_it_changes() {
+        let _serial = plx_base::testlock::serial();
+        let mut owner = crate::app::runtime_owners::Harness::new(|| 0);
+        let mut bridge = owner.bridge();
+        bridge.publish_watch_party(1000);
+        assert!(!bridge.publish_watch_party(1000), "an unchanged view outside a room publishes nothing");
+        *bridge.watch_party = crate::app::watch_party::WatchParty::in_room_for_test();
+        let revision = bridge.retained.screen_inputs.revision;
+        assert!(bridge.publish_watch_party(1000));
+        assert_eq!(bridge.retained.screen_inputs.watch_party.code, "K7M-Q2X");
+        assert_eq!(bridge.retained.screen_inputs.revision, revision,
+            "a room is not a session landing: pages that rebuild on one would jump at every room event");
+        assert!(!bridge.publish_watch_party(1500), "the same room later on is the same view");
+        bridge.watch_party.leave(2000);
+        bridge.watch_party.pump(2000);
+        bridge.retained.live_screen_inputs = false;
+        assert!(!bridge.publish_watch_party(2000), "a controlled host publishes nothing");
+        assert_eq!(bridge.retained.screen_inputs.watch_party.code, "K7M-Q2X");
+    }
+
+    #[test]
+    fn the_notice_answered_in_memory_belongs_to_that_sign_in_only() {
+        use plx_plex::plex::session::{CurrentProfile, UserRef};
+        let _serial = plx_base::testlock::serial();
+        let mut owner = crate::app::runtime_owners::Harness::new(|| 0);
+        let mut bridge = owner.bridge();
+        let sam = |generation: u32| {
+            std::sync::Arc::new(CurrentProfile {
+                generation,
+                user: Some(UserRef { uuid: "sam".to_owned(), title: "Sam".to_owned(), ..UserRef::default() }),
+                stamp: "account".to_owned(),
+            })
+        };
+        bridge.retained.screen_inputs.profile = sam(1);
+        assert!(!bridge.watch_party_notice_accepted());
+        bridge.accept_watch_party_notice();
+        assert!(bridge.watch_party_notice_accepted());
+        bridge.retained.screen_inputs.profile = sam(2);
+        assert!(!bridge.watch_party_notice_accepted(), "signing out and in again asks again");
+        bridge.accept_watch_party_notice();
+        bridge.retained.screen_inputs.profile = std::sync::Arc::new(CurrentProfile { generation: 3, user: None, stamp: String::new() });
+        assert!(!bridge.watch_party_notice_accepted(), "signed out, nobody inherits it");
+    }
+
+    #[test]
+    fn an_accepted_notice_counts_for_the_seat_at_once_and_the_view_says_it_is_due_until_then() {
+        let _serial = plx_base::testlock::serial();
+        let mut owner = crate::app::runtime_owners::Harness::new(|| 0);
+        let mut bridge = owner.bridge();
+        *bridge.watch_party = crate::app::watch_party::WatchParty::in_room_for_test();
+        assert!(!bridge.watch_party_notice_accepted());
+        bridge.publish_watch_party(1000);
+        assert!(bridge.retained.screen_inputs.watch_party.notice_due);
+        bridge.execute_watch_party_request(plx_appkit::watch_party::WatchPartyReq::AcceptNotice, 1000);
+        assert!(bridge.watch_party_notice_accepted());
+        assert!(bridge.publish_watch_party(1000), "the answer is a visible change");
+        assert!(!bridge.retained.screen_inputs.watch_party.notice_due);
+        assert_eq!(bridge.retained.screen_inputs.watch_party.failure, None, "accepting is not a call");
     }
 
     #[test]
@@ -6630,3 +7782,120 @@ mod screen_input_cache_revision_tests {
 #[cfg(test)]
 #[path = "person_boundary_tests.rs"]
 mod person_boundary_tests;
+
+#[cfg(all(test, unix))]
+mod server_catalog_write_suppression_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestoreDirMode(std::path::PathBuf);
+    impl Drop for RestoreDirMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    fn channel(sid: plx_plex::plex::ServerId, vcn: &str) -> plx_data::livetv::Channel {
+        plx_data::livetv::Channel {
+            sid,
+            dvr: "7".into(),
+            channel: format!("C{vcn}"),
+            vcn: vcn.into(),
+            name: format!("Ch {vcn}"),
+            thumb: String::new(),
+            airings: Default::default(),
+        }
+    }
+
+    #[test]
+    fn unwritable_session_dir_suppresses_repeated_server_catalog_writes() {
+        let _serial = plx_base::testlock::serial();
+        let session_guard = plx_plex::plex::session::TempSession::new("catalog-readonly-no-spin");
+        session_guard.seated("", "tok-ro");
+        assert!(plx_plex::plex::session::update(|cur| {
+            let mut next = cur.clone();
+            next.client_id = "cid-ro".into();
+            Some(next)
+        }));
+        plx_plex::plex::reset_servers_for_test();
+        let sid = plx_plex::plex::register_for_test("mac-ro", "127.0.0.1", 9, "tok-ro", "cid-ro");
+        let mut owner = crate::app::runtime_owners::Harness::new(|| 1_000);
+        let dir = session_guard.path().parent().expect("temp dir").to_path_buf();
+
+        {
+            let mut bridge = owner.bridge();
+            bridge.livetv_pump();
+            let _ = bridge.browse_discover_pump();
+            bridge.stores.livetv.install_for_test(vec![channel(sid, "101")]);
+        }
+
+        // Declared after `session_guard` so `RestoreDirMode::drop` restores 0o700 before `TempSession::drop` removes the dir.
+        let _restore = RestoreDirMode(dir.clone());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).expect("chmod 0o500");
+        if std::fs::OpenOptions::new().create_new(true).write(true).open(dir.join("probe")).is_ok() {
+            let _ = std::fs::remove_file(dir.join("probe"));
+            plx_plex::plex::reset_servers_for_test();
+            return;
+        }
+
+        {
+            let mut bridge = owner.bridge();
+            bridge.persist_server_catalog_if_changed();
+            assert!(bridge.retained.pending_catalog_write.is_some(), "first persist attempt is enqueued");
+        }
+        plx_base::storage_worker::drain_for_test();
+        {
+            let mut bridge = owner.bridge();
+            bridge.persist_server_catalog_if_changed();
+            assert!(bridge.retained.pending_catalog_write.is_none());
+            assert!(bridge.retained.last_catalog_failed.is_some());
+            assert!(bridge.retained.last_catalog_written.is_none());
+            assert!(plx_plex::plex::session::peek_settled().is_none(), "failed write drops cache");
+        }
+
+        let need = plx_plex::plex::session::refresh_need().expect("dropped cache needs refresh");
+        let outcome = plx_base::storage_worker::submit_retained(
+            plx_plex::plex::session::refresh_cache_job(need.generation),
+        )
+        .wait_blocking()
+        .expect("refresh completes");
+        assert!(!matches!(outcome, plx_plex::plex::session::CacheRefreshOutcome::Refused));
+        assert!(plx_plex::plex::session::peek_settled().is_some());
+        let gen_after_refresh = plx_plex::plex::session::visible_generation();
+
+        for _ in 0..5 {
+            let mut bridge = owner.bridge();
+            bridge.persist_server_catalog_if_changed();
+            assert!(
+                bridge.retained.pending_catalog_write.is_none(),
+                "same failed catalog must remain suppressed after RefreshCache reload"
+            );
+            assert_eq!(plx_plex::plex::session::visible_generation(), gen_after_refresh);
+            assert!(plx_plex::plex::session::peek_settled().is_some());
+        }
+
+        drop(_restore);
+        {
+            let mut bridge = owner.bridge();
+            bridge.stores.livetv.install_for_test(vec![channel(sid, "101"), channel(sid, "102")]);
+            bridge.persist_server_catalog_if_changed();
+            assert!(
+                bridge.retained.pending_catalog_write.is_some(),
+                "changed catalog clears suppression and retries write"
+            );
+        }
+        plx_base::storage_worker::drain_for_test();
+        {
+            let mut bridge = owner.bridge();
+            bridge.persist_server_catalog_if_changed();
+            assert!(bridge.retained.last_catalog_written.is_some());
+            assert!(bridge.retained.last_catalog_failed.is_none());
+            let snap = plx_plex::plex::session::peek();
+            let seat = plx_plex::plex::session::current_seat();
+            let persisted = plx_plex::plex::session::stored_server_catalog(&snap, &seat);
+            assert_eq!(persisted.len(), 1);
+            assert_eq!(persisted[0].live_tv_channels, Some(2));
+        }
+
+        plx_plex::plex::reset_servers_for_test();
+    }
+}

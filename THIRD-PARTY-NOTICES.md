@@ -173,7 +173,8 @@ The upstream headers credit, and we reproduce, the following derivations:
 The following SVG icons are compiled into the binary. All are visually modified from upstream
 (stroke width and/or colour); modifications are stated where the licence requires it.
 
-**Google Material Design Icons** — the `person` icon (`assets/icons/user.svg`)
+**Google Material Design Icons** — the `person` and `group` icons (`assets/icons/user.svg`,
+`assets/icons/group.svg`)
 Copyright Google LLC. Licence: **Apache License 2.0** (`licenses/Apache-2.0.txt`).
 *Modified*: the transparent bounding-box path was removed and an explicit white fill added.
 The upstream repository contains no `NOTICE` file, so no NOTICE content is propagated.
@@ -295,6 +296,21 @@ Their runs are shaped by the bundled ASS renderer's UI text surface (HarfBuzz, F
 FreeType, section 1.2), so Arabic, Persian, Urdu and Hebrew titles draw joined and in reading
 order instead of as empty boxes.
 
+**Subtitle font** — `subfont-arimo-bold.ttf`
+The face the subtitle Font choice offers besides Inter and the television's own LG Display (which is
+read from the set and not shipped): the upstream static Bold TrueType, shipped byte for byte
+(**unmodified**):
+
+- **Arimo Bold** — Copyright 2026 The Arimo Project Authors (https://github.com/googlefonts/arimo).
+  sha256 `d7a8b187cf8444d4cfee102e8eae9e3043682fd5106d5d33ed677fe268a0e2ba`.
+
+Licence: **SIL Open Font License 1.1**; the font's copyright statement and the licence text ship in
+this package as `OFL-subtitle-fonts.txt`. The copyright statement declares no **Reserved Font
+Name**, so the family name is retained.
+
+*Why it ships:* text subtitles are drawn in the face the viewer picks (`player::text_style`'s
+`FontFace`); letters a face lacks fall back to Inter and the Noto subtitle faces above.
+
 ### 2.4 Rust code statically linked into `plxnative`
 
 The application core is Rust. The Rust standard library (the pinned stable toolchain's
@@ -308,7 +324,7 @@ stated; election does not alter your rights under the other arms.
 
 | Package | Version(s) | Declared licence | Copyright |
 |---|---|---|---|
-| The Rust standard library (`core`, `alloc`, `std`, `panic_unwind`, `unwind`, and the `rustc-std-workspace-*` shims) | rustc 1.100.0 (0ef1bc386 2026-11-09) | MIT OR Apache-2.0 | The Rust Project Developers |
+| The Rust standard library (`core`, `alloc`, `std`, `panic_unwind`, `unwind`, and the `rustc-std-workspace-*` shims) | rustc 1.100.1 (20ddd0171 2026-11-25) | MIT OR Apache-2.0 | The Rust Project Developers |
 | — its in-tree backtrace support (`library/backtrace`) | 0.3.76 | MIT OR Apache-2.0 | 2014 Alex Crichton |
 | — its in-tree mpmc channels (`library/std/src/sync/mpmc`) | in-tree | MIT OR Apache-2.0 | 2019 The Crossbeam Project Developers |
 | addr2line | 0.27.1 | Apache-2.0 OR MIT | The `addr2line` authors |
@@ -375,7 +391,7 @@ stated; election does not alter your rights under the other arms.
 | tap | 1.0.1 | Copyright (c) 2017 Elliot Linder |
 | wyz | 0.5.1 | Copyright (c) 2018 myrrlyn (Alexander Payne) |
 | zmij | 1.0.21 | David Tolnay (a Rust port of Victor Zverovich's C++ `zmij`) |
-| rust-lang/libm — compiled *inside* `compiler_builtins` and exposed as intrinsics on this target | as vendored in rustc 1.100.0 | (c) 2018 Jorge Aparicio; musl libc (c) 2005-2020 Rich Felker, et al.; CORE-MATH; and the fdlibm-derived notice: (c) 1993, 2004 Sun Microsystems; (c) 2003-2011 David Schultz; (c) 2003-2009 Steven G. Kargl; (c) 2003-2009 Bruce D. Evans; (c) 2008 Stephen L. Moshier; (c) 2017-2018 Arm Limited |
+| rust-lang/libm — compiled *inside* `compiler_builtins` and exposed as intrinsics on this target | as vendored in rustc 1.100.1 | (c) 2018 Jorge Aparicio; musl libc (c) 2005-2020 Rich Felker, et al.; CORE-MATH; and the fdlibm-derived notice: (c) 1993, 2004 Sun Microsystems; (c) 2003-2011 David Schultz; (c) 2003-2009 Steven G. Kargl; (c) 2003-2009 Bruce D. Evans; (c) 2008 Stephen L. Moshier; (c) 2017-2018 Arm Limited |
 
 <!-- END GENERATED notices:mit-only -->
 
@@ -509,7 +525,7 @@ enable it) — verified absent from the binary. `rustc-literal-escaper`, `proc_m
 
 ### 2.6 Native crash capture
 
-**Sentry Native 0.17.6** — Copyright (c) 2019 Sentry and individual contributors. Licence:
+**Sentry Native 0.17.8** — Copyright (c) 2019 Sentry and individual contributors. Licence:
 **MIT** (`licenses/MIT.txt`). Its client library is statically linked into `plxnative`; the
 out-of-process `sentry-crash` handler is shipped beside it. The handler is built with its HTTP
 transport disabled: it writes a crash envelope for PlxNative's consent-aware sender to deliver on
@@ -534,11 +550,15 @@ header comments.
 a television whose trust store predates the 2025 roots cannot verify a chain that ends in
 ISRG Root YR or YE. For a `*.plex.direct` host whose verification against the television's own
 store failed for that reason, the application retries once against this file, with the
-certificate chain, its dates and the host name all still checked. It is offered for no other host
-name, and only after the television's own store has said no (for ten minutes after it has verified a
+certificate chain, its dates and the host name all still checked. Among Plex requests it is offered for
+no other host name, and only after the television's own store has said no (for ten minutes after it has verified a
 host, a request to that host starts there instead of repeating the handshake the store failed). A
 redirect is a request of its own, verified against the television's own store, and is offered this
 file only if its target is itself a `*.plex.direct` name that fails the same way.
+
+The Watch Party runtime's `wss://` connections to the Open Watch Party relays (2.9) take the same
+retry, for any host name: when the television's own store lacks the issuer, the connection is
+retried once against this file (`rust-modules/net/src/net/connect_only.rs`).
 
 ### 2.8 The Tizen package: SDL2, SDL2_ttf and FreeType, statically linked into `libplx.so`, and the ASS renderer beside it
 
@@ -606,7 +626,8 @@ outside `lib/`, so a new assembly or native library needs an entry in this secti
 - **2.1 Pinned C source (nanosvg): applies as written.** `svg.o` is linked into `libplx.so`.
 - **2.2 Icon artwork: applies as written.** The icons are compiled into the library (`include_str!`).
 - **2.3 Fonts: applies as written.** Inter (`res/appfont.ttf`, `res/appfont-bold.ttf`), the Noto CJK, Emoji, Arabic and Hebrew faces
-  (`res/appfont-*.ttf`), the Noto Sans script faces and their manifest (`res/fonts/subs/`) and `res/OFL.txt` are staged.
+  (`res/appfont-*.ttf`), Arimo (`res/subfont-arimo-bold.ttf`), the Noto Sans script faces and their manifest (`res/fonts/subs/`),
+  `res/OFL.txt`, and `res/OFL-subtitle-fonts.txt` are staged.
 - **2.4 Rust code: applies as written.** The same crates, built for `x86_64-unknown-linux-gnu`.
 - **2.5 Compiler runtime fragments: does not apply.** The startup objects named there are the webOS NDK's and `src/compat/getauxval.c` is built for
   32-bit ARM Linux only. This library is linked by the build host's own compiler; GCC's startup objects, if that compiler is GCC, are under the
@@ -614,6 +635,7 @@ outside `lib/`, so a new assembly or native library needs an entry in this secti
 - **2.6 Native crash capture: does not apply.** The webOS platform declares the Sentry Native symbols. The Tizen package has no native crash handler.
 - **2.7 Public CA root certificates: does not apply.** `le-roots.pem` is not staged.
 - **2.8** (this section): the Tizen package's own entry for SDL2, SDL2_ttf and FreeType, and where it carries the 1.2 renderer.
+- **2.9 The Open Watch Party relay list: applies as written.** It is part of `plx_owp`, which the library links.
 - **3 Dynamically linked: applies with a difference.** It describes the webOS television's libraries. For the Tizen package every library below
   is the Tizen image's own, at that image's versions (none is the table's), and none is distributed here: glibc and `libgcc_s.so.1` (linked,
   `DT_NEEDED`); `libGLESv2.so.2` (linked, required; see 4); libcurl, `libEGL.so.1`, `libecore_wl2.so.1`, `libecore_input.so.1`, `libwayland-egl.so.1`,
@@ -631,14 +653,24 @@ outside `lib/`, so a new assembly or native library needs an entry in this secti
   The `.tpk` ships the same `licenses/*.txt` set under `res/licenses/` (and `LICENSE`, `LICENSING.md`, `TRADEMARKS.md` beside them rather than at a
   package root); the texts this package's contents need are `Zlib.txt` and `FreeType.txt` (this section and 1.2), `libass-ISC.txt`,
   `HarfBuzz-Old-MIT.txt` and `libunibreak-Zlib.txt` (1.2), `MIT.txt`, `Apache-2.0.txt`, `LLVM-exception.txt`, `Unicode-3.0.txt`, `ICU4X.txt`,
-  `libm.txt` and `qrcodegen.txt` (2.2, 2.4), `LGPL-2.1.txt` (1.2's FriBidi, 1.3), and `res/OFL.txt` (2.3). `verify_tpk` refuses a package without
+  `libm.txt` and `qrcodegen.txt` (2.2, 2.4, 2.9), `LGPL-2.1.txt` (1.2's FriBidi, 1.3), `res/OFL.txt`, and `res/OFL-subtitle-fonts.txt` (2.3). `verify_tpk` refuses a package without
   the 1.2 texts.
 - **6 Deliberately not listed: applies as written.** libjpeg-turbo (looked up in the application directory by the dev capture, and not staged),
-  jsmpeg and the Open Watch Party data are not in the `.tpk` either (nothing of them is staged or linked).
+  jsmpeg and the Open Watch Party test data are not in the `.tpk` either (nothing of them is staged or linked).
 - **Source-only attribution: applies with a difference.** The Frank Muller paragraph applies as written, and the last paragraph (no SDL2, GLES2 or KHR headers or
   sources in the repository) names this package's SDL2, SDL2_ttf and FreeType (this section). The first paragraph (the historical polyfill archive, checked by `ci/check-link-evidence.py` and `ci/check-packaged-elf.py`)
   is the webOS ELF's; `tizen-verify` checks this library's `DT_NEEDED`, undefined symbols, exports and static SDL/SDL_ttf/FreeType symbols, which is not
   the exact-linker-input proof `ci/check-link-evidence.py` gives the webOS ELF.
+
+### 2.9 The Open Watch Party public relay list
+
+**`relays.json`** — the list of the public Open Watch Party relays, copied unchanged from
+[edde746/openwatchparty](https://github.com/edde746/openwatchparty) at revision `d8c3c2abc753`.
+Licence: **Apache-2.0** (`licenses/Apache-2.0.txt`; the repository's own copy is
+`rust-modules/owp/fixtures/LICENSE`). It is compiled into `plx_owp` (`EMBEDDED_PUBLIC_LIST`): a watch
+party starts from it until its first refresh (SDK.md §3.1). A release `plxnative` starts a watch party on
+the public relays once the viewer has accepted the privacy notice, so the list is installed with it. The rest of
+`rust-modules/owp/fixtures/` is test data and is not installed (section 6).
 
 ---
 
@@ -706,7 +738,7 @@ runtime notices listed below:
 |---|---|
 | `licenses/LGPL-2.1.txt` | FFmpeg, FriBidi, GLib, GNU C Library (§1) — GNU Lesser General Public License, version 2.1 |
 | `licenses/MIT.txt` | Feather Icons, Heroicons, the MIT-elected Rust packages, Sentry Native and libunwind (§2.2, §2.4, §2.6). One copy of the MIT text; the copyright holders it refers to are the ones named in this file |
-| `licenses/Apache-2.0.txt` | Google Material Design Icons; calendrical_calculations; moxcms; pxfm; compiler_builtins (§2.2, §2.4) |
+| `licenses/Apache-2.0.txt` | Google Material Design Icons; calendrical_calculations; moxcms; pxfm; compiler_builtins; the Open Watch Party relay list (§2.2, §2.4, §2.9) |
 | `licenses/LLVM-exception.txt` | compiler_builtins (§2.4) |
 | `licenses/Unicode-3.0.txt` | Unicode Character Database tables in Rust `core` (§2.4) — UNICODE LICENSE V3, "Copyright © 1991-2024 Unicode, Inc." |
 | `licenses/ICU4X.txt` | ICU4X runtime code and compiled locale data, including its Unicode and IBM notices (§2.4) |
@@ -739,15 +771,15 @@ package, and therefore carry no obligation discharged here: **libjpeg-turbo**
 (`libturbojpeg.so.0`, copied to developer televisions by the development deploy step only),
 **jsmpeg** (a host-side development tool; `tools/stream-screen.py` downloads it at the upstream commit
 `ci/dependencies.json` pins, so no copy of it is in the repository; its licence is `licenses/jsmpeg.txt`), and
-the **Open Watch Party** conformance data described below. None of the three is present in the installed application.
+the **Open Watch Party** conformance data described below. None of the three is present in the installed application,
+apart from the relay list of the third that a build may carry (§2.9).
 
 The Open Watch Party data in `rust-modules/owp/fixtures/` holds test vectors,
 descriptor and `setMedia` examples and the public relay list, copied unchanged from
 [edde746/openwatchparty](https://github.com/edde746/openwatchparty) at revision `d8c3c2abc753`
 (Apache-2.0, its text in `rust-modules/owp/fixtures/LICENSE`, the file list and hashes in that
-directory's `README.md`). The `plx_owp` tests read them; the application does not link `plx_owp`, so
-none of it is installed. The relay list `relays.json` is compiled into `plx_owp` and moves to §2 when
-the application links it.
+directory's `README.md`). The `plx_owp` tests read them, and none of them is installed except the relay
+list `relays.json`, which is compiled into `plx_owp` and which a build may carry (§2.9).
 
 ## Source-only attribution
 

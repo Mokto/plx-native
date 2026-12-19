@@ -1368,6 +1368,260 @@ fn a_landing_that_changed_nothing_the_shelf_sees_restarts_the_ladder_and_is_aske
     assert!((gaps[0] - 0.25).abs() < 0.05, "{gaps:?}");
 }
 
+#[test]
+fn page_cancel_is_silent_after_a_leading_landing_brings_offset_to_zero() {
+    let mut r = settled::<Shelf>(30);
+    r.land_focus(101, By::Dir);
+    assert_eq!(page_frame(&mut r, 12, true), Some(PageEdge::Before));
+    assert!(r.sect.has_page_request());
+    // Leading landing brings window offset to 0 and advances page_epoch.
+    r.src.epoch += 1;
+    assert_eq!(cancel_frame(&mut r, 0, true), None, "a landing settles the flight so offset=0 must not trigger CancelPage");
+    assert!(!r.sect.has_page_request());
+}
+
+#[test]
+fn page_cancel_is_silent_after_a_trailing_landing_ends_the_list() {
+    let mut r = settled::<Shelf>(30);
+    r.src.more = true;
+    r.land_focus(129, By::Dir);
+    assert_eq!(page_frame(&mut r, 0, true), Some(PageEdge::After));
+    assert!(r.sect.has_page_request());
+    // Trailing landing finishes the list (`more = false`) and advances page_epoch.
+    r.src.epoch += 1;
+    r.src.more = false;
+    r.land_focus(110, By::Dir);
+    assert_eq!(cancel_frame(&mut r, 0, true), None, "a landing settles the flight so more=false must not trigger CancelPage");
+    assert!(!r.sect.has_page_request());
+}
+
+#[test]
+fn page_ask_fires_after_early_lookahead_want_was_rejected_before_reaching_edge() {
+    let mut r = settled::<Shelf>(11);
+    r.src.more = true;
+    // Focus card 0 (`end` already exceeds `len=11`, so `Want` fires, while focus is outside the
+    // trailing edge zone and pending cell sits past SCR_W): `page_ask` rejects and must not latch.
+    r.land_focus(100, By::Dir);
+    assert_eq!(page_frame(&mut r, 0, true), None, "not at trailing edge yet");
+    assert!(!r.sect.has_page_request(), "rejected Want must not latch ShelfPaging");
+    // Step to card 5 (`5 + PAGE_EDGE_CARDS(6) >= 11`, scroll_x unchanged at 0.0): now at trailing edge.
+    r.land_focus(105, By::Dir);
+    assert_eq!(page_frame(&mut r, 0, true), Some(PageEdge::After), "reaching trailing edge must emit PageEdge::After");
+}
+
+#[test]
+fn page_ask_after_landing_does_not_immediately_repeat_on_the_next_frame() {
+    let mut r = settled::<Shelf>(30);
+    r.src.more = true;
+    r.land_focus(129, By::Dir);
+    // Clock is well past the first rung (250 ms) when a landing settles the flight.
+    r.ms = 4800;
+    assert_eq!(page_frame(&mut r, 0, true), Some(PageEdge::After));
+    r.src.epoch += 1;
+    assert_eq!(page_frame(&mut r, 0, true), Some(PageEdge::After), "landing re-arms at once");
+    assert_eq!(page_frame(&mut r, 0, true), None, "the very next frame (+16 ms) must not repeat prematurely");
+}
+
+#[test]
+fn page_ask_does_not_bounce_to_before_after_an_after_landing_on_a_short_window() {
+    let mut r = settled::<Shelf>(22);
+    r.src.more = true;
+    // Focus card 17 (`17 + PAGE_EDGE_CARDS(6) >= 22`), ask After.
+    r.land_focus(117, By::Dir);
+    assert_eq!(page_frame(&mut r, 0, true), Some(PageEdge::After));
+    // After landing slides 12 cards forward to another 22-card window (`offset = 12, more = true`):
+    // card 117 now sits at index 5 (`5 < PAGE_EDGE_CARDS(6)`).
+    r.src.elems.drain(0..12);
+    r.src.elems.extend(122..134);
+    assert_eq!(r.src.elems.len(), 22);
+    assert_eq!(r.src.elems[5], 117);
+    r.src.epoch += 1;
+    // Must NOT autonomously ask Before on landing (nor after store-change rearm / modal cover).
+    for frame in 0..120 {
+        if frame == 10 {
+            r.sect.reset_page_requests();
+        }
+        if frame == 20 {
+            r.sect.drop_page_flight();
+        }
+        assert_eq!(cancel_frame(&mut r, 12, true), None, "frame {frame}: no flight to cancel");
+        assert_eq!(page_frame(&mut r, 12, true), None, "frame {frame}: must not bounce to Before without user movement");
+    }
+    // Moving Right into index 6 leaves the Before zone without firing Before; returning Left asks Before.
+    r.land_focus(118, By::Dir);
+    assert_eq!(page_frame(&mut r, 12, true), None);
+    r.land_focus(117, By::Dir);
+    assert_eq!(page_frame(&mut r, 12, true), Some(PageEdge::Before), "deliberate Left back into zone pages Before");
+}
+
+#[test]
+fn page_ask_does_not_bounce_to_after_after_a_before_landing_on_a_short_window() {
+    let mut r = settled::<Shelf>(22);
+    r.src.elems = (112..134).collect();
+    r.src.more = true;
+    // Focus card 4 (`116`) with offset = 12, ask Before.
+    r.land_focus(116, By::Dir);
+    assert_eq!(page_frame(&mut r, 12, true), Some(PageEdge::Before));
+    // Before landing slides 12 cards back (`offset = 0, more = true, len = 22`):
+    // card 116 now sits at index 16 (`16 + PAGE_EDGE_CARDS(6) >= 22`).
+    r.src.elems.splice(0..0, 100..112);
+    r.src.elems.truncate(22);
+    assert_eq!(r.src.elems.len(), 22);
+    assert_eq!(r.src.elems[16], 116);
+    r.src.epoch += 1;
+    // Must NOT autonomously ask After on landing.
+    for frame in 0..120 {
+        if frame == 10 {
+            r.sect.reset_page_requests();
+        }
+        assert_eq!(cancel_frame(&mut r, 0, true), None, "frame {frame}: no flight to cancel");
+        assert_eq!(page_frame(&mut r, 0, true), None, "frame {frame}: must not bounce to After without user movement");
+    }
+    // Moving Left from 16 -> 15 leaves the After zone silently; moving Right back to 16 asks After.
+    r.land_focus(115, By::Dir);
+    assert_eq!(page_frame(&mut r, 0, true), None);
+    r.land_focus(116, By::Dir);
+    assert_eq!(page_frame(&mut r, 0, true), Some(PageEdge::After), "deliberate Right back into zone pages After");
+}
+
+#[test]
+fn page_ask_stays_suppressed_when_moving_away_from_the_opposite_edge_and_unblocks_when_moving_toward_it() {
+    let mut r = settled::<Shelf>(20);
+    r.src.more = true;
+    // Focus card 14 (`14 + 6 >= 20`), ask After -> slides 12 -> focus on `114` at index 2 (`2 < 6`).
+    r.land_focus(114, By::Dir);
+    assert_eq!(page_frame(&mut r, 0, true), Some(PageEdge::After));
+    r.src.elems.drain(0..12);
+    r.src.elems.extend(120..132);
+    assert_eq!(r.src.elems.len(), 20);
+    assert_eq!(r.src.elems[2], 114);
+    r.src.epoch += 1;
+    assert_eq!(page_frame(&mut r, 12, true), None);
+    // Moving Right (`2 -> 3 -> 4`) moves AWAY from Before and stays inside `< 6`: must NOT ask Before.
+    r.land_focus(115, By::Dir);
+    assert_eq!(page_frame(&mut r, 12, true), None, "moving Right inside <6 must not ask Before");
+    r.land_focus(116, By::Dir);
+    assert_eq!(page_frame(&mut r, 12, true), None, "continuing Right inside <6 must not ask Before");
+    // Reversing Left (`4 -> 3`) deliberately approaches Before: must ask Before immediately.
+    r.land_focus(115, By::Dir);
+    assert_eq!(page_frame(&mut r, 12, true), Some(PageEdge::Before), "deliberate Left toward Before unblocks and asks");
+    // Before landing slides back (`offset = 0, len = 20`, `115` now at index 15, `15 + 6 >= 20`):
+    r.src.elems.splice(0..0, 100..112);
+    r.src.elems.truncate(20);
+    r.src.epoch += 1;
+    assert_eq!(page_frame(&mut r, 0, true), None, "Before landing must not bounce to After");
+    // Moving Left (`15 -> 14`) stays in `>= 14` (`14 + 6 >= 20`), moving AWAY from After: must NOT ask After.
+    r.land_focus(114, By::Dir);
+    assert_eq!(page_frame(&mut r, 0, true), None, "moving Left inside >=len-6 must not ask After");
+    // Reversing Right (`14 -> 15`) deliberately approaches After: must ask After.
+    r.land_focus(115, By::Dir);
+    assert_eq!(page_frame(&mut r, 0, true), Some(PageEdge::After), "deliberate Right toward After unblocks and asks");
+}
+
+#[test]
+fn page_ask_unblocks_on_edge_key_press_and_pointer_or_different_card_reentry_while_reconcile_stays_calm() {
+    use plx_machine::machine::{Edge, InputEvent, InputKind, Key, Source};
+    // 1. After landing at index 0 (`len = 12, offset = 12`): stays quiet under Reconcile & Up/Down
+    //    back to the same card, and unblocks on Left at edge 0.
+    let mut r = settled::<Shelf>(12);
+    r.src.more = true;
+    r.land_focus(106, By::Dir);
+    assert_eq!(page_frame(&mut r, 0, true), Some(PageEdge::After));
+    r.src.elems.drain(0..6);
+    r.src.elems.extend(112..118); // 106..118 (`106` is now at index 0)
+    r.src.epoch += 1;
+    // Simulate Reconcile landing: must stay suppressed.
+    r.land_focus(106, By::Reconcile);
+    assert_eq!(page_frame(&mut r, 12, true), None);
+    // Simulate leaving the shelf (`Up` to Hero), ticking while Hero is focused, and returning (`Down` back to 106): must stay quiet.
+    let hero = FocusKey { entry: EntryId(99), elem: 1 };
+    let prev = r.focus;
+    r.focus = Some(hero);
+    r.feed(ScreenEvent::FocusMoved { from: prev, to: hero, by: By::Dir });
+    for _ in 0..10 {
+        assert_eq!(page_frame(&mut r, 12, true), None);
+    }
+    r.focus = Some(r.key(106));
+    r.feed(ScreenEvent::FocusMoved { from: Some(hero), to: r.key(106), by: By::Dir });
+    assert_eq!(page_frame(&mut r, 12, true), None, "returning to the same landing card stays quiet");
+    // Pressing Left at col 0 clears suppression and asks Before.
+    r.feed(ScreenEvent::Input(InputEvent {
+        at: Tick::default(),
+        source: Source::Sdl,
+        kind: InputKind::Key { key: Key::Left, sym: 0, wcode: 0, edge: Edge::Down, at_edge: true },
+    }));
+    assert_eq!(page_frame(&mut r, 12, true), Some(PageEdge::Before), "Left at col 0 unblocks Before");
+
+    // 2. Entering from outside onto a DIFFERENT card in the suppressed zone unblocks immediately.
+    let mut r2 = settled::<Shelf>(22);
+    r2.src.more = true;
+    r2.land_focus(117, By::Dir);
+    assert_eq!(page_frame(&mut r2, 0, true), Some(PageEdge::After));
+    r2.src.elems.drain(0..12);
+    r2.src.elems.extend(122..134); // 117 is at index 5
+    r2.src.epoch += 1;
+    assert_eq!(page_frame(&mut r2, 12, true), None);
+    r2.focus = Some(hero);
+    r2.feed(ScreenEvent::FocusMoved { from: Some(r2.key(117)), to: hero, by: By::Dir });
+    r2.focus = Some(r2.key(114)); // index 2 (!= 117)
+    r2.feed(ScreenEvent::FocusMoved { from: Some(hero), to: r2.key(114), by: By::Pointer });
+    assert_eq!(page_frame(&mut r2, 12, true), Some(PageEdge::Before), "entering onto another card in zone asks Before");
+}
+
+#[test]
+fn page_ask_short_overlapping_window_stays_calm_and_pages_on_deliberate_direction() {
+    use plx_machine::machine::{Edge, InputEvent, InputKind, Key, Source};
+    let mut r = settled::<Shelf>(5);
+    r.src.more = true;
+    // Focus card 2 (`offset = 0`): ask After -> slides to another 5-card window (`offset = 12, more = true`).
+    r.land_focus(102, By::Dir);
+    assert_eq!(page_frame(&mut r, 0, true), Some(PageEdge::After));
+    r.src.elems = (110..115).collect(); // 5 cards; every card 0..5 satisfies both before and after
+    r.src.epoch += 1;
+    r.land_focus(112, By::Reconcile);
+    // (a) After landing: must neither bounce to Before nor autonomously chain After.
+    for frame in 0..60 {
+        assert_eq!(cancel_frame(&mut r, 12, true), None, "frame {frame}: no flight to cancel");
+        assert_eq!(page_frame(&mut r, 12, true), None, "frame {frame}: short <=6 window must settle after landing");
+    }
+    // (b) Moving Right (`112 -> 113 -> 114`) triggers After even though before is still true.
+    r.land_focus(113, By::Dir);
+    assert_eq!(page_frame(&mut r, 12, true), Some(PageEdge::After), "moving Right on <=6 window triggers After");
+    // Land another After onto 5 cards, move to last card (`119`), settle, and test Key::Right at len - 1.
+    r.src.elems = (115..120).collect();
+    r.src.epoch += 1;
+    r.land_focus(119, By::Reconcile);
+    for frame in 0..10 {
+        assert_eq!(page_frame(&mut r, 24, true), None, "frame {frame}: must settle at last card after landing");
+    }
+    r.feed(ScreenEvent::Input(InputEvent {
+        at: Tick::default(),
+        source: Source::Sdl,
+        kind: InputKind::Key { key: Key::Right, sym: 0, wcode: 0, edge: Edge::Down, at_edge: false },
+    }));
+    assert_eq!(page_frame(&mut r, 24, true), Some(PageEdge::After), "Key::Right at len - 1 triggers After");
+
+    // Land After -> move Left (`117 -> 116`) triggers Before, then Before landing settles calmly too.
+    r.src.elems = (115..120).collect();
+    r.src.epoch += 1;
+    r.land_focus(117, By::Reconcile);
+    assert_eq!(page_frame(&mut r, 24, true), None);
+    r.land_focus(116, By::Dir);
+    assert_eq!(page_frame(&mut r, 24, true), Some(PageEdge::Before), "moving Left on <=6 window triggers Before");
+    r.src.elems = (110..115).collect();
+    r.src.epoch += 1;
+    r.land_focus(110, By::Reconcile);
+    for frame in 0..30 {
+        assert_eq!(page_frame(&mut r, 12, true), None, "frame {frame}: must settle after Before landing");
+    }
+    r.feed(ScreenEvent::Input(InputEvent {
+        at: Tick::default(),
+        source: Source::Sdl,
+        kind: InputKind::Key { key: Key::Left, sym: 0, wcode: 0, edge: Edge::Down, at_edge: false },
+    }));
+    assert_eq!(page_frame(&mut r, 12, true), Some(PageEdge::Before), "Key::Left at col 0 triggers Before");
+}
+
 // ---- the loading edge: placeholders where the list goes on ------------------------------------
 
 /// How many skeleton cards the shelf paints that are not real cards: every card draws through the
@@ -6024,4 +6278,159 @@ fn focusing_a_tile_moves_no_other_tile_at_any_pop_progress() {
         let popped = Section::place(&r.sect, &r.cx(), &r.src, 102, At::Drawn).expect("the focused card").rect;
         assert!(popped.w > rest[2].w * 1.05, "the focused card did grow (style w={})", style.w);
     }
+}
+
+#[test]
+fn shelf_culls_cards_ghosts_and_pending_outside_cull_rect_except_when_recording_or_discovering() {
+    use crate::frame::backdrop::{self, Sources};
+    use std::{cell::RefCell, rc::Rc};
+    let _guard = plx_base::testlock::serial();
+    // Shelf with animated landings so we have resting cards, focused card, ghosts, and pending tiles.
+    let mut r = Rig::<Shelf> {
+        sect: Shelf::new(ENTRY, RowStyle::HOME).animate_landings(true),
+        src: Cards::new(vec![100, 101, 102, 103], true),
+        view: FixtureView::default(),
+        focus: None,
+        press: 1.0,
+        pressed: None,
+        ms: 0,
+        modal: Default::default(),
+        page_image: Default::default(),
+    };
+    r.land_focus(101, By::Restore);
+    r.run(2);
+    // Remove card 102 to produce a ghost.
+    r.src.elems.retain(|&e| e != 102);
+    r.run(1);
+    assert!(r.sect.has_ghosts(), "premise: a removed card produces a ghost");
+    let ghosts = Cards::new(vec![102], false);
+
+    // Cull rect completely below SHELF_AT (y=200..575 + label band): nothing should paint for root painter.
+    let off_cull = Some([0.0, 900.0, 1920.0, 180.0]);
+    plx_gfx::gfx::with_cull_rect(off_cull, || {
+        let cx = r.cx();
+        let f = DrawFrame::new(&cx, Painter::root());
+        r.src.drawn.borrow_mut().clear();
+        ghosts.drawn.borrow_mut().clear();
+        let (_, ph) = crate::placeholder::capture(|| {
+            r.sect.paint_ghosts(&f, f.painter, &ghosts, SHELF_AT);
+            r.sect.paint_resting(&f, f.painter, &r.src, SHELF_AT);
+            r.sect.paint_focused(&f, f.painter, &r.src, SHELF_AT);
+        });
+        assert!(r.src.drawn.borrow().is_empty(), "resting and focused cards must cull outside CULL_RECT: {:?}", r.src.drawn.borrow());
+        assert!(ghosts.drawn.borrow().is_empty(), "ghosts must cull outside CULL_RECT: {:?}", ghosts.drawn.borrow());
+        assert_eq!(ph.count, 0, "pending cells must cull outside CULL_RECT");
+
+        // Recording painter must NOT cull.
+        let rec_f = DrawFrame::new(&cx, Painter::recording());
+        r.src.drawn.borrow_mut().clear();
+        ghosts.drawn.borrow_mut().clear();
+        r.sect.paint_ghosts(&rec_f, rec_f.painter, &ghosts, SHELF_AT);
+        r.sect.paint_resting(&rec_f, rec_f.painter, &r.src, SHELF_AT);
+        r.sect.paint_focused(&rec_f, rec_f.painter, &r.src, SHELF_AT);
+        assert!(!r.src.drawn.borrow().is_empty(), "recording must not cull");
+        assert!(!ghosts.drawn.borrow().is_empty(), "recording must not cull ghosts");
+
+        // Backdrop discovery walk must NOT cull.
+        let sources = Rc::new(RefCell::new(Sources::default()));
+        sources.borrow_mut().begin(vec![]);
+        let _walk = backdrop::discover(sources);
+        r.src.drawn.borrow_mut().clear();
+        ghosts.drawn.borrow_mut().clear();
+        let (_, ph_disc) = crate::placeholder::capture(|| {
+            r.sect.paint_ghosts(&f, f.painter, &ghosts, SHELF_AT);
+            r.sect.paint_resting(&f, f.painter, &r.src, SHELF_AT);
+            r.sect.paint_focused(&f, f.painter, &r.src, SHELF_AT);
+        });
+        assert!(!r.src.drawn.borrow().is_empty(), "discovering must not cull");
+        assert!(!ghosts.drawn.borrow().is_empty(), "discovering must not cull ghosts");
+        assert!(ph_disc.count > 0, "discovering must still paint pending placeholders");
+    });
+
+    // Cull rect covering only card 101's focused label band keeps focused card 101 alive.
+    let focused_label_cull = Some([0.0, SHELF_AT.y + RowStyle::HOME.h + 20.0, 1920.0, 60.0]);
+    plx_gfx::gfx::with_cull_rect(focused_label_cull, || {
+        let cx = r.cx();
+        let f = DrawFrame::new(&cx, Painter::root());
+        r.src.drawn.borrow_mut().clear();
+        r.sect.paint_focused(&f, f.painter, &r.src, SHELF_AT);
+        assert_eq!(
+            r.src.drawn.borrow().iter().map(|(e, _)| *e).collect::<Vec<_>>(),
+            vec![101],
+            "focused card overlapping label-band CULL_RECT must still draw"
+        );
+    });
+}
+
+#[test]
+fn shelf_label_cull_keeps_unfocused_cast_card_visible_when_cull_rect_overlaps_credit_band() {
+    let _guard = plx_base::testlock::serial();
+    let cast_reach = 116.0;
+    let label_band_cull = Some([0.0, SHELF_AT.y + RowStyle::CAST.h + 70.0, 1920.0, 80.0]);
+
+    let make_rig = |reach: Option<f32>| {
+        let sect = Shelf::new(ENTRY, RowStyle::CAST);
+        let sect = match reach {
+            Some(h) => sect.label_cull(h),
+            None => sect,
+        };
+        let mut r = Rig::<Shelf> {
+            sect,
+            src: Cards::new(vec![100, 101], false),
+            view: FixtureView::default(),
+            focus: None,
+            press: 1.0,
+            pressed: None,
+            ms: 0,
+            modal: Default::default(),
+            page_image: Default::default(),
+        };
+        r.run(2);
+        r
+    };
+
+    let without_reach = make_rig(None);
+    let with_reach = make_rig(Some(cast_reach));
+    plx_gfx::gfx::with_cull_rect(label_band_cull, || {
+        let cx = without_reach.cx();
+        let f = DrawFrame::new(&cx, Painter::root());
+        without_reach.src.drawn.borrow_mut().clear();
+        without_reach.sect.paint_resting(&f, f.painter, &without_reach.src, SHELF_AT);
+        assert!(
+            without_reach.src.drawn.borrow().is_empty(),
+            "without label_cull, unfocused CAST cards must cull when CULL_RECT is past tile + shadow: {:?}",
+            without_reach.src.drawn.borrow()
+        );
+
+        let cx = with_reach.cx();
+        let f = DrawFrame::new(&cx, Painter::root());
+        with_reach.src.drawn.borrow_mut().clear();
+        with_reach.sect.paint_resting(&f, f.painter, &with_reach.src, SHELF_AT);
+        assert_eq!(
+            with_reach.src.drawn.borrow().iter().map(|(e, _)| *e).collect::<Vec<_>>(),
+            vec![100, 101],
+            "with label_cull, unfocused CAST cards overlapping credit-band CULL_RECT must still draw"
+        );
+    });
+}
+
+#[test]
+fn heading_visible_culls_outside_cull_rect_and_keeps_recording_and_discovering() {
+    use crate::frame::backdrop::{self, Sources};
+    use std::{cell::RefCell, rc::Rc};
+    let _guard = plx_base::testlock::serial();
+
+    assert!(super::heading_visible(Painter::root(), 200.0));
+    plx_gfx::gfx::with_cull_rect(Some([0.0, 500.0, 1920.0, 200.0]), || {
+        assert!(!super::heading_visible(Painter::root(), 200.0));
+        // Overlaps via -24..+72 vertical slack.
+        assert!(super::heading_visible(Painter::root(), 440.0));
+        assert!(super::heading_visible(Painter::root().translate(0.0, 300.0), 200.0));
+        assert!(super::heading_visible(Painter::recording(), 200.0));
+
+        let sources = Rc::new(RefCell::new(Sources::default()));
+        sources.borrow_mut().begin(vec![]);
+        let _walk = backdrop::discover(sources);
+        assert!(super::heading_visible(Painter::root(), 200.0));
+    });
 }

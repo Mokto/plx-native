@@ -5,8 +5,9 @@
 //! they grade is a property of `ci/build-ffmpeg.sh`'s configure line (zlib-compressed PGS tracks)
 //! or of bytes only the real demuxer produces (an ASS header and packets that arrive NUL-terminated,
 //! through both the main subtitle ingestion and the HTTP side reader). So they load the host build of
-//! that same FFmpeg (`HOST=1 ci/build-ffmpeg.sh`, staged into `pkg/` by `make check-ffmpeg`), and the
-//! ASS ones also need the staged libass; all are `#[ignore]`d everywhere else — an honest "not run" in
+//! that same FFmpeg (`HOST=1 ci/build-ffmpeg.sh`, staged into `pkg/` on macOS and loaded straight
+//! from `vendor/ffmpeg-prefix-host/lib` via `PLX_FFMPEG_DIR` on Linux by `make check-ffmpeg`), and
+//! the ASS ones also need the staged libass; all are `#[ignore]`d everywhere else — an honest "not run" in
 //! `make check`, never a pass that executed nothing. `plx_media_codecs::host_test_support`
 //! owns the host binding guard shared with real-demux fixtures (`ff_subside`, `ff_late_audio_tests`).
 
@@ -237,7 +238,7 @@ fn terminated_ass_header_and_packets_render_through_http_side_reader() {
             };
             let anchor = Anchor::of(0, &[0]);
             let mut delta = Some(0);
-            super::subside::read_once(&cfg, &stop, &anchor, &mut delta, &|_| 0, &|| 0, &|| (0, 0), &fixture_retention, &|_| {})
+            super::subside::read_once(&cfg, &stop, &anchor, &mut delta, &|_| 0, &|| 0, &|| (0, 0), &fixture_retention, &|_| {}, &|_| {})
         })
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

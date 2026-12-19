@@ -188,6 +188,11 @@ pub trait Screen<H: Host>: Machine<H, Ev = ScreenEvent<H>> + Focusable<H> {
     fn glides(&self) -> bool {
         false
     }
+    /// How fast a HELD direction key may step this page, in ms; `None` = the loop's default
+    /// (`RepeatGate::STEP_MS`, sized for rows of text). Card pages answer the faster card cadence.
+    fn held_step_ms(&self) -> Option<u32> {
+        None
+    }
     /// The page's declared `Link`s (§7.3 step 3) — the strip→hero door among them.
     fn links(&self, _out: &mut Vec<Link>) {}
     /// **Does the page hold this arrow key instead of letting it move focus?** Asked only while
@@ -328,6 +333,19 @@ pub trait Screen<H: Host>: Machine<H, Ev = ScreenEvent<H>> + Focusable<H> {
     fn opener_departing(&self, _key: FocusKey<H::Elem>) -> bool {
         false
     }
+    /// **This surface draws something ABOVE its lifted opener this frame.** The lift pass
+    /// (`Z::OPENER`) paints the opener over the dim and every panel, which is right for a menu
+    /// standing beside its card and wrong for a sheet the menu raises in front of that card (a
+    /// decision alert): the card would cover the sheet's text. A surface answering `true` draws that
+    /// sheet in [`draw_over_opener`](Self::draw_over_opener), which the dispatcher calls after the
+    /// lift (`Z::OVER_OPENER`), so the opener stays whole and lifted under it. `false` (the default)
+    /// for every other surface.
+    fn draws_over_opener(&self) -> bool {
+        false
+    }
+    /// The part of this surface drawn above its lifted opener, called only while
+    /// [`draws_over_opener`](Self::draws_over_opener) answers `true`. The default draws nothing.
+    fn draw_over_opener(&mut self, _f: &mut DrawFrame<'_, '_, H>) {}
     /// **A surface body answering `true` lets the page under it REFLOW while it is up**: the page
     /// is not veiled by it ([`page_veiled`](crate::containers::modal::page_veiled) stays false), so
     /// the data the surface's choices change reaches the page, and its landing plays, under the

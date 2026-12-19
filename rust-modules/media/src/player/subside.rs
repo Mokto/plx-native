@@ -31,8 +31,9 @@ impl SideReaderJobPort for MediaSideReaderJob {
         clock: &dyn Fn() -> (i64, i64),
         retention: &dyn Fn() -> CaptionRetention,
         on_exact_delta: &dyn Fn(i64),
+        on_cue_span: &dyn Fn(i64),
     ) -> RunEnd {
-        crate::subtitle_job::read_once(cfg, stop, anchor, delta, resume_part_ns, playpos, clock, retention, on_exact_delta)
+        crate::subtitle_job::read_once(cfg, stop, anchor, delta, resume_part_ns, playpos, clock, retention, on_exact_delta, on_cue_span)
     }
 
     fn desired_sub_idx(&self) -> i32 { super::desired_sub_idx() }
@@ -42,6 +43,8 @@ impl SideReaderJobPort for MediaSideReaderJob {
     fn clear_bitmaps(&self) {
         super::SHARED.sub_bitmaps.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
+
+    fn subtitle_delay_ns(&self) -> i64 { super::subtitle_offset_ns() }
 }
 
 /// The subtitle ordinal `plxnative-subside` asks to draw, or `None` when the trigger is absent or
@@ -143,11 +146,11 @@ mod tests {
     fn an_unarmed_trigger_asks_for_no_track() {
         plx_base::devtrig::with_private_triggers(|| {
             assert_eq!(dev_armed_ordinal(), None, "no file, no reader");
-            std::fs::write(plx_base::devtrig::path("subside"), "2\n").unwrap();
+            plx_base::devtrig::write_test_file("subside", "2\n");
             assert_eq!(dev_armed_ordinal(), Some(2));
-            std::fs::write(plx_base::devtrig::path("subside"), "-1").unwrap();
+            plx_base::devtrig::write_test_file("subside", "-1");
             assert_eq!(dev_armed_ordinal(), None);
-            std::fs::write(plx_base::devtrig::path("subside"), "").unwrap();
+            plx_base::devtrig::write_test_file("subside", "");
             assert_eq!(dev_armed_ordinal(), None, "an empty trigger names no track");
         });
     }

@@ -9,7 +9,6 @@ use plx_playback_contract::feed::{bf_split, SampleBuf};
 pub(super) struct FeedOpenRequest {
     /// The stream's address as the network layer spells it, for the credential policy; `stream`
     /// carries the same address in the feed's plain form.
-    origin: plx_net::net::origin::Origin,
     pub stream: plx_playback_contract::feed::OpenStream,
     /// The player's end of the channel the open's adaptive worker reports on. The open is claimed
     /// under an attempt only after it is captured, so the caller takes this out
@@ -97,20 +96,11 @@ impl FeedOpenRequest {
     /// Call only after `prepare_route_start` and the dev source precedence have settled.
     /// Worker tickets are captured alongside the same projection consumed by Load.
     pub fn capture(ps: &route::PlaybackSession, url: String) -> Self {
-        let mut payload = PayloadFacts::capture(ps);
-        let preference = route::receiver_audio();
-        let original = !route::is_transcoding(ps) && !route::preview_request(ps)
-            && plx_os::tv::sound::hbr_supported();
-        let receiver_core = original && preference.dts_core();
-        let receiver_hbr = original && preference.hbr();
-        let audio_codec = route::stream_acodec(ps);
-        let truehd_fallback = receiver_hbr && audio_codec.eq_ignore_ascii_case("truehd");
-        if truehd_fallback && payload.pcm.is_none() {
-            payload.pcm = Some(Ok(route::PcmFormat::STEREO_48K));
-        }
+        let payload = PayloadFacts::capture(ps);
         let feed_payload = payload.to_feed();
         let payload_options = payload_options(&feed_payload);
         let original_dv = original_dv(payload.dovi);
+        let audio_codec = route::stream_acodec(ps);
         let audio_channels = if audio_codec.eq_ignore_ascii_case("opus") {
             let lane = route::opus_lane(ps);
             let kind = if lane.converted { "converted" } else { "copy" };
@@ -131,7 +121,6 @@ impl FeedOpenRequest {
         let (readouts_tx, readouts) = crate::adaptive::readout_channel();
         Self {
             readouts: Some(readouts),
-            origin: source.origin.clone(),
             stream: plx_playback_contract::feed::OpenStream {
                 origin: plx_playback_contract::feed::OpenOrigin {
                     tls: source.origin.scheme() == plx_net::net::origin::Scheme::Https,
@@ -141,9 +130,7 @@ impl FeedOpenRequest {
                 path: source.path,
                 video_codec: route::stream_vcodec(ps),
                 audio_codec,
-                pcm_is_lossy: truehd_fallback || route::stream_pcm_is_lossy(ps),
-                receiver_core,
-                receiver_hbr,
+                pcm_is_lossy: route::stream_pcm_is_lossy(ps),
                 audio_channels,
                 feed_payload,
                 payload_options,
@@ -164,11 +151,6 @@ impl FeedOpenRequest {
                 }),
             },
         }
-    }
-
-    /// The common owner checks the credential policy before claiming the native attempt.
-    pub fn credential_transport_allowed(&self) -> bool {
-        plx_plex::http::credential_transport_allowed(&self.origin, &self.stream.path, &[])
     }
 
     /// The inbox of the open's adaptive worker (once).
@@ -252,7 +234,9 @@ mod tests {
         route::set_stream_codecs(&mut ps, "h264", "aac");
         let open = FeedOpenRequest::capture(&ps, "https://example.invalid/first".into());
         route::set_stream_codecs(&mut ps, "hevc", "eac3");
-        assert_eq!(open.origin.base(), "https://example.invalid:32400");
+        assert!(open.stream.origin.tls);
+        assert_eq!(open.stream.origin.host, "example.invalid");
+        assert_eq!(open.stream.origin.port, 32400);
         assert_eq!(open.stream.path, "/first");
         assert_eq!(open.stream.video_codec, "h264");
         assert_eq!(open.stream.audio_codec, "aac");

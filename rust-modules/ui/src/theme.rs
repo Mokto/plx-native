@@ -104,6 +104,12 @@ const ATMOS_CHARCOAL: [f32; 4] = rgb8(0x18, 0x18, 0x1a);
 const ATMOS_WARM_GREY: [f32; 4] = rgb8(0x4a, 0x46, 0x40);
 const ATMOS_UMBER: [f32; 4] = rgb8(0x5e, 0x3e, 0x24);
 const ATMOS_ASH: [f32; 4] = rgb8(0x42, 0x42, 0x4a);
+// Sample frame — the four corners of the subtitle style page's generated picture: a night-dark
+// top over a stone-grey bottom, so a caption is judged over a light ground as well as a dark one.
+const SAMPLE_SLATE: [f32; 4] = rgb8(0x2e, 0x36, 0x42);
+const SAMPLE_NIGHT: [f32; 4] = rgb8(0x1c, 0x20, 0x28);
+const SAMPLE_STONE: [f32; 4] = rgb8(0x6e, 0x70, 0x6c);
+const SAMPLE_PALE_STONE: [f32; 4] = rgb8(0x9a, 0x9a, 0x92);
 
 // Semantic — amber / red / green: state and verdict, never decoration.
 const AMBER_300: [f32; 4] = rgb8(0xfa, 0xb8, 0x2e);
@@ -225,8 +231,8 @@ pub mod layout {
     /// Reading column for Settings, consent and the shared route-page family.
     /// Independent of the wider full-bleed hero column so adjacent tables retain their measure.
     pub const ROUTE_COPY_W: f32 = 660.0;
-    /// Narrowest an in-player popover (Tracks, More) is drawn, at 1080p. A small page (Style, a
-    /// Size / Position / Color picker, the More menu) would otherwise shrink to its labels and wrap
+    /// Narrowest an in-player popover (Tracks, More) is drawn, at 1080p. A small page (a language
+    /// page, the More menu) would otherwise shrink to its labels and wrap
     /// its note into a column too narrow to read; this floor keeps it a panel. A FLOOR only: wider
     /// content still grows the panel up to `ui::table::MENU_MAX_W`.
     pub const PLAYER_MENU_MIN_W: f32 = 440.0;
@@ -237,6 +243,11 @@ pub mod layout {
 
 /// Full-bleed hero treatment shared by Home and Detail (1920×1080 proposal).
 pub mod hero {
+    pub const INK_PRIMARY: [f32; 4] = super::WHITE;
+    pub const INK_READING: [f32; 4] = super::with_a(super::WHITE, 0.80);
+    pub const INK_READING_SECONDARY: [f32; 4] = super::with_a(super::WHITE, 0.65);
+    pub const INK_SECONDARY: [f32; 4] = super::with_a(super::WHITE, 0.70);
+    pub const INK_TERTIARY: [f32; 4] = super::with_a(super::WHITE, 0.50);
     /// Both full-bleed heroes use the same reading column in the proposal.
     pub const TEXT_W: f32 = 943.0;
     /// Edition, kind, genres and content rating on the Detail hero: regular 24 px, as in the PDF.
@@ -303,10 +314,10 @@ pub mod shade {
     /// Inactive pagination dots still need contrast against the art.
     pub const PAGER_IDLE_A: f32 = 0.50;
 
-    /// Home starts feathering inside the copy column and keeps its right edge legible. Home's side
-    /// is still the box (`gfx::scrim::SideShade::Box`): its copy runs to x = 1039 and its right edge
-    /// must be clear above the shelf, and no ellipse with Detail's soft feather and a top-left no
-    /// higher than this box's holds the title's floor in that 880 px.
+    /// Home's side shade before it moved to the screen-space vignette
+    /// (`gfx::scrim::SideShade::Vignette`): the box that feathered inside the copy column and kept
+    /// its right edge clear above the shelf. Kept as the record of the box the vignette replaced (and
+    /// what `theme::shade::HOME_SIDE_A` still names for the shade's own comparisons).
     pub const HOME_SIDE_X: [f32; 2] = [850.0, 1650.0];
     /// Where the edge shade begins and reaches full strength down the screen.
     pub const HOME_SIDE_Y: [f32; 2] = [110.0, 405.0];
@@ -1016,6 +1027,12 @@ pub const WASH_LIVE_TV_W: f32 = 0.5;
 /// [`crate::route_screen::RouteGround`] uses that instead.
 pub const ROUTE_GROUND_FALLBACK: [[f32; 4]; 4] =
     [ATMOS_WARM_GREY, ATMOS_CHARCOAL, ATMOS_UMBER, ATMOS_ASH];
+/// The subtitle style page's ground (`Settings > Audio & Subtitles > Subtitle style`) where a scene has
+/// no picture of its own: a neutral frame drawn in code, under the same sample caption. Dark at the
+/// top, as most film frames are, and lightest at the bottom left, under the caption, so the outline
+/// is judged against a bright ground too. Corner order is `Painter::ambient`'s: top-left, top-right,
+/// bottom-right, bottom-left.
+pub const SUBTITLE_SAMPLE_GROUND: [[f32; 4]; 4] = [SAMPLE_SLATE, SAMPLE_NIGHT, SAMPLE_STONE, SAMPLE_PALE_STONE];
 /// Warm amber Continue-Watching progress fill (Plex-specific; no player equivalent). `#fab82e`.
 pub const RESUME_FILL: [f32; 4] = with_a(AMBER_300, 0.95);
 /// Plex's own "Plex Pass" gold, `#e5a00d` — a BRAND REFERENCE, not a palette member
@@ -1042,9 +1059,9 @@ pub const RESUME_TRACK: [f32; 4] = with_a(WHITE, 0.22);
 /// [`ACCENT_INK`]: that one is tuned against the near-white [`ACCENT`], and at that value it
 /// disappeared into the amber rather than reading as a knockout.
 ///
-/// **No consumer today** — its one user was the amber watched DISC, which the 2026-08-13 evening
-/// sync replaced with a bare tick over a veil ([`TILE_MARK_INK`]). Kept because the design system
-/// still carries the role, and because the next amber surface needs exactly this ink.
+/// Its consumer is the Watch Party room button's count on its [`PRESENCE_WAIT`] plate while the room
+/// reconnects. Its first user was the amber watched DISC, which the 2026-08-13 evening sync replaced
+/// with a bare tick over a veil ([`TILE_MARK_INK`]).
 pub const INK_ON_RESUME: [f32; 4] = NEUTRAL_850;
 
 // ── A list row's trailing VALUE read-out ─────────────────────────────────────
@@ -1472,6 +1489,10 @@ pub const RATING_CERTIFIED: [f32; 4] = AMBER_300;
 /// deliberately NOT uniform: critics go red-for-good (a ripe tomato), audience goes green-for-good
 /// (a healthy crowd). Each mark is read against itself, not against its neighbour.
 pub const RATING_AUDIENCE: [f32; 4] = GREEN_400;
+/// The presence dot while a Watch Party room is connected.
+pub const PRESENCE_ON: [f32; 4] = GREEN_400;
+/// The presence dot while a Watch Party room is reconnecting.
+pub const PRESENCE_WAIT: [f32; 4] = AMBER_300;
 /// The **calyx** green — the tomato's leaf-and-stem, on a fresh or certified body. `#2fae5b`, and
 /// deliberately not [`RATING_AUDIENCE`]: they are two marks' greens that land close, and folding
 /// them would let an audience tweak silently restyle a leaf.

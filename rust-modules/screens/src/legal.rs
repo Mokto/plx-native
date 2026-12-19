@@ -27,7 +27,7 @@ use super::registry::word;
 /// **The one contact address the application prints.**
 /// `every_document_prints_only_the_one_contact_address` scans the documents for stray `@`s;
 /// `screens::consent` imports it.
-pub const CONTACT_EMAIL: &str = "support@plxnative.com";
+pub const CONTACT_EMAIL: &str = "support@plyn.tv";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
@@ -86,35 +86,60 @@ pub fn privacy_policy() -> &'static str {
     &PRIVACY
 }
 
-static PRIVACY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| [
-    plx_os::i18n::msg::settings_legal_privacy_responsible(),
-    plx_os::i18n::msg::settings_legal_privacy_responsible_body(),
-    plx_os::i18n::msg::settings_legal_privacy_plex(),
-    plx_os::i18n::msg::settings_legal_privacy_plex_body(),
-    plx_os::i18n::msg::settings_legal_privacy_plex_link(),
-    plx_os::i18n::msg::settings_legal_privacy_servers(),
-    plx_os::i18n::msg::settings_legal_privacy_servers_body(),
-    plx_os::i18n::msg::settings_legal_privacy_local(),
-    plx_os::i18n::msg::settings_legal_privacy_local_body(),
-    plx_os::i18n::msg::settings_legal_privacy_plaintext_body(),
-    plx_os::i18n::msg::settings_legal_privacy_crashes(),
-    plx_os::i18n::msg::settings_legal_privacy_crashes_body(),
-    plx_os::i18n::msg::settings_legal_privacy_signin_body(),
-    plx_os::i18n::msg::settings_legal_privacy_analytics(),
-    plx_os::i18n::msg::settings_legal_privacy_analytics_body(),
-    plx_os::i18n::msg::settings_legal_privacy_excluded(),
-    plx_os::i18n::msg::settings_legal_privacy_excluded_body(),
-    plx_os::i18n::msg::settings_legal_privacy_retention(),
-    plx_os::i18n::msg::settings_legal_privacy_retention_body(),
-    plx_os::i18n::msg::settings_legal_privacy_choices(),
-    plx_os::i18n::msg::settings_legal_privacy_choices_body(),
-    plx_os::i18n::msg::settings_legal_privacy_processing(),
-    plx_os::i18n::msg::settings_legal_privacy_processing_body(),
-    plx_os::i18n::msg::settings_legal_privacy_uninstall(),
-    plx_os::i18n::msg::settings_legal_privacy_uninstall_body(),
-    plx_os::i18n::msg::settings_legal_privacy_contact(),
-    plx_os::i18n::msg::settings_legal_privacy_contact_body()
-].join("\n\n"));
+type StorePrivacyProvider = fn(&str) -> Option<(&'static str, &'static str)>;
+
+static STORE_PRIVACY: std::sync::OnceLock<StorePrivacyProvider> = std::sync::OnceLock::new();
+
+/// Register an optional Official Store privacy disclosure provider `(heading, body)` keyed by
+/// the active language tag (`plx_os::i18n::current().language().tag()`). Must be called at boot
+/// before [`privacy_policy`] or [`Page::Privacy`] is read; free builds leave it unset.
+pub fn set_store_privacy_provider(provider: StorePrivacyProvider) {
+    let _ = STORE_PRIVACY.set(provider);
+}
+
+fn build_privacy_policy(provider: Option<StorePrivacyProvider>) -> String {
+    let mut sections = vec![
+        plx_os::i18n::msg::settings_legal_privacy_responsible(),
+        plx_os::i18n::msg::settings_legal_privacy_responsible_body(),
+        plx_os::i18n::msg::settings_legal_privacy_plex(),
+        plx_os::i18n::msg::settings_legal_privacy_plex_body(),
+        plx_os::i18n::msg::settings_legal_privacy_plex_link(),
+        plx_os::i18n::msg::settings_legal_privacy_servers(),
+        plx_os::i18n::msg::settings_legal_privacy_servers_body(),
+        plx_os::i18n::msg::settings_legal_privacy_watch_party(),
+        plx_os::i18n::msg::settings_legal_privacy_watch_party_body(),
+        plx_os::i18n::msg::settings_legal_privacy_updates(),
+        plx_os::i18n::msg::settings_legal_privacy_updates_body(),
+        plx_os::i18n::msg::settings_legal_privacy_local(),
+        plx_os::i18n::msg::settings_legal_privacy_local_body(),
+        plx_os::i18n::msg::settings_legal_privacy_plaintext_body(),
+        plx_os::i18n::msg::settings_legal_privacy_crashes(),
+        plx_os::i18n::msg::settings_legal_privacy_crashes_body(),
+        plx_os::i18n::msg::settings_legal_privacy_signin_body(),
+        plx_os::i18n::msg::settings_legal_privacy_analytics(),
+        plx_os::i18n::msg::settings_legal_privacy_analytics_body(),
+        plx_os::i18n::msg::settings_legal_privacy_excluded(),
+        plx_os::i18n::msg::settings_legal_privacy_excluded_body(),
+        plx_os::i18n::msg::settings_legal_privacy_retention(),
+        plx_os::i18n::msg::settings_legal_privacy_retention_body(),
+        plx_os::i18n::msg::settings_legal_privacy_choices(),
+        plx_os::i18n::msg::settings_legal_privacy_choices_body(),
+        plx_os::i18n::msg::settings_legal_privacy_processing(),
+        plx_os::i18n::msg::settings_legal_privacy_processing_body(),
+        plx_os::i18n::msg::settings_legal_privacy_uninstall(),
+        plx_os::i18n::msg::settings_legal_privacy_uninstall_body(),
+    ];
+    if let Some((heading, body)) = provider.and_then(|f| f(plx_os::i18n::current().language().tag())) {
+        sections.push(heading);
+        sections.push(body);
+    }
+    sections.push(plx_os::i18n::msg::settings_legal_privacy_contact());
+    sections.push(plx_os::i18n::msg::settings_legal_privacy_contact_body());
+    sections.join("\n\n")
+}
+
+static PRIVACY: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| build_privacy_policy(STORE_PRIVACY.get().copied()));
 static OPEN_SOURCE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| format!("{}\n\n{}", plx_os::i18n::msg::settings_legal_opensource_body(), include_str!("../../../LICENSE")));
 static FFMPEG: std::sync::LazyLock<&'static str> = std::sync::LazyLock::new(plx_os::i18n::msg::settings_legal_ffmpeg_body);
 static SOURCE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| plx_os::i18n::msg::settings_legal_source_body(build_sha()));
@@ -604,6 +629,58 @@ mod tests {
     use plx_ui::screen::{Activate, By, EdgeRule, Focusable, Hover, Stop};
 
     #[test]
+    fn the_policy_says_what_the_watch_party_relays_receive_in_every_language() {
+        use plx_os::i18n::{LocaleContext, SHIPPED};
+        let policy = privacy_policy();
+        let servers = policy.find(plx_os::i18n::msg::settings_legal_privacy_servers_body()).expect("the servers section");
+        let party = policy.find(plx_os::i18n::msg::settings_legal_privacy_watch_party_body()).expect("the Watch Party section");
+        assert!(servers < party, "the relays follow the servers, the other services the app talks to");
+        for preference in SHIPPED {
+            let locale = LocaleContext::resolve(preference, None, None, None, None);
+            let body = plx_os::i18n::msg::settings_legal_privacy_watch_party_body_in(&locale);
+            for kept in ["Open Watch Party", "openwatch.party/privacy", "IP", "32", "Plex"] {
+                assert!(body.contains(kept), "{preference:?} drops {kept:?}");
+            }
+            let stored = plx_os::i18n::msg::settings_legal_privacy_local_body_in(&locale);
+            assert!(stored.contains("Watch Party"), "{preference:?} does not say the notice answer is kept");
+        }
+    }
+
+    #[test]
+    fn the_policy_discloses_update_checks_in_every_language() {
+        use plx_os::i18n::{LocaleContext, SHIPPED};
+        let policy = privacy_policy();
+        let watch_party = policy
+            .find(plx_os::i18n::msg::settings_legal_privacy_watch_party_body())
+            .expect("the Watch Party section");
+        let updates = policy
+            .find(plx_os::i18n::msg::settings_legal_privacy_updates_body())
+            .expect("the Update checks section");
+        let local = policy
+            .find(plx_os::i18n::msg::settings_legal_privacy_local_body())
+            .expect("the local storage section");
+        assert!(watch_party < updates && updates < local, "update checks follow Watch Party before local storage");
+        for preference in SHIPPED {
+            let locale = LocaleContext::resolve(preference, None, None, None, None);
+            let body = plx_os::i18n::msg::settings_legal_privacy_updates_body_in(&locale);
+            let settings_word = plx_os::i18n::msg::settings_account_settings_in(&locale);
+            for kept in [
+                "plyn.tv/releases/latest.json",
+                "12",
+                "GitHub Pages",
+                "User-Agent",
+                "LG webOS TV",
+                "IP",
+                settings_word,
+            ] {
+                assert!(body.contains(kept), "{preference:?} updates_body drops {kept:?}");
+            }
+            let stored = plx_os::i18n::msg::settings_legal_privacy_local_body_in(&locale);
+            assert!(stored.contains("update-check.json"), "{preference:?} does not name update-check.json");
+        }
+    }
+
+    #[test]
     fn contribution_manual_address_is_the_complete_qr_destination() {
         let _guard = plx_base::testlock::serial();
         let page = DocumentPage::contribute(EntryId(0));
@@ -706,6 +783,16 @@ mod tests {
         // token and, for a PIN-protected profile, a one-way check of the PIN — never the PIN.
         assert!(p.contains("server access token"), "the policy never mentions per-profile offline access");
         assert!(p.contains("PIN"), "the policy never mentions the PIN check");
+        // Free builds without a Store privacy provider carry zero Store disclosure strings.
+        assert!(!p.contains("OFFICIAL STORE BUILDS"));
+        let with_store = build_privacy_policy(Some(|tag| {
+            assert_eq!(tag, "en");
+            Some(("SYNTHETIC STORE HEADING", "Synthetic store body."))
+        }));
+        let store_at = with_store.find("SYNTHETIC STORE HEADING").expect("store section inserted");
+        let contact_at = with_store.find(plx_os::i18n::msg::settings_legal_privacy_contact()).expect("contact section");
+        assert!(store_at < contact_at, "store section precedes Contact");
+        assert!(with_store.contains("Synthetic store body."));
     }
 
     #[test]

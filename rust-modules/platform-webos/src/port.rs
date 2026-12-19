@@ -8,7 +8,7 @@
 //! this one, so a desktop executable does not contain the television's code at all.
 use plxnative_modules::host::{
     self, sdl_init, sdl_open, Exit, FrameProbe, FrameSeam, GlProfile, InitHooks, InitSteps, MainThread, OpenAsk, Placement,
-    Platform, SdlFlavor, Shell, Surface, WindowPlan,
+    Platform, SdlFlavor, SdlQuit, Shell, Surface, WindowPlan,
 };
 use std::os::raw::{c_char, c_int, c_void};
 
@@ -35,12 +35,15 @@ static SERVICES: plx_os::tv::Services = plx_os::tv::Services {
     identity: plx_os::tv::IdentityHooks {
         probe_device: crate::webos::probe,
         start_capability_probe: crate::webos::caps::start_probe,
+        #[cfg(not(feature = "hosted-entry"))]
         repair_native_video: Some(crate::webos::jail_repair::execute),
+        #[cfg(feature = "hosted-entry")]
+        repair_native_video: None,
         packet_probe: None,
         device_files: crate::webos::DEVICE_FILES,
         system_locale: crate::webos::system_locale,
         sound_output: crate::webos::sound_output,
-        active_sound_output: crate::webos::active_sound_output,
+        device_id: crate::webos::device_id,
     },
     secure: plx_os::tv::SecureHooks {
         seal: crate::keymanager::seal,
@@ -52,6 +55,10 @@ static SERVICES: plx_os::tv::Services = plx_os::tv::Services {
         go_home: crate::webos::go_home,
         poll_home: crate::webos::poll_home,
         deliver_toast: crate::webos::toast::deliver,
+        #[cfg(not(feature = "hosted-entry"))]
+        open_updater: crate::webos::updater::open,
+        #[cfg(feature = "hosted-entry")]
+        open_updater: plx_os::tv::SystemHooks::NONE.open_updater,
     },
     storage: plx_os::tv::StorageHooks { authority: plx_os::tv::authority::Authority::Helper },
     // The derivation, with the one thing only webOS knows: the Developer Mode install directory, the
@@ -93,9 +100,10 @@ const SDL: InitHooks = InitHooks {
     },
     flavor: SdlFlavor::Lg,
     gl: GlProfile::Es2,
+    quit: SdlQuit::FirmwareOnClose,
 };
 
-/// The webOS window ask: the process-shaped title every log, `pidof` recipe and skill already uses, and a
+/// The webOS window ask: the product title (`"Plyn"`), and a
 /// panel at the canvas size unless a webOS 1-3 owner picked a smaller Interface resolution (or the debug
 /// drawable trigger asked for one), retried once at the canvas if the set refuses it.
 fn window(stored: Option<(c_int, c_int)>) -> WindowPlan {
@@ -105,7 +113,7 @@ fn window(stored: Option<(c_int, c_int)>) -> WindowPlan {
 /// The plan for a panel of `size`: the fallback is what keeps a stored size the set will not give from
 /// bricking the launch, so it is part of the plan, not a separate step the caller could forget.
 fn plan_for(size: (c_int, c_int)) -> WindowPlan {
-    WindowPlan { title: c"plxnative", placement: Placement::Panel { size, fallback: window_fallback(size) } }
+    WindowPlan { title: c"Plyn", placement: Placement::Panel { size, fallback: window_fallback(size) } }
 }
 
 /// The canvas the interface is authored at, which is the window a webOS 4+ set always gets.
@@ -197,6 +205,14 @@ impl Shell for WebosShell {
     fn clear_opaque_region(&self) {
         crate::system::clear_opaque_region();
     }
+    fn show_keyboard(&self) {
+        // LG's first raise fills its keyboard record from one Wayland dispatch and reads it unzeroed if
+        // that dispatch missed the compositor's reply (`docs/search.md`, trap 4). Two pumps leave the
+        // queue and the socket empty first: the first dispatches what is queued, the second what waits.
+        plx_shell_sdl::event::pump();
+        plx_shell_sdl::event::pump();
+        plx_shell_sdl::text::start_input();
+    }
     fn pump_bus(&self) {
         crate::system::ls2_pump();
     }
@@ -256,6 +272,7 @@ static PLATFORM: Platform = Platform::new(
 
 /// The C shim's entry (`src/main.c`). The `-> c_int` is only the C signature: `plex_main` never
 /// returns, so neither does this.
+#[cfg(not(feature = "hosted-entry"))]
 #[no_mangle]
 pub extern "C" fn plex_run(pms_host: *const c_char, pms_port: c_int) -> c_int {
     plex_main(pms_host, pms_port)
@@ -280,6 +297,7 @@ pub extern "C" fn plex_run(pms_host: *const c_char, pms_port: c_int) -> c_int {
 /// That is the storage client's transport truth (it is a Unix socket with peer
 /// credentials, see `plx_os::storage::client`), not a statement that this is a webOS build; the helper's
 /// own wire type keeps the wake-up out of `tv::StorageHooks`.
+#[cfg(not(feature = "hosted-entry"))]
 fn plex_main(pms_host: *const c_char, pms_port: c_int) -> ! {
     #[cfg(target_os = "linux")]
     let _ = plx_os::storage::client::install_activator(crate::webos::activate_storage_helper);
@@ -290,13 +308,32 @@ fn plex_main(pms_host: *const c_char, pms_port: c_int) -> ! {
     plx_base::process::exit_now(host::run(&PLATFORM, host, port).code)
 }
 
+#[cfg(not(feature = "hosted-entry"))]
 const _: fn(*const c_char, c_int) -> ! = plex_main;
+
+/// Hosted entry for external product crates (`hosted-entry`): installs the storage activator and
+/// clear probe, boots with `ext`, and ends the process via `exit_now`.
+#[cfg(feature = "hosted-entry")]
+pub fn run_with_extension(
+    pms_host: *const c_char,
+    pms_port: c_int,
+    ext: Box<dyn host::ProductExtension>,
+) -> ! {
+    #[cfg(target_os = "linux")]
+    let _ = plx_os::storage::client::install_activator(crate::webos::activate_storage_helper);
+    plx_gfx::gfx::install_clear_probe(crate::system::frame_probe_waiting, crate::system::frame_probe_acquired);
+    // SAFETY: `src/main.c` hands `PMS_HOST`, a NUL-terminated string literal, so the pointer is never NULL.
+    let host = unsafe { std::ffi::CStr::from_ptr(pms_host) };
+    let port = u16::try_from(pms_port).expect("PMS_PORT is a TCP port");
+    plx_base::process::exit_now(host::run_with_extension(&PLATFORM, host, port, ext).code)
+}
 
 /// `src/main.c` hands over SAM's launch payload (`argv[1]`) before `plex_run`. Kept raw in
 /// `tv::launch`; `app::deeplink` reads it once the app has a session to act in.
 ///
 /// # Safety
 /// `json` is NULL or a NUL-terminated string that outlives the call.
+#[cfg(not(feature = "hosted-entry"))]
 #[no_mangle]
 pub unsafe extern "C" fn plx_launch_args(json: *const c_char) {
     if json.is_null() {
@@ -310,14 +347,15 @@ pub unsafe extern "C" fn plx_launch_args(json: *const c_char) {
 mod tests {
     use super::{drawable_for_setting, window_fallback, SDL, SERVICES};
     use plx_os::tv::authority::Authority;
-    use plxnative_modules::host::{GlProfile, SdlFlavor};
+    use plxnative_modules::host::{GlProfile, SdlFlavor, SdlQuit};
 
-    /// The webOS platform states LG's SDL layout and an ES 2.0 context, and no step behind the context:
-    /// the television's driver has nothing to bind there.
+    /// The webOS platform states LG's SDL layout, an ES 2.0 context, firmware-owned `SDL_Quit`,
+    /// and no step behind the context: the television's driver has nothing to bind there.
     #[test]
     fn the_webos_platform_states_the_lg_layout_and_an_es2_context() {
         assert_eq!(SDL.flavor, SdlFlavor::Lg);
         assert_eq!(SDL.gl, GlProfile::Es2);
+        assert_eq!(SDL.quit, SdlQuit::FirmwareOnClose);
     }
 
     /// Automatic is the native canvas on every set and asks for no smaller window. The other
@@ -353,7 +391,7 @@ mod tests {
     fn the_plan_for_a_smaller_panel_carries_the_native_fallback() {
         for size in [(1600, 900), (1280, 720), (960, 540)] {
             let plan = super::plan_for(size);
-            assert_eq!(plan.title, c"plxnative");
+            assert_eq!(plan.title, c"Plyn");
             assert!(
                 matches!(plan.placement, super::Placement::Panel { size: s, fallback: Some(f) } if s == size && f == super::CANVAS),
                 "{size:?}"
@@ -394,6 +432,34 @@ mod tests {
             assert!(plx_base::paths::session_candidates().contains(&migration), "the two spellings agree");
         }
         assert_ne!(SERVICES.libraries, plx_os::tv::Libraries::NONE, "a television has libcurl and EGL");
+    }
+
+    /// **The keyboard rises after two pumps** (`docs/search.md`, trap 4): LG's first raise reads its keyboard
+    /// record unzeroed unless the Wayland connection is drained. Reads the source, like the test below,
+    /// because no host test can run LG's SDL.
+    #[test]
+    fn the_webos_shell_drains_the_connection_before_raising_the_keyboard() {
+        let source = include_str!("port.rs");
+        let body = source
+            .split_once(concat!("fn show_", "keyboard(&self) {"))
+            .expect("the webOS shell raises the keyboard itself")
+            .1
+            .split_once("\n    }\n")
+            .expect("the end of the method")
+            .0;
+        let calls: Vec<&str> = body
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with("//") && !l.is_empty())
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                "plx_shell_sdl::event::pump();",
+                "plx_shell_sdl::event::pump();",
+                "plx_shell_sdl::text::start_input();"
+            ]
+        );
     }
 
     /// **The two LG hooks are the webOS platform's `SDL`, handed in the order SDL needs.** The shell crate

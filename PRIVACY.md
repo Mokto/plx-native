@@ -1,21 +1,21 @@
-# PlxNative Privacy Policy
+# Płyń Privacy Policy
 
-Applies to PlxNative 0.6.0. Last updated 9 November 2026.
+Applies to Płyń (formerly PlxNative) 0.6.0 and later. Last updated 18 December 2026.
 
-## Who is responsible for PlxNative data
+## Who is responsible for Płyń data
 
-Gleb Linnik is responsible only for data PlxNative stores locally and for optional reports you
-choose to share. Contact: `support@plxnative.com`.
+Gleb Linnik is responsible only for data Płyń stores locally and for optional reports you
+choose to share. Contact: `support@plyn.tv`.
 
 ## Plex services
 
-PlxNative is an independent client for Plex. To sign you in, discover servers and provide Plex
+Płyń is an independent client for Plex. To sign you in, discover servers and provide Plex
 account features, the app communicates directly with Plex services. Plex processes information
 received by those services under [Plex’s own Privacy
-Policy](https://www.plex.tv/about/privacy-legal/). PlxNative’s developer does not receive that
+Policy](https://www.plex.tv/about/privacy-legal/). Płyń’s developer does not receive that
 information.
 
-Continue Watching artwork. For each title in a Continue Watching row, PlxNative asks Plex’s catalog
+Continue Watching artwork. For each title in a Continue Watching row, Płyń asks Plex’s catalog
 (discover.provider.plex.tv) for the title’s own cover artwork. The request carries the title’s Plex
 catalog identifier (which your Plex Media Server lists with the title), the language of the app, the
 app’s client identifier and, only when the profile has one, its Plex account token, so it tells
@@ -25,25 +25,77 @@ title’s card is first shown and this television has no saved answer for it; ag
 answer is more than a day old and the card is shown; again on a later start or after a profile
 switch when an earlier attempt saved nothing, and when the card is shown again after Plex’s catalog
 could not be reached (at most once every 45 seconds while it cannot be reached); and again after the saved artwork was removed to make room, by signing out, or
-by changing the app’s language. PlxNative’s developer does not receive these requests.
+by changing the app’s language. Płyń’s developer does not receive these requests.
 
 ## Plex Media Servers
 
-To browse and play media, update watch progress and use server features, PlxNative communicates
+To browse and play media, update watch progress and use server features, Płyń communicates
 directly with the Plex Media Servers you select. Those requests are handled by the selected server
-and its operator. PlxNative’s developer does not receive them.
+and its operator. Płyń’s developer does not receive them.
+
+## Remote control (Plex Companion)
+
+When signed in and Settings → Playback → **Remote control** is set to **On** (the default,
+reversible per profile), Płyń lets other Plex apps discover this television and control playback:
+
+- **On your local network:** Płyń announces its app name, client identifier, and local HTTP port
+  via Plex GDM multicast (`239.0.0.250`, UDP ports `32412` and `32414`) and listens on a local
+  TCP HTTP port (`32500` preferred on stable and Store installs, falling back to an OS-assigned
+  ephemeral port) for playback and navigation commands from Plex apps on your LAN.
+- **Through Plex services and owned servers:** Płyń opens a TLS WebSocket to Plex Cloud PubSub
+  (`wss://pubsub.plex.tv`) carrying your Plex user identifier, client identifier, and account
+  token, and polls owned Plex Media Servers (`/player/proxy/poll`, `/player/proxy/response`,
+  `/player/proxy/timeline`) for cast commands and timeline updates.
+
+Switching **Remote control** to **Off** closes the local listeners, sends a GDM disconnect notice,
+and disconnects PubSub and proxy polling. Płyń’s developer receives none of this traffic.
+
+## Watch Party
+
+Watch Party lets people in different places watch the same title together, each playing their own
+copy. It runs on [Open Watch Party](https://openwatch.party), an open protocol, and on its public
+relays, which are operated under the [Open Watch Party privacy
+notice](https://openwatch.party/privacy). Płyń connects to them only after it has shown its notice
+on this television and you chose Continue.
+
+To create a room, Płyń connects to every public relay listed at
+<https://openwatch.party/relays.json> at once, so each briefly sees this television’s IP address;
+joining a room connects only to the relay that holds it. That relay receives the name the others
+see you by, which is your Plex profile’s name cut to 32 characters, the app’s name and version, and
+your state in the room: whether you host, whether you are connected, your player state, whether
+your copy matches the room’s and by how much its length differs, and your playback offset. When you
+host, it also receives a description of what you play: its kind, title and year, its catalogue
+identifiers, for an episode its series, season and number, its length, and the size and file name
+of your copy. Everyone in the room receives the same, but not your IP address, which the relay
+keeps in memory only. Anyone with the room code can join until the host locks the room.
+
+Płyń’s developer receives none of it, and the room code, names and titles are never written to the
+event log.
+
+## Update checks
+
+On direct installs of stable and release-candidate builds, Płyń checks whether a newer release is
+available by fetching static release metadata over HTTPS from `https://plyn.tv/releases/latest.json`
+at most once every 12 hours at launch (including before sign-in) and when returning from the
+background. The request carries only the app’s standard `User-Agent` header
+(`Plyn/<version> (LG webOS TV)`) and sends no Plex tokens, profile names, account data or device
+identifiers (`LGUDID`). That file is hosted on GitHub Pages (GitHub, Inc.), which sees this
+television’s IP address and `User-Agent` header while serving it. Płyń’s developer receives no
+tracking or personal data from update checks. You can turn update checks off at any time in
+Settings (`Check for updates`). Official LG Content Store builds keep update checks off and do
+not connect for them.
 
 ## Data stored on this television
 
-PlxNative has a developer-only input/frame recorder used to reproduce and test bugs. It is not
+Płyń has a developer-only input/frame recorder used to reproduce and test bugs. It is not
 part of the app you installed: a release build has the developer-trigger inputs, including the
 recorder, compiled out — there is no code path in a release binary that can open, write or read a
 recording, on this television or off it. The unconditional `plxnative-*.log` files are create-only
 diagnostics, not trigger inputs. The recorder exists only in development builds used to build and
-test PlxNative itself, is started only by explicitly arming it on that build, and its recordings
+test Płyń itself, is started only by explicitly arming it on that build, and its recordings
 never leave the device it was made on.
 
-PlxNative stores your Plex account token and a separate token for each server you use. For every
+Płyń stores your Plex account token and a separate token for each server you use. For every
 profile on your account you have switched to on this television, it also keeps that profile's own
 server access token(s), so a later switch still works with no internet, and, for a PIN-protected
 profile, a one-way check computed from that PIN rather than the PIN itself. It also keeps the
@@ -61,8 +113,12 @@ answer only, for the Plex account that gave it: the permission itself is never s
 when a fresh check of the server no longer reaches the same address, at a sign-in or sign-out, at
 a profile switch unless the new profile reaches that server at the same address, or when the app
 returns from the background).
+It also keeps, for each profile, whether it has accepted the Watch Party notice, and keeps in
+`update-check.json` whether update checks are enabled, the timestamp of the last check, the
+latest released version and release page address seen, and which version notices have already
+been shown.
 It keeps no bookmark of its own for where you stopped watching: playback position is held by your
-Plex Media Server. The Settings screen can sign out and remove PlxNative data from this television.
+Plex Media Server. The Settings screen can sign out and remove Płyń data from this television.
 
 Those lifetimes differ. Signing out removes the sign-in, the servers registered with it and their
 tokens, every profile's own cached server access token(s) and PIN check, the cached profile
@@ -72,16 +128,20 @@ because those choices were made by the person who signed in and say nothing abou
 in next: the next sign-in is asked afresh. Switching between the profiles of one Plex account is
 not a sign-out and keeps all of it, including the server access token(s) and PIN check cached for
 a profile you are not currently using, so that profile can be switched to again with no internet.
+The answer to the Watch Party notice is kept with the profile’s own settings, so switching
+profiles keeps it and signing out removes it.
 A queued report is deleted once sent, or at the moment you switch
 its category off or sign out. The event log and the error-output log are emptied every time the app launches, the crash log is
 kept until the television restarts (the television clears its temporary storage then), and the storage
-snapshot is replaced when its bounded status changes. **webOS gives an application no way to run code as it
+snapshot is replaced when its bounded status changes. The update-check state in `update-check.json`
+belongs to this television (like the app language preference) and is kept across sign-out; Delete
+all local data removes it. **webOS gives an application no way to run code as it
 is removed**, so the sign-in and the reporting answers can survive an uninstall — use Delete all
-local data before uninstalling if you want nothing of PlxNative left on the television.
+local data before uninstalling if you want nothing of Płyń left on the television.
 
 ## Optional crash reports
 
-Crash reporting is off until you choose to share it. If enabled, PlxNative sends technical crash
+Crash reporting is off until you choose to share it. If enabled, Płyń sends technical crash
 details to Sentry in Germany. A report may include the signal, code addresses, thread information,
 internal component labels, app and webOS versions, television model and hardware compatibility
 details needed to reproduce and symbolicate the failure.
@@ -89,7 +149,7 @@ details needed to reproduce and symbolicate the failure.
 A native crash report may also contain the last 16 window diagnostic steps: entering or leaving
 background, releasing the borrowed window surface, querying the native window, noticing that the system
 has replaced the window's surface (a fixed label, never the surface's address), finishing the background
-or return step, and beginning or completing the first frame after return. While the app is being sent to
+or return step, beginning or completing the first frame after return, and the app starting to close. While the app is being sent to
 the background or brought back it also records the video player's teardown and video-window steps:
 unloading, destroying or retaining the player's native object, releasing the video plane, and creating
 and destroying the video window. The create step is recorded once the create call has returned, whether
@@ -101,17 +161,17 @@ They are collected only while crash reporting is enabled and accompany a crash r
 sent as usage events. Disabling crash reports removes the local trace.
 
 When the television's own crash reporter leaves nothing for a crash that was a native fault (a
-signal such as a segmentation fault), PlxNative sends a simpler report built from its own crash
+signal such as a segmentation fault), Płyń sends a simpler report built from its own crash
 log instead. It carries the same kernel name and release, webOS and hardware compatibility
 details as a native report (plus the same `probe` fact and the exact firmware `build` described
 for playback-error reports below), and the file name (never the folder) and build identifier of each
-library (a library of the television's firmware or one bundled with PlxNative) the faulting
+library (a library of the television's firmware or one bundled with Płyń) the faulting
 address and the return address were in, with the library's load address and size. A library that
 has no build identifier (the television's own C library has none), or whose file could not be matched to the one that crashed, is still named, with its load
 address and size and an all-zero placeholder identifier, as the native report lists it. It carries the
 time of the crash, to the second, as the television's clock read it when the crash was logged (it
 is left out when that clock reads an implausible time), which thread it happened on (the thread's number,
-whether it was the main thread, and the thread's own name, a technical label set by PlxNative or a library),
+whether it was the main thread, and the thread's own name, a technical label set by Płyń or a library),
 whether the app was running, shutting down or exiting, and how many seconds it had been running; none of
 this is personal data. It also says in
 one fixed word why the primary report is missing: `no_envelope` (no usable report was left:
@@ -121,18 +181,18 @@ folder or other file content is sent.
 
 When the crash was a Rust panic rather than a fault, the fallback report is smaller still: the
 source file and line of the panic, a hash of the panic message (the message itself is never sent),
-the app version and build identifier of PlxNative, the `environment` label of the build (`production`
+the app version and build identifier of Płyń, the `environment` label of the build (`production`
 or `development`), the time of the panic (read and bounded as above), the same kernel name and release,
 webOS and hardware compatibility details (including the `probe` fact and the firmware `build`) that the fault fallback report carries, and
 the Crash report ID below. It carries none of the library details above.
 
 A main-thread freeze (the app not responding for five seconds or more while it is open on screen) is reported like a crash, under the same choice: code addresses and register values, one of three duration ranges (5 to 10 s, 10 to 30 s, 30 s or more) or "unrecovered", the step of the app's own frame loop the app was in when it stopped responding (`freeze.leg`: one fixed word from a list of eleven naming a phase of the loop, never anything about what was on screen or playing: `event-ingest`, `results`, `dev-scenarios`, `playback-pump`, `land-results`, `navcommit`, `dispatcher-frame`, `update`, `prepare-window`, `present-and-swap` or `frame-report`), and the details above, without stopping the app.
 
-When another part of the television's software ends PlxNative by calling `exit()` (for example the system closing it), the app records the call and reports it like a crash, under the same choice: the exit status (a number), which thread made the call (its number, whether it was the main thread, and its own name, a technical label set by PlxNative or a library), the library the call came from (its file name, never the folder, with its build identifier, load address and size, as for a crash report above) and the code address of the call, the time of the call to the second, and the details above.
+When another part of the television's software ends Płyń by calling `exit()` during normal operation, or while Płyń is still closing past its teardown deadline, the app records the call and reports it like a crash, under the same choice: the exit status (a number), which thread made the call (its number, whether it was the main thread, and its own name, a technical label set by Płyń or a library), the library the call came from (its file name, never the folder, with its build identifier, load address and size, as for a crash report above) and the code address of the call, the time of the call to the second, and the details above. An `exit()` made by the system's close while Płyń is already shutting down is logged locally and not reported unless the app is still running after the teardown deadline.
 
 A report built from the crash log (a fault, a Rust panic, a freeze or an `exit()` call, as above) is
 sent the next time the app starts, which after an update is a newer build than the one that left
-the record. When the record names a different build of PlxNative than the one sending it, the report's
+the record. When the record names a different build of Płyń than the one sending it, the report's
 `release` (the app version it is filed under) is left out rather than filed under the newer
 version, and it carries two tags instead: `crash.uploaded_by`, the app version that sent it, and
 `crash.build_id`, the build identifier of the build that crashed. Both are an app version and a
@@ -149,7 +209,7 @@ Settings shows it while crash reports are on. Turning crash reports off, or sign
 the local identifier; enabling them later creates a new one. Reports already sent keep the old
 identifier, so copy it down first if you intend to ask for their deletion.
 
-While crash reports are on, PlxNative also sends one small **session record** for each stretch of
+While crash reports are on, Płyń also sends one small **session record** for each stretch of
 use, even when nothing crashed, so that crash-free sessions can be counted per release: the start
 time, its length, how it ended (exited, crashed or ended abnormally), a crash count, the Crash
 report ID, the app version and the build's `environment` label — no content, title, account or
@@ -305,7 +365,7 @@ automatically.
 ## Optional product analytics
 
 Product analytics is a separate choice and is off until you choose to share it. If enabled,
-PlxNative sends typed screen and feature events, broad sign-in and playback outcome classes and,
+Płyń sends typed screen and feature events, broad sign-in and playback outcome classes and,
 when you leave a screen, broad classes of how smoothly the app ran on it (`route.left`: late
 frames, frozen frames, the app not responding, a remote key pressed repeatedly with nothing
 happening) to PostHog in Germany. The last is performance data about the app, never what you
@@ -327,7 +387,7 @@ Every product analytics event also carries this bounded compatibility and connec
 
 | property | value |
 |---|---|
-| `app_version` | the PlxNative package version |
+| `app_version` | the Płyń package version |
 | `webos_release` | the webOS release reported by nyx |
 | `webos_api` | the webOS API version reported by nyx |
 | `webos_codename` | the webOS firmware family reported by nyx |
@@ -337,7 +397,7 @@ Every product analytics event also carries this bounded compatibility and connec
 | `server_connection` | `local` / `remote` / `relay` / `unknown` — omitted entirely on an event with no one server, such as `app.launch`, `route.entered`, `route.left` or a `signin.*` event |
 | `ip_version` | `v4` / `v6` / `unknown` — omitted entirely on an event with no one server, same as `server_connection` |
 | `rtkmem` | `ok` / `missing` / `n/a` — the k5lp/k3lp `/dev/rtkmem` jail pre-flight |
-| `install` | `devmode` / `homebrew` / `unknown` — never the install path |
+| `install` | `devmode` / `homebrew` / `store` / `unknown` — never the install path |
 
 | event | fields |
 |---|---|
@@ -370,7 +430,8 @@ setup, and change either choice later in Settings → Privacy & data. Withdrawin
 reports of that category, removes queued records that are no longer permitted, and deletes that
 category's identifier from this television. Signing out does the same for both categories at once.
 One report that the sender had already picked up at the moment you withdraw or sign out may still
-be sent; no further report is picked up after it.
+be sent; no further report is picked up after it. On direct installs, automatic update checks can
+also be turned off at any time in Settings (`Check for updates`).
 
 To ask what a category holds for your installation, or to have it deleted, write to the contact
 below and quote the identifier Settings shows for that category — the Crash report ID for crash
@@ -378,10 +439,38 @@ and error reports, the Analytics ID for product analytics. Each identifier is th
 reports carry, so a request without it cannot be matched to anything. A one-off sign-in problem
 report is sent only when you press Send report; quote the Report ID it showed to ask about it.
 
+## Official Store builds
+
+The free Developer Mode and Homebrew Channel builds (`com.beb.plxnative`) contain no trial, paywall,
+or billing code. Official LG Content Store builds (`tv.plyn.webos`) add a media-server-agnostic
+14-day trial and license check with the following data practices:
+
+- **Hashed television identifier (`LGUDID`).** Płyń never reads `LGUDID` at launch or while
+  browsing. Only after you explicitly accept the first-play trial notice does the television
+  compute a one-way `tv_tag = SHA-256("plyn-tv-v1:" || LGUDID)` locally; the raw `LGUDID` never
+  leaves the television. The licensing backend (`pay.plyn.tv`) computes and stores an HMAC-SHA256
+  (`tv_hash`) strictly for 14-day trial deduplication and authenticated same-TV slot deduplication
+  when restoring an existing license. Media-server user identifiers, Plex accounts, and viewing
+  history are never linked to `tv_tag`, `tv_hash`, or licenses. If you decline the trial notice,
+  `LGUDID` is never read and you may still browse freely or unlock via `pay.plyn.tv` / `plyn.tv/go`
+  using only the random device public key.
+- **Local device-key and lease storage.** Official Store builds generate a per-television Ed25519
+  keypair (`device_pubkey` / `device_secret`) and store it alongside the signed `EntitlementLease`
+  and trial/consent state in DB8 (`tv.plyn.webos.storage:1`, `_id: "plyn.ent"`, sealed via
+  `keymanager3` under `"plyn.store.v1"`), backed by device-scoped `0600` files (`entitlement.json`
+  and `device-key.json`). Signing out of a media server does not clear your TV license.
+- **Billing, restore, and deactivation.** Purchases on `plyn.tv/go` are processed via `pay.plyn.tv`
+  and Stripe Checkout (or an equivalent LG-approved gateway); license keys (`PLYN-XXXX-XXXX`),
+  receipts, and 6-digit restore OTP emails are delivered via Resend. Using **Deactivate this TV**
+  in Settings → Subscription, or **Delete all local data** in Settings → Privacy & data,
+  synchronously signs `POST /v1/device/deactivate` to release the TV slot on `pay.plyn.tv` and
+  immediately wipes `"plyn.ent"`, `"plyn.store.v1"`, `entitlement.json`, and `device-key.json`
+  from this television.
+
 ## Contact and non-affiliation
 
-Privacy questions may be sent to `support@plxnative.com`. Security vulnerabilities may be reported
-privately through GitHub Security Advisories for `plxnative/plx-native`.
+Privacy questions may be sent to `support@plyn.tv`. Security vulnerabilities may be reported
+privately through GitHub Security Advisories for `plyn-tv/plyn`.
 
-PlxNative is an independent, unofficial application. It is not produced by, endorsed by, or
+Płyń is an independent, unofficial application. It is not produced by, endorsed by, or
 affiliated with Plex, Inc. or LG Electronics Inc.

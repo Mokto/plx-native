@@ -1,7 +1,7 @@
 //! Library operations (impl Client): sections, section items (`section_items_query`), metadata,
 //! children (`children`, `children_paged`), related (`related`) — plus the two part-level playback ops (stream selection, direct-play target).
 use super::client::{urlenc_str, Client, QueryBuilder, StreamUrl};
-use super::models::{ListingFacts, MediaContainer, Metadata};
+use super::models::{is_valid_theme_path, ListingFacts, MediaContainer, Metadata};
 use super::paging::{paged_path, PageReq};
 use super::params::{SectionQuery, StreamSelection};
 
@@ -15,6 +15,15 @@ pub enum GuidKind {
     Movie,
     /// `type=2`
     Show,
+}
+
+impl GuidKind {
+    pub(super) fn plex_type(self) -> i64 {
+        match self {
+            GuidKind::Movie => 1,
+            GuidKind::Show => 2,
+        }
+    }
 }
 
 /// One guid this server holds.
@@ -391,6 +400,19 @@ impl Client {
         Err(why.join("; "))
     }
 
+    /// Fetch raw MP3 bytes for a validated theme path (`/library/metadata/<id>/theme/<ts>`).
+    /// Bounded by [`super::THEME_MAX_BYTES`] and never retries failed fetches automatically.
+    pub fn theme_bytes(&self, path: &str) -> Result<Vec<u8>, String> {
+        if !is_valid_theme_path(path) {
+            return Err("theme path refused".into());
+        }
+        let body = self.get_bounded_bytes(path, super::THEME_MAX_BYTES, 15)?;
+        if body.is_empty() {
+            return Err("empty theme body".into());
+        }
+        Ok(body)
+    }
+
     /// PUT /library/parts/{id} — select the part's audio/subtitle streams SERVER-side (the
     /// transcoder encodes the SELECTED audio and burns the SELECTED subtitle; a query-param
     /// on the stream URL does NOT change them, only this PUT does). `subtitleStreamID` is sent
@@ -438,7 +460,7 @@ impl Client {
 /// The path of [`Client::metadata`] (`skip_refresh` false, the detail read) and of
 /// [`Client::metadata_background`] (`skip_refresh` true): one item with its chapters, markers and
 /// on-deck episode. `skipRefresh=1` is the only difference between the two.
-fn metadata_path(rating_key: &str, skip_refresh: bool) -> String {
+pub(super) fn metadata_path(rating_key: &str, skip_refresh: bool) -> String {
     QueryBuilder::new(format!("/library/metadata/{rating_key}"))
         .int("includeChapters", 1)
         .int("includeMarkers", 1)
@@ -481,17 +503,15 @@ fn guid_lookup_paths(kind: GuidKind, guids: &[String]) -> Vec<(String, Vec<Strin
             wanted.push(g);
         }
     }
-    let t = match kind {
-        GuidKind::Movie => 1,
-        GuidKind::Show => 2,
-    };
     wanted
         .chunks(GUIDS_PER_REQUEST)
-        .map(|chunk| {
-            let joined = chunk.iter().map(|g| urlenc_str(g)).collect::<Vec<_>>().join(",");
-            (format!("/library/all?type={t}&guid={joined}"), chunk.iter().map(|g| (*g).clone()).collect())
-        })
+        .map(|chunk| (guid_filter_path(kind, chunk), chunk.iter().map(|g| (*g).clone()).collect()))
         .collect()
+}
+
+pub(super) fn guid_filter_path<S: AsRef<str>>(kind: GuidKind, guids: &[S]) -> String {
+    let joined = guids.iter().map(|guid| urlenc_str(guid.as_ref())).collect::<Vec<_>>().join(",");
+    format!("/library/all?type={}&guid={joined}", kind.plex_type())
 }
 
 /// The path of a section's secondary directory, `filters` appended the way
@@ -945,6 +965,23 @@ mod tests {
         }
         assert!(sidecar_key_allowed("/library/streams/123"));
         assert!(sidecar_key_allowed("/library/streams/123.srt"));
+    }
+
+    #[test]
+    fn theme_bytes_refuses_invalid_paths() {
+        let client = Client::new(
+            crate::plex::ServerId::UNSET, "fixture",
+            crate::plex::Origin::http("127.0.0.1", 32400), "", "cid",
+        );
+        for bad in [
+            "",
+            "/library/metadata/10/theme/../../identity",
+            "/library/metadata/10/theme/123?foo=bar",
+            "/library/metadata/10/theme/123#frag",
+            "http://example.com/library/metadata/10/theme/123",
+        ] {
+            assert!(client.theme_bytes(bad).is_err(), "{bad}");
+        }
     }
 
     /// The numbers are PMS's, and the mapping is the only thing standing between "Also available"

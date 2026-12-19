@@ -71,7 +71,7 @@ const DEFAULTS: Cells = Cells {
     quality: PlaybackQuality::Original,
     direct_play: DirectPlayMode::Auto,
     size: SubtitleSize::Medium,
-    position: SubtitlePosition::Low,
+    position: SubtitlePosition::LOW,
     next_episode: NextEpisodeMode::Countdown,
     skip: SkipInterval::Seconds10,
     deck_press: DeckPress::Details,
@@ -84,7 +84,7 @@ const STORED: Cells = Cells {
     quality: PlaybackQuality::P1080High,
     direct_play: DirectPlayMode::Forced,
     size: SubtitleSize::Large,
-    position: SubtitlePosition::High,
+    position: SubtitlePosition::HIGH,
     next_episode: NextEpisodeMode::AfterCredits,
     skip: SkipInterval::Seconds30,
     deck_press: DeckPress::Play,
@@ -100,7 +100,7 @@ const SCRAMBLED: Cells = Cells {
     quality: PlaybackQuality::P720Low,
     direct_play: DirectPlayMode::Disabled,
     size: SubtitleSize::ExtraLarge,
-    position: SubtitlePosition::Middle,
+    position: SubtitlePosition::MIDDLE,
     next_episode: NextEpisodeMode::Off,
     skip: SkipInterval::Seconds60,
     deck_press: DeckPress::Details,
@@ -114,7 +114,7 @@ const OTHER: Cells = Cells {
     quality: PlaybackQuality::P1080,
     direct_play: DirectPlayMode::Disabled,
     size: SubtitleSize::Small,
-    position: SubtitlePosition::Middle,
+    position: SubtitlePosition::MIDDLE,
     next_episode: NextEpisodeMode::Off,
     skip: SkipInterval::Seconds5,
     deck_press: DeckPress::Play,
@@ -209,10 +209,27 @@ struct Fixture {
     _session: session::TempSession,
 }
 
+/// The memory door's mirrors are process-global and keyed only by tenure and account stamp.
+/// `restore_install_rows` leaves a mirror that was already seeded under that stamp, because in the
+/// app the mirror is ahead of the file by the writes still queued. These fixtures all share
+/// `a0c-account`, so one test's boot (`dev_token_boot_is_unseated_and_reads_the_fallback` restores
+/// an empty recent list) would otherwise make the next test keep that empty mirror and show no
+/// stored channels. Drop the door here, the same way the profile-prefs mirror is dropped.
+fn unseed_memory_door() {
+    use plx_media::route::unseed_memory_for_test;
+    use plx_plex::plex::session::prefs::{RecentChannelEntry, TrackMemoryEntry};
+    use plx_plex::plex::session::{SubtitleOffsetEntry, VersionChoiceEntry};
+    unseed_memory_for_test::<RecentChannelEntry>();
+    unseed_memory_for_test::<TrackMemoryEntry>();
+    unseed_memory_for_test::<SubtitleOffsetEntry>();
+    unseed_memory_for_test::<VersionChoiceEntry>();
+}
+
 impl Fixture {
     fn new(tag: &str, record: &Session) -> Self {
         plx_plex::plex::reset_servers_for_test();
         plx_media::route::unseed_profile_prefs_for_test();
+        unseed_memory_door();
         let session = session::TempSession::new(tag);
         session::save(record);
         put(SCRAMBLED);
@@ -224,6 +241,7 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         put(DEFAULTS);
         plx_media::route::unseed_profile_prefs_for_test();
+        unseed_memory_door();
         plx_plex::plex::reset_servers_for_test();
     }
 }
@@ -250,9 +268,12 @@ fn drain(rig: &mut Bridge, d: &mut Dispatcher<AppHost>, records: Vec<SessionEnve
 }
 
 /// **The stored-session boot, up to the handoff `follow_auth_landing` consumes.** `ResumeStored`
-/// (boot.rs) seats the stored profile and emits `Ready`.
+/// (boot.rs) seats the stored profile and emits `Ready`. These fixtures exercise the
+/// handoff after an authorized boot, so opt in to automatic sign-in for multi-user records.
 fn resume(stored: &Session) -> (crate::app::runtime_owners::Harness, Dispatcher<AppHost>) {
-    let (runtime, retained) = crate::app::bridge::BridgeRetained::for_session_test(SessionInit::captured(stored.clone()));
+    let mut stored = stored.clone();
+    stored.prefs.auto_sign_in = true;
+    let (runtime, retained) = crate::app::bridge::BridgeRetained::for_session_test(SessionInit::captured(stored));
     let mut harness = crate::app::runtime_owners::Harness::from_parts(runtime, retained);
     let mut rig = harness.bridge();
     let mut d = Dispatcher::<AppHost>::new();
@@ -365,7 +386,8 @@ fn boot_and_the_auth_landing_set_the_same_nine_cells_for_a_managed_profile_and_f
 #[test]
 fn stored_boot_restores_the_seated_profiles_own_values() {
     let _serial = plx_base::testlock::serial();
-    let stored = with_own_values(record("managed-kid", &["managed-other"]), "managed-kid", STORED);
+    let mut stored = with_own_values(record("managed-kid", &["managed-other"]), "managed-kid", STORED);
+    stored.prefs.auto_sign_in = true;
     let _fixture = Fixture::new("a0c-stored-boot-own", &stored);
     assert_eq!(session::peek().prefs.subtitle_size, SubtitleSize::Medium, "the legacy key chose nothing");
 
@@ -614,7 +636,7 @@ fn boot_auto_sign_in_restores_the_seated_profile() {
     let _serial = plx_base::testlock::serial();
     let mut stored = with_own_values(record("profile-b", &["profile-a"]), "profile-b", OTHER);
     stored.prefs.auto_sign_in = true;
-    assert!(!stored.boot_shows_picker(false, false), "auto sign-in on and seated in the roster: no picker");
+    assert!(!stored.boot_shows_picker(false), "auto sign-in on and seated in the roster: no picker");
     let _fixture = Fixture::new("a0c-boot-auto", &stored);
 
     crate::app::boot::restore_player_preferences(&session::load(), false);
@@ -683,7 +705,7 @@ fn boot_picker_restores_only_after_the_pick() {
     let _serial = plx_base::testlock::serial();
     let stored = with_own_values(with_own_values(record("profile-a", &["profile-b"]), "profile-a", STORED),
         "profile-b", OTHER);
-    assert!(stored.boot_shows_picker(false, false), "auto sign-in off on a multi-user Home: the picker");
+    assert!(stored.boot_shows_picker(false), "auto sign-in off on a multi-user Home: the picker");
     let _fixture = Fixture::new("a0c-boot-picker", &stored);
 
     crate::app::boot::restore_player_preferences(&session::load(), false);
@@ -750,7 +772,13 @@ fn dev_token_boot_is_unseated_and_reads_the_fallback() {
     let loudness = AudioEnhancements { boost_dialog: false, normalize_loudness: true };
 
     plx_base::devtrig::with_private_triggers(|| {
-        std::fs::write(plx_base::devtrig::path("audioenh"), "loudness").unwrap();
+        let p = plx_base::devtrig::path("audioenh");
+        std::fs::write(&p, "loudness").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
         crate::app::boot::restore_player_preferences(&session::load(), false);
         crate::dev::scenarios::arm_audio_enhancements();
         let (runtime, retained) = crate::app::bridge::BridgeRetained::for_session_test(crate::app::boot::captured_session_for_boot(
@@ -788,7 +816,13 @@ fn audioenh_arm_writes_the_seated_profile() {
     let loudness = AudioEnhancements { boost_dialog: false, normalize_loudness: true };
 
     plx_base::devtrig::with_private_triggers(|| {
-        std::fs::write(plx_base::devtrig::path("audioenh"), "loudness").unwrap();
+        let p = plx_base::devtrig::path("audioenh");
+        std::fs::write(&p, "loudness").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
         // Boot, with nobody seated.
         crate::app::boot::restore_player_preferences(&session::load(), false);
         crate::dev::scenarios::arm_audio_enhancements();
@@ -837,7 +871,13 @@ fn trackmemory_arm_forgets_the_first_seated_profiles_shows() {
     let held = |uuid: &str| plx_media::route::recall_all::<TrackMemoryEntry>(uuid).len();
 
     plx_base::devtrig::with_private_triggers(|| {
-        std::fs::write(plx_base::devtrig::path("trackmemory"), "clear").unwrap();
+        let p = plx_base::devtrig::path("trackmemory");
+        std::fs::write(&p, "clear").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
         crate::app::boot::restore_player_preferences(&session::load(), false);
         // Something remembered before the boot's seat, as an earlier case's pick would have left it.
         seat_globally("guest");
@@ -1061,7 +1101,7 @@ fn trailer_decision_follows_the_seat() {
     {
         let mut stored = with_own_trailer(record("profile-b", &["profile-a"]), "profile-b", false, true);
         stored.prefs.auto_sign_in = true;
-        assert!(!stored.boot_shows_picker(false, false), "auto sign-in on and seated in the roster: no picker");
+        assert!(!stored.boot_shows_picker(false), "auto sign-in on and seated in the roster: no picker");
         let _fixture = Fixture::new("p1c-boot-auto", &stored);
         crate::app::boot::restore_player_preferences(&session::load(), false);
         assert!(hero_may_autoplay(), "process start: nobody is seated, the TV's key says on");
@@ -1077,7 +1117,7 @@ fn trailer_decision_follows_the_seat() {
     // 2. The boot picker.
     {
         let stored = with_own_trailer(record("profile-a", &["profile-b"]), "profile-b", false, true);
-        assert!(stored.boot_shows_picker(false, false), "auto sign-in off on a multi-user Home: the picker");
+        assert!(stored.boot_shows_picker(false), "auto sign-in off on a multi-user Home: the picker");
         let _fixture = Fixture::new("p1c-boot-picker", &stored);
         crate::app::boot::restore_player_preferences(&session::load(), false);
         assert!(hero_may_autoplay(), "process start: the TV's on");
@@ -1164,4 +1204,159 @@ fn trailer_off_on_profile_a_is_not_seen_by_b() {
     pick(&mut rig, &mut d, 0, 5000);
     assert!(!hero_may_autoplay(), "A finds its own off");
     assert!(session::load().prefs.trailer_autoplay, "and the TV's key is still what it was");
+}
+
+/// **Greptile P1 (#1025): a failed Discovery write leaves `session::peek()` unloaded when
+/// `ProfileReady` publishes the profile, then `TakeReady` settles the cache.**
+///
+/// `ProfileReady` emits `PublishProfile` before `TakeReady` writes credentials. When a failed
+/// Discovery save called `drop_cache_locked()`, `SeatWatch::arrive` at `ProfileReady` sees an
+/// empty `session::peek()` and falls back to defaults. Once `TakeReady` saves and settles the
+/// cache (merging the profile's own settings, trailer autoplay, and HUD from disk), `SessionFx::Ready`
+/// / `follow_auth_landing` must re-restore those profile settings instead of leaving them at defaults.
+#[test]
+fn failed_discovery_save_restores_profile_settings_when_take_ready_settles_cache() {
+    use plx_plex::plex::session::prefs::put_own_hud;
+    use plx_session::auth::LoginProgress;
+    use std::os::unix::fs::PermissionsExt;
+
+    let _serial = plx_base::testlock::serial();
+    let _cell = TrailerCell;
+
+    let mut prior = with_own_trailer(
+        with_own_values(record("profile-a", &["profile-b"]), "profile-b", OTHER),
+        "profile-b",
+        false,
+        true,
+    );
+    prior.home_users[0].id = 1;
+    prior.home_users[0].admin = true;
+    prior.home_users[1].id = 2;
+    let stamp = stamp_of(&prior.account_token);
+    assert!(put_own_hud(&mut prior.prefs.profile_prefs, "profile-b", &stamp, "com.example.hud"));
+
+    let fixture = Fixture::new("a0c-failed-discovery-p1", &prior);
+    let auth_file = fixture._session.path();
+    let session_dir = auth_file.parent().unwrap().to_path_buf();
+    struct DirModeGuard {
+        dir: std::path::PathBuf,
+        file: std::path::PathBuf,
+    }
+    impl Drop for DirModeGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::set_permissions(&self.file, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    let _dir_guard = DirModeGuard { dir: session_dir.clone(), file: auth_file.clone() };
+    let mt = unsafe { plx_base::task::MainThread::assume() };
+    struct PublishReset<'a>(&'a plx_base::task::MainThread);
+    impl Drop for PublishReset<'_> {
+        fn drop(&mut self) {
+            plx_plex::plex::reset_servers_for_test();
+            session::ProfilePublisher::new(self.0).publish(None, 0, String::new());
+        }
+    }
+    let _pub_reset = PublishReset(&mt);
+
+    let (runtime, retained) = crate::app::bridge::BridgeRetained::for_session_test(
+        SessionInit::captured(prior.clone()),
+    );
+    let mut harness = crate::app::runtime_owners::Harness::from_parts(runtime, retained);
+    let mut rig = harness.bridge();
+    *rig.session_adapter = crate::app::adapters::session::SessionAdapter::live_resources_for_test(&mt, false);
+    let classic = plx_appkit::player_hud::loaded::load_classic(
+        "0.10.0", plx_os::i18n::english(), &plx_ui::fixture::FixtureMeasure,
+    );
+    *rig.huds = crate::app::adapters::huds::HudDriver::started_in(session_dir.join("huds"), classic, "0.10.0");
+    let mut d = Dispatcher::<AppHost>::new();
+
+    let login_req = rig.session.snapshot_init().next_req.checked_add(1).unwrap();
+    let login_epoch = rig.auth_read().0.flow_epoch + 1;
+    let login_users = vec![
+        plx_session::auth::UserTile { id: 1, uuid: "profile-a".into(), title: "A".into(), admin: true, ..Default::default() },
+        plx_session::auth::UserTile { id: 2, uuid: "profile-b".into(), title: "B".into(), ..Default::default() },
+    ];
+    rig.session_adapter.inject_fixture_work(login_req, move |output, _| {
+        output.progress(LoginProgress::CodeReady {
+            epoch: login_epoch, code: "WXYZ".into(), qr_png: vec![1, 2, 3],
+        }.into()).unwrap();
+        output.progress(LoginProgress::Authorized {
+            epoch: login_epoch, token: "fresh-account".into(),
+        }.into()).unwrap();
+        output.complete(LoginProgress::SignedIn {
+            epoch: login_epoch,
+            server: server("fresh-server-token"),
+            sources: vec![source("fresh-server-token")],
+            users: login_users,
+        }.into()).unwrap();
+    });
+
+    execute_session_command(&mut d, SessionCmd::StartLogin);
+    d.frame_with(&mut rig, tick(1), Vec::new(), Vec::new(), &mut NoTap, false);
+    let mut records = rig.session_adapter.take_results();
+    let code = records.remove(0);
+    drain(&mut rig, &mut d, vec![code], 2);
+
+    // Lock storage (read-only dir + unreadable file) while Discovery & ProfileReady land so `session::peek()` stays empty.
+    std::fs::set_permissions(&auth_file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::set_permissions(&session_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    drain(&mut rig, &mut d, records, 10);
+    plx_base::storage_worker::drain_for_test();
+
+    assert_eq!(rig.auth_read().0.phase, Phase::Profiles);
+    assert!(rig.auth_read().0.persistence_warning.is_some(), "Discovery save failure raised warning");
+    assert!(
+        session::peek_settled().is_none_or(|s| s.client_id.is_empty())
+            && session::peek().client_id.is_empty(),
+        "failed Discovery left cache without a settled non-empty session"
+    );
+
+    // Pick profile-b: ProfileReady emits PublishProfile while `session::peek()` is empty.
+    let sw_req = rig.session.snapshot_init().next_req.checked_add(1).unwrap();
+    let sw_epoch = rig.auth_read().0.flow_epoch + 1;
+    rig.session_adapter.inject_fixture_work(sw_req, move |output, input| {
+        let SessionWork::ProfileSwitch { session, tile, pin, recently_unreachable, .. } = input
+            else { panic!("wrong worker") };
+        let expected = plx_session::auth::SessionIdentity::of(&session);
+        plx_session::auth::profile_switch_worker_with_io(
+            sw_epoch, expected, session, tile, pin, recently_unreachable, &output, &mut OfflineIo,
+        );
+    });
+    execute_session_command(&mut d, SessionCmd::SelectProfile { index: 1, pin: None });
+    d.frame_with(&mut rig, tick(20), Vec::new(), Vec::new(), &mut NoTap, false);
+    let sw_records = rig.session_adapter.take_results();
+    drain(&mut rig, &mut d, sw_records, 21);
+    assert_eq!(rig.auth_read().0.phase, Phase::Ready);
+    let expected_seat = plx_plex::plex::session::Seat::Seated {
+        user: "profile-b".into(),
+        stamp: plx_plex::plex::session::account_stamp(&prior),
+    };
+    assert_eq!(rig.retained.seat_watch.restored, expected_seat);
+    assert_eq!(cells(), DEFAULTS, "before TakeReady settles the cache, defaults were loaded from empty peek");
+    assert_eq!(rig.huds.store().selected(), "builtin:classic", "before TakeReady settles the cache, HUD fell back to builtin:classic");
+
+    // Acknowledge Discovery warning and restore storage permissions right before TakeReady: TakeReady restores disk cache + prefs.
+    let warning_key = rig.auth_read().0.persistence_warning.unwrap().key;
+    execute_session_command(&mut d, SessionCmd::AcknowledgePersistenceWarning { key: warning_key });
+    drain(&mut rig, &mut d, Vec::new(), 30);
+    std::fs::set_permissions(&session_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&auth_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    execute_session_command(&mut d, SessionCmd::TakeReady);
+    drain(&mut rig, &mut d, Vec::new(), 40);
+    follow_auth_landing(&mut d, &mut rig);
+
+    assert!(
+        session::peek_settled().is_some_and(|s| !s.client_id.is_empty()),
+        "TakeReady settled the cache"
+    );
+    assert_eq!(cells(), OTHER, "profile-b's non-default settings must be restored once TakeReady settles the cache");
+    assert!(!hero_may_autoplay(), "profile-b's trailer autoplay preference must be restored");
+    assert_eq!(rig.huds.store().selected(), "com.example.hud", "profile-b's HUD selection must be restored");
+
+    // Once settled, a subsequent live pick is never clobbered by a same-seat republication.
+    plx_media::route::select_subtitle_size(SubtitleSize::ExtraLarge, None);
+    plx_base::storage_worker::drain_for_test();
+    assert!(!rig.retained.seat_watch.arrive(expected_seat), "settled same-seat republication is a no-op");
+    assert_eq!(plx_media::route::subtitle_size(), SubtitleSize::ExtraLarge);
 }

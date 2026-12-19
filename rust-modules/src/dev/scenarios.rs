@@ -57,6 +57,8 @@ pub(crate) mod poster_gate;
 pub(crate) mod tls_selftest;
 #[cfg(feature = "devtriggers")]
 pub(crate) mod toast_probe;
+#[cfg(feature = "devtriggers")]
+pub(crate) mod updater_probe;
 
 /// The dev triggers read ONCE at boot and consulted by the loop every frame after (each is
 /// documented where it is READ, below). Formerly `App::dev: DevFlags`; unchanged in shape.
@@ -145,6 +147,7 @@ pub(crate) struct Scenarios {
     /// `/tmp/plxnative-play=<rk>` between its ASYNC request and the landing it plays from:
     /// `(server, ratingKey, the frame clock at which the wait gives up)`. See [`play_arm`].
     pub(crate) play_await: Option<(plx_plex::plex::ServerId, String, u32)>,
+    pub(crate) play_resume_ns: Option<i64>,
     pub(crate) menu_tried: bool,
     pub(crate) menupick_tried: bool,
     /// dev: the row `/tmp/plxnative-menupick` still owes the track menu, as its RAW second field
@@ -947,11 +950,11 @@ mod track_memory_arm_tests {
             arm_track_memory("");
             assert_eq!(held(""), 2, "nothing is armed, so nothing is forgotten");
 
-            std::fs::write(plx_base::devtrig::path("trackmemory"), "keep").unwrap();
+            plx_base::devtrig::write_test_file("trackmemory", "keep");
             arm_track_memory("");
             assert_eq!(held(""), 2, "an unrecognised value is ignored, not guessed at");
 
-            std::fs::write(plx_base::devtrig::path("trackmemory"), "clear").unwrap();
+            plx_base::devtrig::write_test_file("trackmemory", "clear");
             arm_track_memory("kid");
             assert_eq!(held(""), 2, "a profile that is not the seated one clears nothing");
 
@@ -979,7 +982,7 @@ mod track_memory_arm_tests {
 
         plx_base::devtrig::with_private_triggers(|| {
             let arm = |value: &str, user: &str| {
-                std::fs::write(plx_base::devtrig::path("trackmemory"), value).unwrap();
+                plx_base::devtrig::write_test_file("trackmemory", value);
                 arm_track_memory(user);
             };
             for refused in ["fill:0", &format!("fill:{}", cap + 1), "fill:many", "fill:-3"] {
@@ -1268,8 +1271,15 @@ fn autoplay_arm(app: &mut App, fr: &mut Frame) {
     }
 }
 
+fn direct_nav_route_ready(route: &AppArg) -> bool {
+    !matches!(route, AppArg::Player | AppArg::Login | AppArg::Profiles)
+}
+
 fn grid_library_search_heroidx_arm(app: &mut App, _fr: &mut Frame) {
-    if !app.scenarios.grid_tried && _fr.now.wrapping_sub(app.t0) > 400 {
+    if !app.scenarios.grid_tried
+        && direct_nav_route_ready(&app.route())
+        && _fr.now.wrapping_sub(app.t0) > 400
+    {
         app.scenarios.grid_tried = true;
         // `grid` alone (or `itemmenu`) seats the first card; `grid=<row>,<col>` any other.
         if let Some(v) = plx_base::devtrig::read("grid").or_else(|| plx_base::devtrig::flag("itemmenu").then(String::new)) {
@@ -1339,10 +1349,12 @@ pub(crate) fn settings_boot_page(target: &str) -> Option<plx_screens::family::Se
         "picker-hdr-overlay" => SettingsPage::Picker(PickerKind::HdrOverlay),
         // root → the Interface resolution picker
         "picker-resolution" => SettingsPage::Picker(PickerKind::UiResolution),
+        "picker-detail-autoplay" => SettingsPage::Picker(PickerKind::DetailAutoplay),
         "picker-instant-dpad-seeking" => SettingsPage::Picker(PickerKind::InstantDpadSeeking),
         "picker-dolby-vision" => SettingsPage::Picker(PickerKind::DolbyVision),
         "picker-uri-engine" => SettingsPage::Picker(PickerKind::UriEngine),
         "picker-skip-interval" => SettingsPage::Picker(PickerKind::SkipInterval),
+        "picker-remote-control" => SettingsPage::Picker(PickerKind::RemoteControl),
         // root → Playback → the Player HUD page (`SettingsPage::boot_trail`; BACK dismisses the surface, see there)
         "player-hud" => SettingsPage::PlayerHud,
         "audio" => SettingsPage::AudioSubtitles,
@@ -1355,6 +1367,10 @@ pub(crate) fn settings_boot_page(target: &str) -> Option<plx_screens::family::Se
         // root → Under posters → the details picker of one kind (`SettingsPage::boot_trail`)
         "under-posters-movie" => SettingsPage::UnderPostersDetails(PosterKind::Movie),
         "under-posters-show" => SettingsPage::UnderPostersDetails(PosterKind::Show),
+        // root → Audio & Subtitles → the Subtitle style page (`SettingsPage::boot_trail`).
+        "subtitle-style" => SettingsPage::SubtitleStyle,
+        "watch-party" => SettingsPage::WatchParty,
+        "watch-party-join" => SettingsPage::WatchPartyJoin,
         _ => return None,
     })
 }
@@ -1369,6 +1385,26 @@ fn settings_boot_arm(app: &mut App, fr: &mut Frame) {
                 plx_base::eventlog::log(&format!("BADTRIGGER settings-boot target {target:?} unknown; opened root instead"));
                 plx_screens::family::SettingsPage::Root
             });
+            // `/tmp/plxnative-subfont=<inter|lg_display|arimo>`: the live subtitle font for
+            // this run (no write), so the subtitle style page's face preview can be captured on a dev boot,
+            // whose unseated profile cannot save a pick.
+            if let Some(font) = plx_base::devtrig::read("subfont")
+                .and_then(|v| serde_json::from_value::<plx_plex::plex::session::SubtitleFont>(serde_json::Value::String(v.trim().into())).ok())
+            {
+                plx_media::route::restore_subtitle_font(font);
+            }
+            // `/tmp/plxnative-subedge=<none|outline|thick_outline|drop_shadow|outline_shadow>` and
+            // `/tmp/plxnative-subbg=<off|translucent|solid>`: the live subtitle edge and background, the same way.
+            if let Some(edge) = plx_base::devtrig::read("subedge")
+                .and_then(|v| serde_json::from_value::<plx_plex::plex::session::SubtitleEdge>(serde_json::Value::String(v.trim().into())).ok())
+            {
+                plx_media::route::restore_subtitle_edge(edge);
+            }
+            if let Some(background) = plx_base::devtrig::read("subbg")
+                .and_then(|v| serde_json::from_value::<plx_plex::plex::session::SubtitleBackground>(serde_json::Value::String(v.trim().into())).ok())
+            {
+                plx_media::route::restore_subtitle_background(background);
+            }
             crate::app::bridge::open_settings_at(&mut app.pages, page);
         } else if fr.now.wrapping_sub(app.t0) > 12_000 {
             app.scenarios.settings_tried = true;
@@ -1377,16 +1413,19 @@ fn settings_boot_arm(app: &mut App, fr: &mut Frame) {
     }
 }
 
-fn press_arm(app: &mut App, fr: &mut Frame) {
+pub(crate) fn press_arm(app: &mut App, fr: &mut Frame) {
     if !app.scenarios.press_tried && fr.now.wrapping_sub(app.t0) > 1600 {
-        app.scenarios.press_tried = true;
-        if plx_base::devtrig::flag("press")
-            && ((matches!(app.route(), AppArg::Home) && app.runtime.bridge(&mut app.bridge).home_grid_focused(&app.pages))
-                || (matches!(app.route(), AppArg::Library) && crate::app::bridge::Bridge::library_card_focused(&app.pages)))
-        {
-            app.inputs.push(crate::app::bridge::script_key(Key::Ok,
-                Tick { ms: fr.now, dt_us: 0 })[0].clone());
-            app.scenarios.press_release_at = fr.now.wrapping_add(150).max(1);
+        if !plx_base::devtrig::flag("press") {
+            app.scenarios.press_tried = true;
+        } else if direct_nav_route_ready(&app.route()) {
+            app.scenarios.press_tried = true;
+            if (matches!(app.route(), AppArg::Home) && app.runtime.bridge(&mut app.bridge).home_grid_focused(&app.pages))
+                || (matches!(app.route(), AppArg::Library) && crate::app::bridge::Bridge::library_card_focused(&app.pages))
+            {
+                app.inputs.push(crate::app::bridge::script_key(Key::Ok,
+                    Tick { ms: fr.now, dt_us: 0 })[0].clone());
+                app.scenarios.press_release_at = fr.now.wrapping_add(150).max(1);
+            }
         }
     }
     if app.scenarios.press_release_at != 0 && fr.now.wrapping_sub(app.scenarios.press_release_at) < 0x8000_0000 {
@@ -1444,13 +1483,15 @@ fn acct_arm(app: &mut App, fr: &mut Frame) {
 /// on the enqueue could mark the scene armed for a panel that never appeared, which reads on the
 /// television as an fps scene measuring the wrong screen. The 12 s ceiling is what stops it
 /// retrying forever on a boot that never reaches a grid at all.
-fn itemmenu_arm(app: &mut App, fr: &mut Frame) {
+pub(crate) fn itemmenu_arm(app: &mut App, fr: &mut Frame) {
     if !app.scenarios.itemmenu_tried && fr.now.wrapping_sub(app.t0) > 1800 {
-        if plx_base::devtrig::flag("itemmenu") && matches!(app.route(), AppArg::Home) {
+        if !plx_base::devtrig::flag("itemmenu") {
+            app.scenarios.itemmenu_tried = true;
+        } else if matches!(app.route(), AppArg::Home) {
             app.runtime.bridge(&mut app.bridge).request_home_menu(&app.pages);
             app.scenarios.itemmenu_tried = crate::app::bridge::item_menu_up(&app.pages)
                 || fr.now.wrapping_sub(app.t0) > 12_000;
-        } else {
+        } else if direct_nav_route_ready(&app.route()) {
             app.scenarios.itemmenu_tried = true;
         }
     }
@@ -1472,7 +1513,10 @@ fn itemmenu_arm(app: &mut App, fr: &mut Frame) {
 /// the same landing every other opener uses. The scene now measures the cold MOUNT of a detail
 /// page, which is what its name says and what a user experiences.
 fn detail_arm(app: &mut App, fr: &mut Frame) -> bool {
-    if !app.scenarios.detail_tried && fr.now.wrapping_sub(app.t0) > 500 {
+    if !app.scenarios.detail_tried
+        && direct_nav_route_ready(&app.route())
+        && fr.now.wrapping_sub(app.t0) > 500
+    {
         app.scenarios.detail_tried = true;
         if let Some(rk) = plx_base::devtrig::read("detail") {
             let rk = rk.as_str();
@@ -1502,7 +1546,12 @@ fn detail_arm(app: &mut App, fr: &mut Frame) -> bool {
 /// `/tmp/plxnative-collection=<ratingKey>` — mount the Collection page through the same argument
 /// a kind-4 card produces. The mock/server supplies the header and children asynchronously.
 fn collection_arm(app: &mut App, fr: &mut Frame) -> bool {
-    if app.scenarios.collection_tried || fr.now.wrapping_sub(app.t0) <= 500 { return true; }
+    if app.scenarios.collection_tried
+        || !direct_nav_route_ready(&app.route())
+        || fr.now.wrapping_sub(app.t0) <= 500
+    {
+        return true;
+    }
     app.scenarios.collection_tried = true;
     let Some(rk) = plx_base::devtrig::read("collection").filter(|rk| !rk.is_empty()) else { return true };
     let sid = match crate::app::boot::direct_trigger_server() {
@@ -1590,6 +1639,7 @@ fn play_await_tick(app: &mut App, fr: &mut Frame) {
     let Some((sid, rk, deadline)) = app.scenarios.play_await.clone() else { return };
     if matches!(app.route(), AppArg::Player) {
         app.scenarios.play_await = None;
+        app.scenarios.play_resume_ns = None;
         return;
     }
     let leaf = app.runtime.metadata_view().current()
@@ -1610,6 +1660,7 @@ fn play_await_tick(app: &mut App, fr: &mut Frame) {
         let expired = fr.now.wrapping_sub(deadline) < u32::MAX / 2;
         if settled || expired {
             app.scenarios.play_await = None;
+            app.scenarios.play_resume_ns = None;
             #[cfg(feature = "devtriggers")]
             plx_base::eventlog::log(&format!(
                 "plxnative-play: rk={rk} server={} — no detail landed ({})",
@@ -1628,7 +1679,7 @@ fn play_await_tick(app: &mut App, fr: &mut Frame) {
     #[cfg(feature = "devtriggers")]
     plx_base::eventlog::log(&format!("plxnative-play: rk={rk} server={} start", sid.raw()));
     if plx_media::route::request_play(&mut app.player.session, app.runtime.metadata_mut(), crate::app::playback::start_caps(), sid, &rk, &part, &vc, &ac, &title, "", None, "") {
-        let resume = plx_data::metadata::resume_ns(resume_ms, dur_ms);
+        let resume = app.scenarios.play_resume_ns.take().unwrap_or_else(|| plx_data::metadata::resume_ns(resume_ms, dur_ms));
         crate::app::playback::start_playback(&mut app.player.session,
             &mut app.adapters.player,
             resume,
@@ -2491,7 +2542,11 @@ pub(crate) fn account_osc_tick(app: &mut App, now: u32) {
 
 /// `/tmp/plxnative-modalosc` (with `plxnative-settings=root`) — open/dismiss Settings every 1.5 s.
 pub(crate) fn modal_osc_tick(app: &mut App, now: u32) {
-    if app.scenarios.dev.modal_osc && app.scenarios.settings_tried && now.wrapping_sub(app.scenarios.modal_osc_last) > 1500 {
+    if app.scenarios.dev.modal_osc
+        && app.scenarios.settings_tried
+        && direct_nav_route_ready(&app.route())
+        && now.wrapping_sub(app.scenarios.modal_osc_last) > 1500
+    {
         app.scenarios.modal_osc_last = now;
         if crate::app::bridge::settings_up(&app.pages) {
             crate::app::bridge::dismiss_surfaces(&mut app.pages);
@@ -2665,7 +2720,7 @@ fn push_bench_refresh_person(app: &mut App) {
 /// `/tmp/plxnative-pushbench` — see `bench`'s module doc. Called from `land_results` beside
 /// `nav_osc_tick`, the same phase boundary every route-changing dev arm runs at.
 pub(crate) fn push_bench_tick(app: &mut App, now: u32) {
-    if app.scenarios.push_bench.is_none() {
+    if app.scenarios.push_bench.is_none() || !direct_nav_route_ready(&app.route()) {
         return;
     }
     push_bench_refresh_person(app);
@@ -2744,7 +2799,7 @@ fn modal_bench_open(app: &mut App, target: bench::ModalTarget) {
 /// reverse leg): a Compact/Sheet/Alert surface is dismissed the same way regardless of which one
 /// is up.
 pub(crate) fn modal_bench_tick(app: &mut App, now: u32) {
-    if app.scenarios.modal_bench.is_none() {
+    if app.scenarios.modal_bench.is_none() || !direct_nav_route_ready(&app.route()) {
         return;
     }
     let step = {
@@ -2845,7 +2900,7 @@ fn deep_bench_close(app: &mut App) {
 /// `/tmp/plxnative-deepbench` — see `bench`'s module doc. Called from `land_results` beside
 /// `push_bench_tick`, the same phase boundary: this bench changes the page stack every step too.
 pub(crate) fn deep_bench_tick(app: &mut App, now: u32) {
-    if app.scenarios.deep_bench.is_none() {
+    if app.scenarios.deep_bench.is_none() || !direct_nav_route_ready(&app.route()) {
         return;
     }
     deep_bench_refresh_person(app);
@@ -2901,6 +2956,9 @@ pub(crate) fn deep_bench_tick(app: &mut App, now: u32) {
 /// and back. Called from `land_results` beside the other bench ticks. Each half of the round-trip
 /// clock is one flip, measured to its settle point.
 pub(crate) fn hero_bench_tick(app: &mut App, now: u32) {
+    if !direct_nav_route_ready(&app.route()) {
+        return;
+    }
     let Some(period) = app.scenarios.hero_bench.as_ref().map(|b| b.period_ms) else { return };
     let step = {
         let b = app.scenarios.hero_bench.as_mut().unwrap();
@@ -2963,6 +3021,9 @@ fn press_host(app: &mut App) -> Option<(bench::PressHost, bool)> {
 /// Reported as `bench: kind=hold ... target=<host>` (`<host>-nomenu` when a hold did not open the
 /// menu, `<host>-nocard` when no card could be pressed; `grade_bench` fails both).
 pub(crate) fn hold_bench_tick(app: &mut App, now: u32) {
+    if !direct_nav_route_ready(&app.route()) {
+        return;
+    }
     let Some(period) = app.scenarios.hold_bench.as_ref().map(|b| b.period_ms) else { return };
     let host = press_host(app);
     let menu_up = crate::app::bridge::item_menu_up(&app.pages);
@@ -3129,14 +3190,13 @@ pub(crate) fn rec_trigger() -> Result<Option<String>, &'static str> {
     mode_trigger("rec").map_err(|_| "invalid recorder trigger")
 }
 
-/// A MODE trigger read by its path, because the recorder's reader is strict about the file (no symlink, bounded): the
-/// file first, exactly as before, and, when there is no file, the platform's preset (`devtrig::read` answers the preset
-/// when the file it would read is absent, which is the only case `mode_value` answers `None` for).
+/// Decode the authorized file on the same descriptor, preserving the recorder's size bound.
 #[cfg(feature = "devtriggers")]
 pub(crate) fn mode_trigger(name: &str) -> Result<Option<String>, plx_ui::rec::RecError> {
-    match plx_ui::rec::mode_value(&plx_base::devtrig::path(name))? {
-        Some(value) => Ok(Some(value)),
-        None => Ok(plx_base::devtrig::read(name)),
+    match plx_base::devtrig::open(name) {
+        Ok(Some(file)) => plx_ui::rec::mode_from_file(file).map(Some),
+        Ok(None) => Ok(plx_base::devtrig::preset_value(name).map(str::to_owned)),
+        Err(_) => Err(plx_ui::rec::RecError::Io("cannot open recorder trigger".into())),
     }
 }
 #[cfg(not(feature = "devtriggers"))]
@@ -3159,16 +3219,12 @@ pub(crate) fn recplay_trigger() -> Result<Option<String>, &'static str> {
 /// release build); `Some(Err)` when it is present but unreadable. See [`rec_trigger`].
 #[cfg(feature = "devtriggers")]
 pub(crate) fn app_init_value() -> Option<Result<serde_json::Value, &'static str>> {
-    plx_base::devtrig::flag("app-init").then(|| {
-        let file = plx_base::devtrig::path("app-init");
-        // The file first, as before; with none, the platform's preset text through the same bound and decode.
-        let initial = if std::fs::symlink_metadata(&file).is_ok() {
-            plx_ui::rec::initial_value(&file)
-        } else {
-            plx_ui::rec::initial_from_bytes(plx_base::devtrig::read("app-init").unwrap_or_default().as_bytes())
-        };
-        initial.map_err(|_| "invalid explicit initial input")
-    })
+    let initial = match plx_base::devtrig::open("app-init") {
+        Ok(Some(file)) => plx_ui::rec::initial_from_file(file),
+        Ok(None) => plx_ui::rec::initial_from_bytes(plx_base::devtrig::preset_value("app-init")?.as_bytes()),
+        Err(_) => return Some(Err("cannot open explicit initial input")),
+    };
+    Some(initial.map_err(|_| "invalid explicit initial input"))
 }
 #[cfg(not(feature = "devtriggers"))]
 pub(crate) fn app_init_value() -> Option<Result<serde_json::Value, &'static str>> {
@@ -3189,5 +3245,43 @@ pub(crate) fn arm_hud_text_metrics() {
     match crate::hud_tools::dump_metrics(&path) {
         Ok(count) => plx_base::eventlog::log(&format!("hud-text-metrics: wrote {count} samples")),
         Err(reason) => plx_base::eventlog::log(&format!("hud-text-metrics: FAILED {reason}")),
+    }
+}
+
+#[cfg(test)]
+mod boot_trigger_guard_tests {
+    use super::{direct_nav_route_ready, AppArg};
+
+    #[test]
+    fn direct_nav_route_ready_refuses_login_profiles_and_player() {
+        assert!(!direct_nav_route_ready(&AppArg::Profiles));
+        assert!(!direct_nav_route_ready(&AppArg::Login));
+        assert!(!direct_nav_route_ready(&AppArg::Player));
+        assert!(direct_nav_route_ready(&AppArg::Home));
+    }
+
+    #[cfg(feature = "devtriggers")]
+    #[test]
+    fn app_init_value_fails_closed_on_untrusted_trigger_and_none_when_absent() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        plx_base::devtrig::with_private_triggers(|| {
+            assert!(super::app_init_value().is_none(), "absent trigger returns None");
+
+            let path = plx_base::devtrig::path("app-init");
+            let target = plx_base::devtrig::path("app-init-target");
+            std::fs::write(&target, br#"{"ok":true}"#).unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+            symlink(&target, &path).unwrap();
+            assert!(matches!(super::app_init_value(), Some(Err(_))), "symlinked app-init must fail closed");
+
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, br#"{"ok":true}"#).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+            assert!(matches!(super::app_init_value(), Some(Err(_))), "world-writable app-init must fail closed");
+
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(super::app_init_value(), Some(Ok(serde_json::json!({"ok": true}))));
+        });
     }
 }

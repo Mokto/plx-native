@@ -1,8 +1,0 @@
-{
-  "settings.playback.receiver_audio": "Передача звука на ресивер",
-  "settings.playback.receiver_audio.copy": "Только для совместимых ресиверов. Ядро DTS передаётся через ARC или оптику. Для HBR нужны eARC и внешний модуль earc_route в webOS 6. Остановите воспроизведение перед сменой выхода.",
-  "settings.playback.receiver_audio.off": "Выкл.",
-  "settings.playback.receiver_audio.core": "Ядро DTS 5.1",
-  "settings.playback.receiver_audio.hbr": "HBR через eARC",
-  "settings.playback.receiver_audio.both": "Ядро DTS и HBR"
-}

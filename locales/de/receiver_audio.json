@@ -1,8 +1,0 @@
-{
-  "settings.playback.receiver_audio": "Audio-Passthrough zum Receiver",
-  "settings.playback.receiver_audio.copy": "Nur für kompatible Receiver. DTS-Kern über ARC oder optisch. HBR braucht eARC und das externe Modul earc_route unter webOS 6. Wiedergabe vor einem Wechsel der Tonausgabe stoppen.",
-  "settings.playback.receiver_audio.off": "Aus",
-  "settings.playback.receiver_audio.core": "DTS-5.1-Kern",
-  "settings.playback.receiver_audio.hbr": "HBR über eARC",
-  "settings.playback.receiver_audio.both": "DTS-Kern und HBR"
-}

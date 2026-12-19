@@ -155,6 +155,13 @@ pub struct Engine {
     /// The progressive hold's clock-debt detector and its hold count: stepped by the pump's begin
     /// decision, named by the resume line.
     pub progressive_hold: ProgressiveHoldWatch,
+    /// Segmented HLS / Live TV clock-debt detector (`DebtParams::SEGMENTED_HLS`), stepped on every
+    /// eligible native position callback when no ABR trial/candidate is active and content-time
+    /// reserve is depleted (`<= HLS_DEBT_RESERVE_GATE_MS`).
+    pub hls_debt: ProgressiveHoldWatch,
+    /// Whether `aq_video` currently holds a lazy `PRE_AUDIO_VIDEO_HEADROOM` grant opened during an
+    /// active `HlsPrimeKind::Rebuffer` hold; released via `aq_release_headroom` on `Play` or seek.
+    pub hls_video_headroom_granted: bool,
     pub max_fed_video_pts: i64, // high-water fed pts, VIDEO lane (g_max_fed_pts)
     pub max_fed_audio_pts: i64, // high-water fed pts, AUDIO lane (two-lane feed)
     /// Fed pts of the AU that opened this timeline's audio — the one the demuxer marked as its
@@ -175,7 +182,6 @@ pub struct Engine {
     /// may not wait on the bus): `pcm_sink_lead_ns` is not final until `settle_pcm_lead` has
     /// taken it from the Load's return, and no audio is fed before.
     pub pcm_lead_pending: bool,
-    pub receiver_carrier: Option<crate::receiver_carrier::SessionCarrier>,
     /// The feed-ahead throttle's reference position, run on between the pipeline's 5 Hz
     /// position reports (see [`FeedPace`]).
     pub feed_pace: FeedPace,

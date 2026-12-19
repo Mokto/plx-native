@@ -51,7 +51,7 @@ PACKAGE_ID = "plxntizen0"
 TFM = "tizen80"
 MANIFEST = "tizen-manifest.xml"
 MANIFEST_NS = "{http://tizen.org/ns/packages}"
-NIGHTLY_LABEL = "PlxNative Nightly"
+NIGHTLY_LABEL = "Plyn Nightly"
 
 SIGNING_VARS = ("PLX_TIZEN_AUTHOR_P12", "PLX_TIZEN_AUTHOR_PASS", "PLX_TIZEN_DIST_P12", "PLX_TIZEN_DIST_PASS")
 
@@ -75,6 +75,11 @@ PAYLOAD = (
     ("pkg/appfont-hebrew.ttf", "res/appfont-hebrew.ttf"),
     ("pkg/appfont-hebrew-bold.ttf", "res/appfont-hebrew-bold.ttf"),
     ("pkg/OFL.txt", "res/OFL.txt"),
+    ("pkg/subfont-arimo-bold.ttf", "res/subfont-arimo-bold.ttf"),
+    ("pkg/OFL-subtitle-fonts.txt", "res/OFL-subtitle-fonts.txt"),
+    ("pkg/subscene-day.jpg", "res/subscene-day.jpg"),
+    ("pkg/subscene-night.jpg", "res/subscene-night.jpg"),
+    ("pkg/subscene-dusk.jpg", "res/subscene-dusk.jpg"),
     ("pkg/dev/largeIcon.png", f"shared/res/{PACKAGE_ID}.png"),
     # The packet-player probe's clips (tools/make-esprobe-clips.py; rust-modules/platform-tizen/src/esprobe/): synthetic test patterns and
     # tones, read from `res/esprobe/` (docs/tizen.md, "The packet player").
@@ -281,7 +286,7 @@ def build_tpk(root: Path, so: Path, ass: Path, mock: str | None, log: str | None
     built = compile_tpk(host, env)
     out = root / "tizen/out"
     out.mkdir(parents=True, exist_ok=True)
-    tpk = out / f"PlxNative-{so.parent.name}.tpk"
+    tpk = out / f"Plyn-{so.parent.name}.tpk"
     verify_tpk(built, so, ass, mock, log)
     shutil.copyfile(built, tpk)
     return tpk
@@ -314,7 +319,7 @@ def check_nightly(label: str, mock: str | None, log: str | None, env: dict[str, 
 def throwaway_certificate(scratch: Path, name: str, password: str) -> tuple[Path, bytes]:
     key, cert, p12 = (scratch / f"{name}.{suffix}" for suffix in ("key", "pem", "p12"))
     subprocess.run(["openssl", "req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256",
-                    "-days", "1", "-subj", f"/CN=PlxNative Nightly {name}/",
+                    "-days", "1", "-subj", f"/CN=Plyn Nightly {name}/",
                     "-keyout", str(key), "-out", str(cert)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     # Tizen.NET.Sdk 1.1.9 cannot read the PBES2 envelopes OpenSSL 3 produces by default.
     # This export format is for throwaway keys consumed locally and removed as soon as signing ends.

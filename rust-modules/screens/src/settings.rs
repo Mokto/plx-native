@@ -507,8 +507,11 @@ fn mount_page(
         SettingsPage::Favourites => Box::new(super::onboard::OnboardScreen::settings(entry, cx.views.directory)),
         SettingsPage::LibraryFavourites => Box::new(super::onboard::OnboardScreen::library(entry, cx.views.directory)),
         SettingsPage::Picker(kind) => Box::new(super::preferences::PickerPage::new(entry, kind, &cx.views.inputs)),
+        SettingsPage::SubtitleStyle => Box::new(super::preferences::SubtitleStylePage::new(entry, &cx.views.inputs)),
         SettingsPage::PlayerHud => Box::new(super::hud_settings::HudPage::new(entry)),
         SettingsPage::Diagnostics => Box::new(diagnostics::DiagnosticsPage::new(entry)),
+        SettingsPage::WatchParty => Box::new(super::watch_party::PartyPage::new(entry, cx.views.inputs)),
+        SettingsPage::WatchPartyJoin => Box::new(super::watch_party::JoinPage::new(entry)),
         page @ (SettingsPage::HudGallery | SettingsPage::HudDetail(..) | SettingsPage::HudAbout(..) | SettingsPage::HudPreview(..)) =>
             Box::new(super::hud_settings::HudPage::at(entry, page)),
     }
@@ -1091,8 +1094,9 @@ enum RootId {
     AudioSubtitles,
     Language,
     AutoSignIn,
-    TrailerAutoplay,
+    DetailAutoplay,
     Resolution,
+    UpdateCheck,
     /// One server's switch. Its key is [`PLAINTEXT_KEY_BASE`] plus its position in the section
     /// ([`root_form`] assigns it); its identity is the machine, so a rebuild keeps the row.
     Plaintext(ServerMachineId),
@@ -1102,6 +1106,7 @@ enum RootId {
     Diagnostics,
     Legal,
     About,
+    Extension(u32),
 }
 
 /// The first key of the per-server switches: past every fixed [`RootId`] key.
@@ -1115,7 +1120,7 @@ impl FormId for RootId {
             RootId::Favourites => 3,
             RootId::Language => 4,
             RootId::AutoSignIn => 5,
-            RootId::TrailerAutoplay => 6,
+            RootId::DetailAutoplay => 6,
             RootId::Privacy => 7,
             RootId::Legal => 8,
             RootId::About => 9,
@@ -1123,6 +1128,8 @@ impl FormId for RootId {
             RootId::UnderPosters => 11,
             RootId::LibraryOrder => 13,
             RootId::Diagnostics => 12,
+            RootId::Extension(_) => 14,
+            RootId::UpdateCheck => 15,
             // the base; `root_form` adds the position (`item_keyed`)
             RootId::Plaintext(_) => PLAINTEXT_KEY_BASE,
         })
@@ -1136,14 +1143,16 @@ impl FormId for RootId {
             RootId::AudioSubtitles => "audio_subtitles",
             RootId::Language => "language",
             RootId::AutoSignIn => "auto_sign_in",
-            RootId::TrailerAutoplay => "trailer_autoplay",
+            RootId::DetailAutoplay => "detail_autoplay",
             RootId::Resolution => "resolution",
+            RootId::UpdateCheck => "update_check",
             // one row per server, so no one name fits them all: the position names each (`row.<i>`)
             RootId::Plaintext(_) => return None,
             RootId::Privacy => "privacy",
             RootId::Diagnostics => "diagnostics",
             RootId::Legal => "legal",
             RootId::About => "about",
+            RootId::Extension(_) => "extension",
         })
     }
 }
@@ -1155,9 +1164,11 @@ enum Action {
     /// A `Nav` row's slot: opening its page is [`RowKind::Nav`]'s job, so nothing dispatches this.
     Door,
     AutoSignIn,
-    TrailerAutoplay,
+    UpdateCheck,
     /// A server's "connect without encryption" switch.
     Plaintext(ServerMachineId),
+    /// Host-provided extension menu row.
+    Extension(u32),
 }
 
 /// The Settings root: a table of destinations, every row a door (no band; rule 9 in full).
@@ -1167,16 +1178,10 @@ pub struct RootPage {
     state: RootState,
     session_watch: Option<(u64, bool, u32)>,
     inputs: crate::registry::ScreenInputs,
+    update_check_offered: bool,
     session_snapshot: std::sync::Arc<plx_plex::plex::session::Session>,
     pending_auto: Option<(bool, std::sync::mpsc::Receiver<bool>)>,
-    /// The hero trailer switch picked here and not yet answered: the value the row shows meanwhile,
-    /// and the receipt of its `route::choose` (Confirm) write. A `false` (or dropped) receipt means
-    /// the pick was not saved, and the row goes back to the stored value.
-    pending_trailer: Option<(bool, std::sync::mpsc::Receiver<bool>)>,
     auto_receipt: Option<bool>,
-    trailer_receipt: Option<bool>,
-    trailer_seat: plx_plex::plex::session::Seat,
-    trailer_scope: u32,
     /// The servers the signed-in account answered plx_os::i18n::msg::settings_plaintext_question() for, then the
     /// ones discovery offers it for and nobody has answered, by row — the `(machine_id, allowed)`
     /// each switch shows.
@@ -1184,6 +1189,8 @@ pub struct RootPage {
     /// A switch flipped here and not yet reflected by the answers it reads (`grant::choices`):
     /// shown optimistically until they agree.
     pending_plaintext: Option<(String, bool)>,
+    /// An update-check toggle flipped here and not yet reflected by `inputs.update.enabled`.
+    pending_update_check: Option<bool>,
     /// The shared question (`screens::plaintext_question`), asked when a switch is turned ON.
     alert: PlaintextAlert,
     /// `plex::grant::revision` as last read — an offer or an answer landing rebuilds the rows.
@@ -1201,7 +1208,7 @@ struct RootState {
     /// The selected row's focus key — an identity, not a position.
     sel: RowKey,
     auto_sign_in: bool,
-    trailer_autoplay: bool,
+    detail_autoplay: plx_plex::plex::session::DetailAutoplay,
     language: plx_os::i18n::Preference,
     /// What shows under a poster, as the Under posters row summarises it. Written to the canon only
     /// when it is not the default, so every default root's digest is unchanged.
@@ -1210,15 +1217,21 @@ struct RootState {
     /// one, so every other root's digest is unchanged.
     plaintext: Vec<bool>,
     trace: plx_os::playback_trace::Status,
+    update_check: bool,
 }
 
 impl LogicalState for RootState {
     fn write(&self, w: &mut Canon) {
-        w.u32(self.sel.0).bool(self.auto_sign_in).bool(self.trailer_autoplay).str(self.language.tag());
+        w.u32(self.sel.0)
+            .bool(self.auto_sign_in)
+            .bool(self.detail_autoplay == plx_plex::plex::session::DetailAutoplay::Trailers)
+            .str(self.language.tag());
         if self.under_posters != plx_plex::plex::session::UnderPosters::DEFAULT {
             w.u32(u32::from(self.under_posters.pack()));
         }
         if self.trace != plx_os::playback_trace::Status::Off { w.u8(0xd1).u8(self.trace as u8); }
+        if self.detail_autoplay == plx_plex::plex::session::DetailAutoplay::ThemeMusic { w.u8(0xd2); }
+        if !self.update_check { w.u8(0xd3); }
         if !self.plaintext.is_empty() {
             w.u32(self.plaintext.len() as u32);
             for &on in &self.plaintext {
@@ -1228,10 +1241,13 @@ impl LogicalState for RootState {
     }
     fn probe(&self, out: &mut String) {
         out.push_str(&format!(
-            "root sel={} auto_sign_in={} trailer_autoplay={} language={}",
-            self.sel.0, self.auto_sign_in, self.trailer_autoplay, self.language.tag()
+            "root sel={} auto_sign_in={} detail_autoplay={:?} language={}",
+            self.sel.0, self.auto_sign_in, self.detail_autoplay, self.language.tag()
         ));
         out.push_str(&format!(" trace={:?}", self.trace));
+        if !self.update_check {
+            out.push_str(" update_check=false");
+        }
         if !self.plaintext.is_empty() {
             out.push_str(&format!(" plaintext={:?}", self.plaintext));
         }
@@ -1264,12 +1280,15 @@ struct RootInputs {
     multi_user: bool,
     library_count: i64,
     auto_sign_in: bool,
-    trailer_autoplay: bool,
+    detail_autoplay: plx_plex::plex::session::DetailAutoplay,
     resolution: UiResolution,
     /// Whether this set is offered the Interface resolution row at all: webOS 1-3 only
     /// (`plx_os::tv::device::ui_resolution_offered`). A plain flag, like the others, so the
     /// builder stays pure and a test can state either answer.
     resolution_offered: bool,
+    /// Whether this install offers automatic update checks (direct installs only).
+    update_check_offered: bool,
+    update_check: bool,
     language: plx_os::i18n::Preference,
     /// What shows under a poster (the stored setting, read at the build), which the Under posters
     /// row summarises the way Language shows its name.
@@ -1303,7 +1322,12 @@ fn trace_label(status: plx_os::playback_trace::Status) -> &'static str {
 /// focus. A row with no sentence of its own (a server's switch, which states its own status in the
 /// table) shows the page's. Pure: a function of the focused row's identity alone, so a test states
 /// every answer and the screen only fades between them.
+#[cfg(test)]
 fn sentence_for(id: Option<&RootId>) -> Cow<'static, str> {
+    sentence_for_row(id, None)
+}
+
+fn sentence_for_row(id: Option<&RootId>, ext: Option<&crate::registry::ExtensionMenuRow>) -> Cow<'static, str> {
     use plx_os::i18n::msg;
     match id {
         Some(RootId::Favourites) => Cow::Owned(format!("{} {}", msg::settings_libraries_detail(), msg::settings_libraries_more())),
@@ -1313,17 +1337,27 @@ fn sentence_for(id: Option<&RootId>) -> Cow<'static, str> {
         Some(RootId::AudioSubtitles) => Cow::Borrowed(msg::settings_audio_detail()),
         Some(RootId::Language) => Cow::Borrowed(msg::settings_language_detail()),
         Some(RootId::AutoSignIn) => Cow::Borrowed(msg::settings_auto_sign_in_detail()),
-        Some(RootId::TrailerAutoplay) => Cow::Borrowed(msg::settings_trailers_detail()),
+        Some(RootId::DetailAutoplay) => Cow::Borrowed(msg::settings_detail_autoplay_detail()),
         Some(RootId::Resolution) => Cow::Borrowed(msg::settings_resolution_detail()),
+        Some(RootId::UpdateCheck) => Cow::Borrowed(msg::settings_update_check_detail()),
         Some(RootId::Privacy) => Cow::Borrowed(msg::settings_privacy_detail()),
         Some(RootId::Diagnostics) => Cow::Borrowed(msg::settings_diagnostics_detail()),
         Some(RootId::Legal) => Cow::Borrowed(msg::settings_legal_detail()),
         Some(RootId::About) => Cow::Borrowed(msg::settings_about_detail()),
+        Some(RootId::Extension(_)) => ext
+            .filter(|r| !r.detail.is_empty())
+            .map(|r| Cow::Owned(r.detail.clone()))
+            .unwrap_or_else(|| Cow::Borrowed(msg::settings_root_copy())),
         Some(RootId::Plaintext(_)) | None => Cow::Borrowed(msg::settings_root_copy()),
     }
 }
 
+#[cfg(test)]
 fn root_form(inputs: &RootInputs) -> Form<RootId, Action, SettingsPage> {
+    root_form_with_extension(inputs, None)
+}
+
+fn root_form_with_extension(inputs: &RootInputs, extension_row: Option<&crate::registry::ExtensionMenuRow>) -> Form<RootId, Action, SettingsPage> {
     let signed_in = inputs.signed_in;
     // Order (Settings v2): Libraries (Favorite libraries, Library order, Under posters), Playback (Video &
     // playback, Audio & subtitles), System (Language, Automatically Sign In, Play trailers
@@ -1391,10 +1425,12 @@ fn root_form(inputs: &RootInputs) -> Form<RootId, Action, SettingsPage> {
         )
         .item_if(
             signed_in,
-            RootId::TrailerAutoplay,
-            RowKind::Toggle,
-            Action::TrailerAutoplay,
-            Row::new(plx_os::i18n::msg::settings_trailers_title()).toggle(inputs.trailer_autoplay),
+            RootId::DetailAutoplay,
+            RowKind::Nav(SettingsPage::Picker(PickerKind::DetailAutoplay)),
+            Action::Door,
+            Row::new(plx_os::i18n::msg::settings_detail_autoplay_title())
+                .value(super::preferences::detail_autoplay_label(inputs.detail_autoplay))
+                .chevron(true),
         )
         // Signed in AND on webOS 1-3 only (`resolution_offered`), like the switches above for the
         // first: the signed-out root is the sign-in path's own short list. On webOS 4+ the root is
@@ -1409,6 +1445,13 @@ fn root_form(inputs: &RootInputs) -> Form<RootId, Action, SettingsPage> {
             Row::new(plx_os::i18n::msg::settings_resolution_title())
                 .value(super::preferences::resolution_label(inputs.resolution))
                 .chevron(true),
+        )
+        .item_if(
+            inputs.update_check_offered,
+            RootId::UpdateCheck,
+            RowKind::Toggle,
+            Action::UpdateCheck,
+            Row::new(plx_os::i18n::msg::settings_update_check_title()).toggle(inputs.update_check),
         );
     let has_plaintext = signed_in && !inputs.plaintext.is_empty();
     let mut plaintext = FormSection::new(plx_os::i18n::msg::settings_plaintext_section()).visible(has_plaintext);
@@ -1429,7 +1472,7 @@ fn root_form(inputs: &RootInputs) -> Form<RootId, Action, SettingsPage> {
             );
         }
     }
-    let support = FormSection::new(plx_os::i18n::msg::settings_support_section())
+    let mut support = FormSection::new(plx_os::i18n::msg::settings_support_section())
         .item(
             RootId::Privacy,
             RowKind::Nav(SettingsPage::Privacy),
@@ -1449,13 +1492,25 @@ fn root_form(inputs: &RootInputs) -> Form<RootId, Action, SettingsPage> {
             RowKind::Nav(SettingsPage::Legal),
             Action::Door,
             Row::new(plx_os::i18n::msg::settings_legal_title()).chevron(true),
-        )
-        .item(
-            RootId::About,
-            RowKind::Nav(SettingsPage::About),
-            Action::Door,
-            Row::new(plx_os::i18n::msg::settings_about_title()).chevron(true),
         );
+    if let Some(ext) = extension_row {
+        let mut row = Row::new(&ext.label).chevron(true);
+        if !ext.detail.is_empty() {
+            row = row.value(&ext.detail);
+        }
+        support = support.item(
+            RootId::Extension(ext.screen_kind),
+            RowKind::Button,
+            Action::Extension(ext.screen_kind),
+            row,
+        );
+    }
+    support = support.item(
+        RootId::About,
+        RowKind::Nav(SettingsPage::About),
+        Action::Door,
+        Row::new(plx_os::i18n::msg::settings_about_title()).chevron(true),
+    );
     Form::new()
         .section(libraries)
         .section(playback)
@@ -1471,14 +1526,15 @@ impl RootPage {
             form: FormTable::page(super::registry::BAND),
             session_watch: Default::default(),
             inputs: inputs.clone(),
+            update_check_offered: inputs.update_check_offered,
             session_snapshot: Default::default(),
-            pending_auto: None, pending_trailer: None,
-            auto_receipt: None, trailer_receipt: None,
-            trailer_seat: inputs.profile.seat(), trailer_scope: inputs.profile.generation,
+            pending_auto: None,
+            auto_receipt: None,
             under_ask: Default::default(),
             order_preview: library_order::Preview::new(),
             plaintext_rows: Vec::new(),
             pending_plaintext: None,
+            pending_update_check: None,
             alert: PlaintextAlert::new(ALERT_GROUP, super::registry::ALERT, super::registry::ALERT + 1),
             grant_seen: inputs.grant_generation,
             // placeholder: the page opens on the sentence of the row it seats, set below
@@ -1486,18 +1542,19 @@ impl RootPage {
             state: RootState {
                 sel: RowKey(0),
                 auto_sign_in: false,
-                trailer_autoplay: true,
+                detail_autoplay: plx_plex::plex::session::DetailAutoplay::Trailers,
                 language: plx_os::i18n::Preference::System,
                 under_posters: plx_plex::plex::session::UnderPosters::DEFAULT,
                 plaintext: Vec::new(),
                 trace: plx_os::playback_trace::Status::Off,
+                update_check: inputs.update.enabled,
             },
         };
         s.rebuild(directory);
         // A page opens on its first seated row's sentence at once, with nothing fading: the
         // `follow` the first rebuild asked for would otherwise cross-fade the page's sentence
         // into row 0's on every open.
-        s.follow = plx_ui::follow_copy::FollowCopy::new(&sentence_for(s.form.selected_id()));
+        s.follow = plx_ui::follow_copy::FollowCopy::new(&sentence_for_row(s.form.selected_id(), s.inputs.extension_menu_row.as_ref()));
         s
     }
 
@@ -1510,32 +1567,37 @@ impl RootPage {
         let sess = &self.session_snapshot;
         let signed_in = sess.account(self.inputs.profile.user.as_ref()).signed_in;
         let auto_sign_in = self.pending_auto.as_ref().map_or_else(|| sess.auto_sign_in(), |(value, _)| *value);
-        // The SEATED profile's own switch, else the TV's older key, else on (`stored_effective`).
-        let trailer_autoplay = self.pending_trailer.as_ref().filter(|_| self.trailer_scope == self.inputs.profile.generation).map_or_else(|| {
-            plx_plex::plex::session::stored_effective::<plx_plex::plex::session::TrailerAutoplayPref>(
-                sess, &self.inputs.profile.seat())
-        }, |(value, _)| *value);
+        // The SEATED profile's own setting, else the TV's older key, else Trailers (`DetailAutoplayPref`).
+        let detail_autoplay = self.inputs.preference::<plx_plex::plex::session::DetailAutoplayPref>();
         let resolution = sess.ui_resolution();
         let resolution_offered = self.inputs.resolution_offered;
+        let update_check_offered = self.inputs.update_check_offered;
+        if self.pending_update_check == Some(self.inputs.update.enabled) {
+            self.pending_update_check = None;
+        }
+        let update_check = self.pending_update_check.unwrap_or(self.inputs.update.enabled);
         let multi_user = sess.home_users.len() > 1;
         self.state.auto_sign_in = auto_sign_in;
-        self.state.trailer_autoplay = trailer_autoplay;
+        self.state.detail_autoplay = detail_autoplay;
         self.state.language = self.inputs.install_language;
         self.state.under_posters = self.inputs.preference::<plx_plex::plex::session::UnderPostersPref>();
+        self.update_check_offered = update_check_offered;
+        self.state.update_check = update_check;
         let plaintext = if signed_in { self.plaintext_inputs() } else { Vec::new() };
-        let form = root_form(&RootInputs {
+        let form = root_form_with_extension(&RootInputs {
             trace: self.state.trace,
             signed_in, multi_user, library_count: directory.pinned_count() as i64,
-            auto_sign_in, trailer_autoplay, resolution, resolution_offered, language: self.state.language,
+            auto_sign_in, detail_autoplay, resolution, resolution_offered,
+            update_check_offered, update_check, language: self.state.language,
             under_posters: self.state.under_posters, library_order: library_order::root_value(directory), plaintext,
-        });
+        }, self.inputs.extension_menu_row.as_ref());
         let keep = self.form.selected_id().cloned();
         self.form.set(form, keep.as_ref());
         self.form.table.list_focused = true;
         if let Some(key) = self.form.key_at(self.form.table.sel.max(0) as usize) {
             self.state.sel = key;
         }
-        self.follow.follow(&sentence_for(self.form.selected_id()));
+        self.follow.follow(&sentence_for_row(self.form.selected_id(), self.inputs.extension_menu_row.as_ref()));
     }
 
     /// **Unencrypted connections**: one input per server the signed-in account answered
@@ -1624,17 +1686,10 @@ impl RootPage {
                 self.pending_auto = Some((on, receipt));
                 self.rebuild(directory);
             }
-            Action::TrailerAutoplay => {
-                // The seated profile's own pick, through the one write door (Confirm: nothing is
-                // claimed until the write is durable). The app executes it.
-                let on = !self.state.trailer_autoplay;
-                let (reply, receipt) = std::sync::mpsc::channel();
-                fx.push(Fx::App(AppFx::Preferences(super::registry::PreferenceCmd::Choose(
-                    plx_media::route::Choice::TrailerAutoplay(on), reply))));
-                self.trailer_receipt = None;
-                self.trailer_seat = self.inputs.profile.seat();
-                self.trailer_scope = self.inputs.profile.generation;
-                self.pending_trailer = Some((on, receipt));
+            Action::UpdateCheck => {
+                let on = !self.state.update_check;
+                fx.push(Fx::App(AppFx::Loop(super::registry::LoopReq::SetUpdateCheck(on))));
+                self.pending_update_check = Some(on);
                 self.rebuild(directory);
             }
             Action::Plaintext(ServerMachineId(machine)) => {
@@ -1656,6 +1711,9 @@ impl RootPage {
                 })));
                 self.pending_plaintext = Some((machine, false));
                 self.rebuild(directory);
+            }
+            Action::Extension(kind) => {
+                fx.push(Fx::App(AppFx::Loop(super::registry::LoopReq::OpenExtension(kind))));
             }
         }
     }
@@ -1688,6 +1746,7 @@ impl Machine<InnerHost> for RootPage {
         cx: &Cx<'_, InnerHost>,
         fx: &mut Effects<'_, InnerHost>,
     ) -> Handled {
+        let ext_changed = self.inputs.extension_menu_row != cx.views.inputs.extension_menu_row;
         self.inputs = cx.views.inputs.clone();
         match self.alert.step(ev, cx) {
             AlertStep::Pass => {}
@@ -1728,13 +1787,20 @@ impl Machine<InnerHost> for RootPage {
                 }
                 if self.form.selected_id() == Some(&RootId::LibraryOrder) {
                     let rows = library_order::rows_of(cx.views.directory);
-                    self.order_preview.sync(rows, rows.first(), cx.views.directory, cx.measure);
+                    self.order_preview.sync(rows, rows.iter().find(|r| r.kind.library().is_some()), cx.views.directory, cx.measure);
                     self.order_preview.step(t.dt());
+                }
+                if self.pending_update_check == Some(self.inputs.update.enabled) {
+                    self.pending_update_check = None;
                 }
                 let key = self.inputs.session_key();
                 let mut landed = self.session_watch != Some(key)
+                    || ext_changed
+                    || (self.pending_update_check.is_none() && self.state.update_check != self.inputs.update.enabled)
+                    || self.update_check_offered != self.inputs.update_check_offered
                     || self.state.language != self.inputs.install_language
-                    || self.state.under_posters != self.inputs.preference::<plx_plex::plex::session::UnderPostersPref>();
+                    || self.state.under_posters != self.inputs.preference::<plx_plex::plex::session::UnderPostersPref>()
+                    || self.state.detail_autoplay != self.inputs.preference::<plx_plex::plex::session::DetailAutoplayPref>();
                 self.session_watch = Some(key);
                 if let Some((value, ticket)) = &self.pending_auto {
                     if self.auto_receipt.is_none() {
@@ -1750,27 +1816,6 @@ impl Machine<InnerHost> for RootPage {
                         !saved || self.inputs.session.auto_sign_in() == *value) {
                         self.pending_auto = None;
                         self.auto_receipt = None;
-                        landed = true;
-                    }
-                }
-                if self.pending_trailer.is_some() && self.trailer_scope != self.inputs.profile.generation {
-                    self.pending_trailer = None;
-                    self.trailer_receipt = None;
-                    landed = true;
-                }
-                if let Some((value, ticket)) = &self.pending_trailer {
-                    if self.trailer_receipt.is_none() {
-                        self.trailer_receipt = match ticket.try_recv() {
-                            Ok(saved) => Some(saved),
-                            Err(std::sync::mpsc::TryRecvError::Empty) => None,
-                            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(false),
-                        };
-                    }
-                    let stored = plx_plex::plex::session::stored_effective::<
-                        plx_plex::plex::session::TrailerAutoplayPref>(&self.inputs.session, &self.trailer_seat);
-                    if self.inputs.settled && self.trailer_receipt.is_some_and(|saved| !saved || stored == *value) {
-                        self.pending_trailer = None;
-                        self.trailer_receipt = None;
                         landed = true;
                     }
                 }
@@ -1799,7 +1844,7 @@ impl Machine<InnerHost> for RootPage {
                 if let Some(key) = self.form.key_at(self.form.table.sel.max(0) as usize) {
                     self.state.sel = key;
                 }
-                self.follow.follow(&sentence_for(self.form.selected_id()));
+                self.follow.follow(&sentence_for_row(self.form.selected_id(), self.inputs.extension_menu_row.as_ref()));
                 Handled::Yes
             }
             ScreenEvent::Activate(e) => {

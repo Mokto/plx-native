@@ -25,6 +25,9 @@ pub struct SearchResult {
 /// list (`Directory`), an items/detail list (`Metadata`), or a hub list (`Hub`).
 #[derive(Deserialize, Default)]
 pub struct MediaContainer {
+    /// GET /: whether this server permits its owner to delete media. Missing stays unknown.
+    #[serde(rename = "allowMediaDeletion", default, deserialize_with = "de_opt_i64")]
+    pub allow_media_deletion: Option<i64>,
     /// The item's own SETTINGS, on `/library/metadata/{id}/tree` (`docs/plex-openapi.json`'s
     /// `show` example): `episodeSort`, `audioLanguage`, `subtitleLanguage`, … — see [`Setting`].
     #[serde(rename = "Setting", default)]
@@ -69,6 +72,8 @@ pub struct MediaContainer {
         deserialize_with = "de_i64"
     )]
     pub play_queue_selected_item_id: i64,
+    #[serde(rename = "playQueueVersion", default, deserialize_with = "de_i64")]
+    pub play_queue_version: i64,
     /// How many items the whole queue holds (the returned `Metadata[]` may be a window of it) —
     /// the resolve logs how many remain, derived from this and the offset below.
     #[serde(rename = "playQueueTotalCount", default, deserialize_with = "de_i64")]
@@ -370,6 +375,12 @@ pub struct MetadataImage {
     url: String,
 }
 
+#[derive(Deserialize, Default)]
+pub struct ExternalGuid {
+    #[serde(default, deserialize_with = "de_str")]
+    pub id: String,
+}
+
 /// The movie/show/season/episode item. Missing fields default (Plex omits optionals).
 #[derive(Deserialize, Default)]
 pub struct Metadata {
@@ -409,6 +420,8 @@ pub struct Metadata {
     /// Plex's own client matches these two, which is the behaviour "Also available" reproduces.
     #[serde(default, deserialize_with = "de_str")]
     pub guid: String,
+    #[serde(rename = "Guid", default, deserialize_with = "de_vec")]
+    pub guids: Vec<ExternalGuid>,
     #[serde(default)]
     pub title: String,
     /// PMS's edition label, kept separate from the title (e.g. Director's Cut).
@@ -500,6 +513,12 @@ pub struct Metadata {
     pub parent_thumb: String,
     #[serde(default)]
     pub art: String,
+    #[serde(default, deserialize_with = "de_str")]
+    pub theme: String,
+    #[serde(rename = "parentTheme", default, deserialize_with = "de_str")]
+    pub parent_theme: String,
+    #[serde(rename = "grandparentTheme", default, deserialize_with = "de_str")]
+    pub grandparent_theme: String,
     #[serde(rename = "Image", default)]
     pub images: Option<Vec<MetadataImage>>,
     #[serde(rename = "grandparentThumb", default)]
@@ -612,7 +631,30 @@ pub struct ListingFacts {
     pub season_count: Option<u32>,
 }
 
+/// Validate a server-relative theme music path (`/library/metadata/<digits>/theme/<alnum>`).
+/// Rejects path traversal, queries, fragments, control characters, and arbitrary URLs.
+pub fn is_valid_theme_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/library/metadata/") else { return false; };
+    let Some((id, ts)) = rest.split_once("/theme/") else { return false; };
+    !id.is_empty()
+        && id.len() <= 20
+        && id.bytes().all(|b| b.is_ascii_digit())
+        && !ts.is_empty()
+        && ts.len() <= 24
+        && ts.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
 impl Metadata {
+    /// Theme music path matching Plex Web (`grandparentTheme || parentTheme || theme`),
+    /// validated as `/library/metadata/<id>/theme/<ts>`, or empty when absent/invalid.
+    pub fn effective_theme(&self) -> &str {
+        [&self.grandparent_theme, &self.parent_theme, &self.theme]
+            .into_iter()
+            .find(|p| is_valid_theme_path(p))
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
     /// The versioned clearLogo URL for this title, or its show for a season or episode.
     /// An image list without a usable logo answers `Some("")`. A response without an image list
     /// answers `None` so callers can still try the legacy clearLogo endpoint.
@@ -1969,5 +2011,41 @@ mod tests {
                 "input {raw}"
             );
         }
+    }
+
+    #[test]
+    fn metadata_effective_theme_follows_grandparent_parent_self_and_validates_paths() {
+        let ep: super::Metadata = serde_json::from_str(
+            r#"{
+                "type":"episode",
+                "theme":"/library/metadata/99/theme/1",
+                "parentTheme":"/library/metadata/50/theme/2",
+                "grandparentTheme":"/library/metadata/10/theme/1700000000"
+            }"#,
+        ).unwrap();
+        assert_eq!(ep.effective_theme(), "/library/metadata/10/theme/1700000000");
+
+        let season: super::Metadata = serde_json::from_str(
+            r#"{
+                "type":"season",
+                "theme":"/library/metadata/99/theme/1",
+                "parentTheme":"/library/metadata/10/theme/1700000000"
+            }"#,
+        ).unwrap();
+        assert_eq!(season.effective_theme(), "/library/metadata/10/theme/1700000000");
+
+        let movie: super::Metadata = serde_json::from_str(
+            r#"{"type":"movie","theme":"/library/metadata/77/theme/1700000123"}"#,
+        ).unwrap();
+        assert_eq!(movie.effective_theme(), "/library/metadata/77/theme/1700000123");
+
+        let bad: super::Metadata = serde_json::from_str(
+            r#"{
+                "grandparentTheme":"/library/metadata/10/theme/../../identity",
+                "parentTheme":"/library/metadata/10/theme/123?X-Plex-Token=leak",
+                "theme":"/library/metadata/abc/theme/123"
+            }"#,
+        ).unwrap();
+        assert_eq!(bad.effective_theme(), "");
     }
 }

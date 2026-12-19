@@ -1,8 +1,0 @@
-{
-  "settings.playback.receiver_audio": "Audio doorgeven aan receiver",
-  "settings.playback.receiver_audio.copy": "Alleen voor geschikte receivers. De DTS-kern gebruikt ARC of optisch. HBR vereist eARC en de externe earc_route-module op webOS 6. Stop het afspelen voordat je de uitvoer wijzigt.",
-  "settings.playback.receiver_audio.off": "Uit",
-  "settings.playback.receiver_audio.core": "DTS 5.1-kern",
-  "settings.playback.receiver_audio.hbr": "HBR via eARC",
-  "settings.playback.receiver_audio.both": "DTS-kern en HBR"
-}

@@ -171,8 +171,8 @@ Text, formatting, languages
 - F26. `ui/src/CLAUDE.md`, Localization: "App-owned text (`i18n::msg`, `plex::languages` names,
   `Quality::label`) never elides in any shipped language ... server- and user-owned text ... may", and
   "Adaptive text size or kerning is not used to make text fit"; the player HUD, `up_next` and chapters are
-  listed under "Known unchecked surfaces". `i18n::SHIPPED` is generated from `locales/languages.json`, fourteen
-  tags: en es be ca fr it pt de hu ru pl nl hr sq (`python3 -I -c` over the file).
+  listed under "Known unchecked surfaces". `i18n::SHIPPED` is generated from `locales/languages.json`, fifteen
+  tags: en es be ca fr it pt de hu ru pl nl hr sq zh (`python3 -I -c` over the file).
 - F27. Formatting: `fmt::clock` prints `m:ss` (`h:mm:ss` past an hour) with no leading zero
   (`ui/src/fmt.rs:159-167`), so a chapter at 0 prints "0:00"; `fmt::duration` uses `core.duration_minutes`
   = "{minutes}m" in English (`locales/en/core.json:19-25`), so 56 minutes prints "56m"; the HUD's
@@ -372,7 +372,8 @@ Other subsystems the plan touches
   names, the synopsis) may set `w` and `max_lines`. The kicker mixes the two ("S2, E3 · " is the app's,
   the episode title the server's): only the server tail elides, and lint checks that the app prefix fits,
   as `Section::accessory_app_prefix` does for tables. The facts run drops whole chips tail first (classic's
-  `ChipRow`, F23), so it never elides either.
+  `ChipRow`, F23), so it never elides either. In a Watch Party room the kicker carries the room's line for a
+  while instead (`docs/owp-session.md`, "The interface").
 - D11. **The chapter strip is a `cards::Shelf`.** Rule 4 names the Shelf for strips of tiles (F25), and
   what the strip needs (pop, scroll to keep focus visible, cull, stops, placement) is exactly the Shelf's
   contract. Its private scroll and pop (F24) go. Consequences, all visible in classic's chapters state and
@@ -864,7 +865,7 @@ Refresh, an install) tries them again, with no second line. The selection is kep
 restores it, at the next launch.
 
 The gap: an app release can lengthen a translation or add a language, so a package that passed can fail later.
-- (a) Re-lint on every app release: YES. A job in `plxnative-huds`, triggered by a `repository_dispatch` from this
+- (a) Re-lint on every app release: YES. A job in `plyn-huds`, triggered by a `repository_dispatch` from this
   repo's release workflow and also weekly as a backstop (a missed dispatch must not leave the index stale), re-lints
   the latest version of every entry with the new release's simulator in all shipped languages. Per entry it records the
   result in the index as `unfit: [{"from": "<app release>", "langs": [...]}]`; when every language fails, or a
@@ -915,7 +916,8 @@ profile retains the original measurement provenance. The TV's compile remains th
   may overlap the Up Next still and caption above them, as the fixed 780 allows today. Neither name matches the
   `MAX_*` pattern of `ci/list-caps.ini`.
 - Bound: `controls_top_y >= MIN_CONTROLS_TOP_Y`, the highest top for which a caption block of
-  `CAPTION_ANCHOR_LINES` lines at the largest `SubtitleSize` and the highest `SubtitlePosition` still fits
+  `CAPTION_ANCHOR_LINES` lines at the largest named `SubtitleSize` (Huge, 180 %; a larger size set on the Subtitle
+  style page, up to 200 %, is held on the screen by the layout's fit, not inside `SAFE`) and the highest `SubtitlePosition` still fits
   between `SAFE`'s top and the lifted baseline, computed by a plain fn over `player_hud::caption_layout`
   (`:246`, made `pub(crate)`), `size_scale` and `position_lift`, pinned by a unit test; not a lazy static
   (a new global, F31). Rough arithmetic from F28 (UNVERIFIED until the fn computes it): a three-line Huge
@@ -934,7 +936,8 @@ profile retains the original measurement provenance. The TV's compile remains th
 ### Captions clear of an open section (PR17)
 
 While any player section is open, a caption's bottom limit is `min(P, S - 12)`. P is the HUD-up limit the code
-gives the viewer's Position (`band.ceil_y - position_lift`: Low 780, Middle 620, High 460 on classic; an image
+gives the viewer's Position (`band.ceil_y - position_lift`, never below the ceiling, so a gap below Low stands on Low's:
+Low 780, Middle 620, High 460 on classic; an image
 caption has no Position, so its P is the ceiling, Low's) and S is the resting top of everything the HUD has open,
 which the compile reports as the open block's height (`HudGeometry::open_height`, `S = 1080 - height`: the top
 of the highest band of the state, the same rule the scrim's `block_top` uses). The two never add: a Position that
@@ -951,7 +954,8 @@ its own compile, and its band is its own too (ceiling 757.2, so P is 757.2 / 597
 gives 530.8 / 530.8 / 437.2, Info S 572.2 gives 560.2 / 560.2 / 437.2, both S 377.8 give 365.8 at every Position.
 (The designer's estimates, 640 / 600 / 480, were for a band at 780 and a block without the lifted title.)
 
-- **The rise.** `HudBand` carries `rise: [f32; 3]`, `P - limit` per Position (Low, Middle, High), so every reader
+- **The rise.** `HudBand` carries `rise: [f32; SubtitlePosition::RUNGS]`, `P - limit` per rung of the Position ladder
+  (10 to 420 px in 10 px steps; a rung below Low takes Low's limit), so every reader
   takes the limit as `P - rise` and a band whose rise is zero leaves its arithmetic exactly as it was
   (`caption_geometry_for`, `hud_lift`, `today_baseline`, the libass `lift_dys`). `rise_to_clear(S)` is
   `max(0, P - (S - 12))` per Position. A Position that already clears the block takes no rise: Position gives way
@@ -1016,13 +1020,15 @@ opener, through ONE shared placer.
 - The gap. `theme::layout::PLAYER_MENU_GAP = 28.0`, named (it is 792 - 764 today, F20, and `PANEL_GAP` is
   24), replaces `PLAYER_MENU_BOTTOM`; classic's bottom edge stays 764.
 - The need. `need_h` is the tallest page the menu can show with app-owned rows (More: the Quality page with
-  Auto, about 600 px per `more_menu.rs:592-602`; Tracks: its tallest Style page), measured in every shipped
+  Auto, about 600 px per `more_menu.rs:592-602`; Tracks: its tallest app-owned page), measured in every shipped
   language; a server-length list (audio and subtitle tracks) may exceed it and scrolls. Classic's room above
   its row is 764 - 54 = 710. The track menu's cap moves from `bottom - 60` (704) to the room (710), and
   More's from `bottom * 0.86` (657) to 710: settled classic frames change only when a list is taller than
   the old cap, which the More menu's tallest page (about 600) is not. A More root that lists folded rows is
   taller than that page from the fourth row on (the root's own height is 344 px, plus 24 and 60 a row; `more_menu::need_h(folded)` is that or 600, whichever is taller), so
   its `need_h` grows with the fold count and M2 asks the placer at every count the package can reach.
+  The Watch Party row (60) is listed only while the root still fits in `need_h(folded)`, so it never moves
+  the verdict: it gives way from the third folded row on.
 - Motion and scrim stay app-owned and unchanged. Both menus keep `OpenStyle::Appear` (switching to `Morph`
   would be a visible change, and these panels stand over the video plane, not on glass); the container's
   appear spring (`K_APPEAR`, `popover.rs:84`) and `PanelMotion`'s resize springs are untouched; the rise now
@@ -1596,7 +1602,7 @@ it takes an explicit confirmation on the TV.
 "A GitHub repo like Homebrew" is right for SUBMISSION and wrong for DELIVERY; Homebrew itself moved its
 clients from cloning `homebrew-core` to a JSON API generated from the repo (Homebrew 4.0, 2023; UNVERIFIED in
 this session, no network).
-- Source of truth: a separate public repo, `plxnative-huds`, one directory per HUD (`huds/<id>/manifest.json` plus its HUD and resource files
+- Source of truth: a separate public repo, `plyn-huds`, one directory per HUD (`huds/<id>/manifest.json` plus its HUD and resource files
   plus a README); a PR is the submission and the author's GitHub identity is the identity. Separate from the
   app repo so contributor PRs never touch app `main` (squash-only, AGENTS.md).
 - CI on each PR: (1) `plxnative-sim --hud-lint`, the app's own validator in the simulator artifact pinned to
@@ -1925,11 +1931,11 @@ in `hudpacks/address.rs`, the store's Fetch / Fetched / InstallOffer / DeclineOf
 row and the offer prompt. Verified on the host (parser, store, runner and page tests; the bounded door against a local
 server). STILL OWED on the set: a real GitHub release fetch and the CA question.
 
-PR12. Registry repository (shipped): [plxnative-huds](https://github.com/plxnative/plxnative-huds) with CI
+PR12. Registry repository (shipped): [plyn-huds](https://github.com/plyn-tv/plyn-huds) with CI
 (lint, xvfb previews, diff), the publisher (index, original-byte packs, revoked list),
 [Pages](https://huds.plxnative.com/), and the authoring kit (`AGENTS.md`, `llms.txt`, `AUTHORING.md`,
 examples, schema mirror and schema/parser agreement test); this repo publishes the `plxnative-sim` artifact.
-[Seeded PR #1](https://github.com/plxnative/plxnative-huds/pull/1) passed 70 Reference and 32 Minimal native Linux
+[Seeded PR #1](https://github.com/plyn-tv/plyn-huds/pull/1) passed 70 Reference and 32 Minimal native Linux
 states, all eleven languages, and the two-iteration authoring exercise. Public readback matched all 87 catalog files.
 Immutable per-release pins select the oldest compatible app. App-release dispatch and the weekly re-lint backstop
 record `unfit` and `app.max` and deduplicate author issues; incompatible executable protocol fixtures exercise failure
@@ -1937,7 +1943,7 @@ and recovery. A live app probe triggered the registry receiver and its green, la
 actual stable app release carrying the SDK remains a future observation; the current bootstrap is a source-bound
 development utility. The real TV/Linux corpus measures 12,276 widths and sets per-rung registry-only skew margins
 of 4–9 px, leaving TV admission unchanged. The registry's
-[acceptance record](https://github.com/plxnative/plxnative-huds/blob/main/IMPLEMENTATION.md) links the exact runs,
+[acceptance record](https://github.com/plyn-tv/plyn-huds/blob/main/IMPLEMENTATION.md) links the exact runs,
 source pins and verification evidence.
 
 PR13. Gallery (shipped, behind a flavour gate until PR14): a Settings FormTable page with preview art through the image cache, the refresh policy, updates by

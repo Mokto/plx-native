@@ -1,7 +1,7 @@
 //! Shared URI transport and exported-window actuator. Both the persistent backend and the
 //! diagnostic script feed answers into the same ownership reducer; this module owns no state.
 use crate::uri_lifecycle::{Event, Fx};
-use crate::uri_protocol::{build_load, Message};
+use crate::uri_protocol::{build_load_with_subtitle, Message};
 use plx_base::task::MainThread;
 use plx_os::tv::sink::DisplaySink;
 use plx_os::tv::uri::UriMedia;
@@ -12,6 +12,7 @@ use std::os::raw::c_int;
 /// delivered to the caller, which owns the attempt and decides what they mean.
 pub(crate) fn transport_answer(
     effect: &Fx, transport: &dyn UriMedia, url: &str, app_id: &str,
+    authorize_url: fn(&str) -> bool,
 ) -> Option<Event> {
     match effect {
         Fx::Open { request, shape } => {
@@ -19,12 +20,22 @@ pub(crate) fn transport_answer(
             Some(Event::OpenAnswered { request: *request, result })
         }
         Fx::Call { session, request, call } => {
-            let payload = match call {
-                crate::uri_protocol::UriCall::Load { window_id, bps } =>
-                    build_load(url, app_id, window_id.as_deref(), *bps),
-                other => other.payload().unwrap_or_default(),
+            let result = match call {
+                crate::uri_protocol::UriCall::Load { window_id, bps, subtitle_show } => {
+                    let payload = build_load_with_subtitle(
+                        url,
+                        app_id,
+                        window_id.as_deref(),
+                        *bps,
+                        *subtitle_show,
+                    );
+                    let url = url.to_owned();
+                    transport.call_guarded(*session, *request, call.method(), &payload,
+                        Box::new(move || authorize_url(&url)))
+                }
+                other => transport.call(*session, *request, other.method(),
+                    &other.payload().unwrap_or_default()),
             };
-            let result = transport.call(*session, *request, call.method(), &payload);
             let message = result.as_ref().err()
                 .map(|text| Message::transport_failure(text)).unwrap_or_default();
             Some(Event::CallQueued { session: *session, request: *request,

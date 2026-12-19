@@ -177,6 +177,8 @@ const EP_RETRY_MS: u32 = 1000;
 pub struct DetailScreen {
     /// Derived frame input, shared by shelf captions and live/target section geometry.
     caption_policy: plx_ui::caption_policy::CaptionPolicy,
+    /// Derived frame input: the captured profile and server allow deletion.
+    delete_allowed: bool,
     entry: EntryId,
     sid: ServerId,
     rk: String,
@@ -564,6 +566,7 @@ impl DetailScreen {
         }
         Self {
             caption_policy: crate::registry::caption_policy_of(plx_plex::plex::session::UnderPosters::DEFAULT),
+            delete_allowed: false,
             entry,
             sid,
             rk,
@@ -609,7 +612,7 @@ impl DetailScreen {
             related: Shelf::new(entry, *cards::Which::Related.style()),
             collection: Shelf::new(entry, *cards::Which::Collection.style()),
             extras: Shelf::new(entry, *cards::Which::Extras.style()),
-            cast: Shelf::new(entry, *cards::Which::Cast.style()),
+            cast: Shelf::new(entry, *cards::Which::Cast.style()).label_cull(cast::UNDER_H),
             tabs: TabStrip::new(),
             season_pop: CtlPop::new(),
             ctl_pop: CtlPop::new(),
@@ -865,7 +868,10 @@ impl DetailScreen {
 
     /// **What the hero's … opens**: the item its Play from Start / Play Version act on (the on-deck
     /// episode on a show page, via [`Detail::play_rk`]) and one row per action the round buttons had no
-    /// room for ([`hero::overflow_ctls`]), in the row's order, and the page's own key (`Detail::rk`) for the pages the menu hosts. `None` unless focus is on the … button.
+    /// room for ([`hero::overflow_ctls`]), in the row's order, the page's own key (`Detail::rk`) for
+    /// the pages the menu hosts, and Delete when the page offers it ([`hero::HeroSet::delete`]):
+    /// Delete addresses this PAGE's item (the show, not its next-up episode), captured here as the
+    /// menu opens. `None` unless focus is on the … button.
     /// A new hero action is one more arm in the `match` below.
     pub fn hero_overflow(
         &self,
@@ -878,8 +884,9 @@ impl DetailScreen {
             return None;
         }
         let d = self.detail(meta)?;
-        let (moved, n) = hero::overflow_ctls(self.hero_set(meta));
-        let rows: Vec<_> = moved[..n]
+        let set = self.hero_set(meta);
+        let (moved, n) = hero::overflow_ctls(set);
+        let mut rows: Vec<_> = moved[..n]
             .iter()
             .filter(|ctl| match ctl {
                 hero::HeroCtl::GoToShow => hero::go_to_show_target(d).is_some(),
@@ -890,9 +897,13 @@ impl DetailScreen {
             })
             .copied()
             .collect();
+        if set.play_trailer {
+            rows.push(hero::HeroCtl::Trailer);
+        }
+        let delete = if set.delete { hero_delete_subject(d) } else { None };
         Some((d.play_rk().to_string(), rows))
-            .filter(|(_, rows)| !rows.is_empty())
-            .map(|(rk, rows)| (rk, crate::registry::ItemMenuKind::HeroOverflow { rows, opener, page: d.rk.clone() }))
+            .filter(|(_, rows)| !rows.is_empty() || delete.is_some())
+            .map(|(rk, rows)| (rk, crate::registry::ItemMenuKind::HeroOverflow { rows, opener, page: d.rk.clone(), delete }))
     }
 
     pub fn focused_episode(
@@ -2346,7 +2357,11 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Machine<H> for
         // Extras (landscape stills) and Cast (headshots) are not posters and keep the legacy block.
         // Settings changes the setting while it covers the page, and a returning page raises no
         // damage of its own: the first event after it is where the page learns, and repaints.
-        if crate::registry::moved(&mut self.caption_policy, crate::registry::captions::policy_for(H::screen_inputs(cx))) {
+        let inputs = H::screen_inputs(cx);
+        let captions_changed = crate::registry::moved(&mut self.caption_policy, crate::registry::captions::policy_for(inputs));
+        let deletion_changed = crate::registry::moved(&mut self.delete_allowed,
+            inputs.deletable.iter().any(|(sid, _)| *sid == self.sid));
+        if captions_changed || deletion_changed {
             fx.invalidate(Provenance::Nav);
         }
         let policy = Some(self.caption_policy);
@@ -2732,8 +2747,9 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Machine<H> for
                 // shrank, a resume point that finished) may have taken the control away, and a row of a
                 // menu that outlived it acts on nothing. The ONE check, at the one door the overflow
                 // uses, against the same list the row's buttons and … menu are built from.
-                let (actions, n) = hero::actions(self.hero_set(H::metadata(cx)));
-                if actions[..n].contains(ctl) {
+                let set = self.hero_set(H::metadata(cx));
+                let (actions, n) = hero::actions(set);
+                if actions[..n].contains(ctl) || (*ctl == hero::HeroCtl::Trailer && set.play_trailer) {
                     self.activate_hero(*ctl, Some(*anchor), cx, fx, H::metadata(cx));
                 }
                 Handled::Yes
@@ -2872,6 +2888,7 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Screen<H> for 
         DetailScreen::redraw_focused::<H>(self, f, focus)
     }
     fn glides(&self) -> bool { true }
+    fn held_step_ms(&self) -> Option<u32> { Some(crate::registry::CARD_REPEAT_MS) }
     fn name(&self) -> &'static str {
         "detail"
     }
@@ -3199,8 +3216,9 @@ impl DetailScreen {
             uv: plx_gfx::gfx::UV_FULL,
             tint: theme::with_a(theme::dim(theme::TINT_WHITE, 1.0 - sf * 0.55), art_alpha),
         };
-        let visible = hero_alpha(self.scroll.pos, HERO_FADE);
-        let shade = (visible > 0.01).then(|| self.hero_shade(visible));
+	let ground_vis = if preview.picture { 1.0 } else { art_alpha };
+	let visible = hero_alpha(self.scroll.pos, HERO_FADE) * ground_vis;
+	let shade = ((preview.picture || texture != 0) && visible > 0.01).then(|| self.hero_shade(visible));
         let shade_in_ground = if keyed_ground_over_plane(preview.picture, texture, art_alpha, ground_flat) {
             self.ground.draw_ground(p, Rect::FULL, Some(art), None, shade)
         } else {
@@ -4373,11 +4391,12 @@ impl DetailScreen {
             fx.note(PresentEvent::Motion);
         }
         if H::native_preview_available(cx) {
-            self.preview_tick(t.ms, dt, focused, plx_media::player::duration_ns(H::session(cx)),
-                plx_media::route::is_preview(H::session(cx)) && H::transport_paused(cx), fx, meta);
+            self.preview_tick_with_allow(t.ms, dt, focused, plx_media::player::duration_ns(H::session(cx)),
+                plx_media::route::is_preview(H::session(cx)) && H::transport_paused(cx),
+                H::screen_inputs(cx).allow_preview, fx, meta);
         }
         let hint = self.hint_input(cx, focused);
-        if let Some(event) = self.hold_hint.step(hint, t.ms, dt, &mut |ev| fx.note(ev), cx.hold_hint) {
+        if let Some(event) = self.hold_hint.step(hint, t.ms, dt, &mut |ev| fx.note(ev), cx.hold_hint, cx.modal) {
             fx.push(Fx::HoldHint(event));
         }
     }
@@ -4456,6 +4475,7 @@ impl DetailScreen {
         }
     }
 
+    #[cfg(test)]
     fn preview_tick<H: ContentLike>(
         &mut self,
         now: u32,
@@ -4463,6 +4483,20 @@ impl DetailScreen {
         focused: Option<Located>,
         duration_ns: Option<i64>,
         preview_paused: bool,
+        fx: &mut Effects<'_, H>,
+        meta: plx_data::metadata::MetadataView<'_>,
+    ) {
+        self.preview_tick_with_allow(now, dt, focused, duration_ns, preview_paused, true, fx, meta);
+    }
+
+    fn preview_tick_with_allow<H: ContentLike>(
+        &mut self,
+        now: u32,
+        dt: f32,
+        focused: Option<Located>,
+        duration_ns: Option<i64>,
+        preview_paused: bool,
+        allow_preview: bool,
         fx: &mut Effects<'_, H>,
         meta: plx_data::metadata::MetadataView<'_>,
     ) {
@@ -4500,6 +4534,7 @@ impl DetailScreen {
         let can_dwell = hero_active
             && !self.preview_promoted
             && !view.playing
+            && allow_preview
             && !plx_media::player::preview::occupies()
             && !already_played
             && !blocked;
@@ -4768,6 +4803,8 @@ impl DetailScreen {
         // `!hero_set().trailer` and then drive `ELEM_TRAILER` directly to prove `activate_hero`'s
         // handling stays correct even though the disc itself is never shown.)
         hero::HeroSet {
+            delete: self.delete_allowed && self.detail(meta).and_then(hero_delete_subject).is_some(),
+            play_trailer: self.detail(meta).and_then(hero::trailer_play).is_some(),
             version: self.detail(meta).is_some_and(|d| hero_versions(d).len() >= 2),
             tracks: self.detail(meta).is_some_and(|d| meta.has_preplay_tracks(d.sid, d.play_rk(), taken_version(d))),
             go_show: self.detail(meta).is_some_and(|d| hero::go_to_show_target(d).is_some()),
@@ -5032,7 +5069,12 @@ impl DetailScreen {
                     }
                 }
             }
-            hero::HeroCtl::More => self.content(fx, ContentReq::ItemMenu),
+            hero::HeroCtl::More => {
+                // only while the row has a … to press (the permission behind Delete can be withdrawn)
+                if hero::index_of(self.hero_set(meta), hero::HeroCtl::More).is_some() {
+                    self.content(fx, ContentReq::ItemMenu);
+                }
+            }
             hero::HeroCtl::MarkWatched | hero::HeroCtl::MarkUnwatched => {
                 if let Some(d) = self.detail(meta) {
                     fx.push(Fx::App(AppFx::Store(
@@ -5227,6 +5269,29 @@ pub(crate) fn hero_control_subject<'a>(
         HeroCtl::Watchlist | HeroCtl::Trailer => Some(d.rk.as_str()),
         HeroCtl::GoToShow | HeroCtl::Alt | HeroCtl::Version | HeroCtl::AudioSubtitles | HeroCtl::More => None,
     }
+}
+
+/// **What the … menu's Delete row addresses**: this page's own item (a show page's show, never the
+/// episode its hero plays next), with the kind and title the confirmation names. `None` for an item
+/// deletion is not offered for (a collection, or one with no key or title yet).
+pub(crate) fn hero_delete_subject(d: &Detail) -> Option<crate::registry::HeroDelete> {
+    let kind = match d.kind.as_str() {
+        "movie" => 0,
+        "show" => 1,
+        "season" => 2,
+        "episode" => 3,
+        _ => return None,
+    };
+    if d.rk.is_empty() || d.title.is_empty() {
+        return None;
+    }
+    let title = if kind == 3 {
+        format!("{} · S{} E{} · {}", d.show_title, d.season, d.index, d.title)
+    } else {
+        d.title.clone()
+    };
+    let show_rk = if kind == 2 { d.parent_rk.clone() } else { d.show_rk.clone() };
+    Some(crate::registry::HeroDelete { rk: d.rk.clone(), kind, title, show_rk })
 }
 
 /// The versions the hero's Play chooses among, for its Play Version disc and panel: the page's

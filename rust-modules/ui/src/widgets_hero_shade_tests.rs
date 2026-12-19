@@ -3,8 +3,12 @@
 //! legibility contract graded at the positions Home's ladder puts its copy.
 //!
 //! Pure math, no GL: the field the GPU's vertex shader evaluates is `GroundShade::at`
-//! (`gfx/scrim.rs`), which is what these read, and the mesh it is drawn on is walked for real
-//! (`GroundShade::mesh_error`). Detail's half of the contract is in `widgets_hero_scrim_tests.rs`.
+//! (`gfx/scrim.rs`), which is what these read, and the `16 x 16` `field_mesh` reference used for
+//! block-scrim fields (`HeroShade`) is walked for real (`GroundShade::mesh_error`); `EdgeShade`
+//! fields on `480 x 270` cells use the adaptive `GL_TRIANGLE_STRIP` meshes (`4 x 12`, `4 x 4`,
+//! `1 x 12`, or `Quad`) verified in `gfx.rs`'s
+//! `edge_scrim_cells_cut_vertex_count_by_over_ninety_percent_and_hold_precision`. Detail's half of
+//! the contract is in `widgets_hero_scrim_tests.rs`.
 
 use super::*;
 use super::test_support::*;
@@ -147,10 +151,13 @@ fn content_past_the_uniform_limit_folds_into_the_last_block() {
     assert_eq!(s.field().blocks().count(), plx_gfx::gfx::scrim::MAX_BLOCKS);
 }
 
-/// **The painted field against the closed form.** The GPU evaluates the shade at the vertices of a
-/// 16 x 16 mesh and interpolates linearly between them; the ground cuts the panel into 480 x 270
-/// cells so a mesh cell is 30 x 17 px (the same cut the ground has always had: no new vertices). This
-/// walks the REAL mesh at that cut, for a Home-like hero at full strength and mid-fade.
+/// **The painted field against the closed form.** The GPU evaluates block-scrim fields (`HeroShade`)
+/// at the vertices of a `16 x 16` mesh and interpolates linearly between them; the ground cuts the
+/// panel into `480 x 270` cells so a mesh cell is `30 x 17` px (the same cut the ground has always
+/// had: no new vertices). This walks the `16 x 16` `field_mesh` reference at that cut for a
+/// Home-like block-scrim hero at full strength and mid-fade (`EdgeShade` cells use adaptive
+/// `GL_TRIANGLE_STRIP` meshes — `4 x 12`, `4 x 4`, `1 x 12`, or `Quad` — verified in `gfx.rs`'s
+/// `edge_scrim_cells_cut_vertex_count_by_over_ninety_percent_and_hold_precision`).
 ///
 /// Two properties, and the second is the one the legibility contract needs:
 ///
@@ -264,27 +271,40 @@ fn draw_ground_carries_the_shade_in_cells_or_hands_it_back() {
 
 // ── Legibility at the positions Home's ladder puts its copy ─────────────────────────────────────
 
-/// Grade the furthest right the hero copy can reach and the full shelf caption strip.
+/// Grade Home's hero vignette at the copy anchors, across the full shelf caption strip, and verify
+/// the upper-right artwork stays clear (preventing a regression to a half-screen dark slab).
 #[test]
 fn home_hero_and_shelf_copy_read_over_white_artwork() {
-    use crate::landing_hero::{home_rows, home_shade, shelf_fade, COL_W, SHELF_TOP};
+    use crate::landing_hero::{home_rows, home_shade, shelf_fade, SHELF_TOP};
     let shelf = shelf_fade(SHELF_TOP, 1.0);
     let shade = home_shade(shelf, 1.0);
+    assert_eq!(shade.ink, theme::scrim_black(1.0), "Home's hero vignette uses pure black ink");
     let stack = home_rows(crate::hero_logo::band_h(crate::hero_logo::LogoRung::Hero),
         Some(crate::landing_hero::HOME_LABEL_H));
     let title_bottom = stack.title.y + stack.title.h;
     let line = stack.block.expect("one line");
     let footer_y = crate::still_footer::Place::Below.line_top(
         Rect::new(0.0, SHELF_TOP, SCR_W, crate::card_row::RowStyle::STILL.h));
+    // Airy upper-right clear zone: the radial vignette opens around (0.667 * SCR_W, 0).
+    assert_eq!(
+        shade.alpha(SCR_W * 0.667, 200.0),
+        0.0,
+        "upper-right hero artwork must stay clear of the radial vignette"
+    );
     for (ink, x, y) in [
-        (theme::TEXT_PRIMARY, MARGIN_X + COL_W, title_bottom - HERO_CAP_H),
-        (theme::TEXT_PRIMARY, MARGIN_X + COL_W, line.y),
-        (theme::TEXT_READING, MARGIN_X + COL_W, line.y),
-        (theme::TEXT_SECONDARY, SCR_W, footer_y),
+        (theme::hero::INK_PRIMARY, MARGIN_X, title_bottom - HERO_CAP_H),
+        (theme::hero::INK_PRIMARY, MARGIN_X, line.y),
+        (theme::hero::INK_READING_SECONDARY, MARGIN_X, line.y),
+        (theme::hero::INK_SECONDARY, SCR_W, footer_y),
     ] {
         let alpha = shade.alpha(x, y);
         assert!(contrast_over_art(ink, 0.85, alpha) >= 3.0, "bright artwork at ({x}, {y}), shade {alpha}");
         assert!(contrast_over_art(ink, 1.0, alpha) >= 2.5, "white artwork at ({x}, {y}), shade {alpha}");
+    }
+    // The bottom fade is the shelf captions' guarantee: it holds across the caption line.
+    for x in (0..=SCR_W as usize).step_by(48) {
+        let alpha = shade.alpha(x as f32, footer_y);
+        assert!(contrast_over_art(theme::hero::INK_SECONDARY, 1.0, alpha) >= 2.5, "caption line at x={x}, shade {alpha}");
     }
 }
 

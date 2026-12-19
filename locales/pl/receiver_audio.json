@@ -1,8 +1,0 @@
-{
-  "settings.playback.receiver_audio": "Przekazywanie dźwięku do amplitunera",
-  "settings.playback.receiver_audio.copy": "Tylko dla zgodnych amplitunerów. Rdzeń DTS używa ARC lub wyjścia optycznego. HBR wymaga eARC i zewnętrznego modułu earc_route w webOS 6. Zatrzymaj odtwarzanie przed zmianą wyjścia.",
-  "settings.playback.receiver_audio.off": "Wył.",
-  "settings.playback.receiver_audio.core": "Rdzeń DTS 5.1",
-  "settings.playback.receiver_audio.hbr": "HBR przez eARC",
-  "settings.playback.receiver_audio.both": "Rdzeń DTS i HBR"
-}

@@ -37,8 +37,8 @@
 //! [`RecentChannelEntry`]) are the other tenants of the door and are declared the same way
 //! ([`SubtitleOffsetsPref`], [`VersionChoicesPref`], [`RecentChannelsPref`]).
 use super::{
-    MarkerSkipMode, DolbyVisionMode, InstantDpadSeeking, ReceiverAudio, UriEngine, DeckPress, DirectPlayMode, HdrOverlayBrightness, LastLibrary, LibraryOrder, LibraryViews, NativeAudioRefusal, NextEpisodeMode, OpaqueExtensions,
-    PlaintextConsent, HoldHintTaught, PlaybackQuality, ServerKeyPin, Session, SkipInterval, SubtitleOffsetEntry, SubtitleOffsets, SubtitlePosition,
+    DetailAutoplay, MarkerSkipMode, DolbyVisionMode, InstantDpadSeeking, RemoteControl, UriEngine, DeckPress, DirectPlayMode, HdrOverlayBrightness, LastLibrary, LibraryOrder, LibraryViews, NextEpisodeMode, OpaqueExtensions,
+    PlaintextConsent, HoldHintTaught, PlaybackQuality, ServerKeyPin, Session, SkipInterval, SubtitleBackground, SubtitleEdge, SubtitleFont, SubtitleOffsetEntry, SubtitleOffsets, SubtitlePosition,
     SubtitleSize, SubtitleTone, UiResolution, UnderPosters, VersionChoiceEntry, VersionChoices,
 };
 use serde::de::DeserializeOwned;
@@ -56,8 +56,11 @@ mod track_memory_document_tests;
 #[cfg(test)]
 mod track_memory_tests;
 pub use profile_prefs::{
-    effective, effective_hud, own_prefs, persist_profile_hud, persist_profile_pref, put_own_hud, stored_effective_hud, put_own, stored_effective, ProfilePrefs, ProfilePrefsPref,
-    ProfilePrefsRecord, ProfileSetting, ProfileWrite,
+    effective, effective_hud, normalize_server_catalog, own_prefs, persist_profile_grants, persist_profile_hud,
+    persist_profile_pref, persist_profile_server_catalog, persist_profile_watch_party_notice, put_own, put_own_grants,
+    put_own_hud, put_own_server_catalog, put_own_watch_party_notice, stored_effective, stored_effective_hud,
+    stored_marker_grants, stored_server_catalog, stored_watch_party_notice, CachedSection, CachedServerCatalog, ProfilePrefs, ProfilePrefsPref,
+    ProfilePrefsRecord, ProfileSetting, ProfileWrite, SERVER_CATALOG_TITLE_MAX_BYTES,
 };
 pub use recent_channels::{RecentChannelEntry, RecentChannelsPref, MAX_RECENT};
 pub use track_memory::{
@@ -109,6 +112,21 @@ pub struct Preferences {
     /// the default for the same reason as [`Preferences::subtitle_size`].
     #[serde(default, deserialize_with = "de_soft_subtitle_position", skip_serializing_if = "is_default_subtitle_position")]
     pub subtitle_position: SubtitlePosition,
+    /// **The client-rendered text subtitles' typeface.** A frozen fallback like
+    /// [`Preferences::subtitle_tone`]. Absence is Inter — see [`SubtitleFont`]'s own doc. Skipped at
+    /// the default for the same reason as [`Preferences::subtitle_size`].
+    #[serde(default, deserialize_with = "de_soft_subtitle_font", skip_serializing_if = "is_default_subtitle_font")]
+    pub subtitle_font: SubtitleFont,
+    /// **The edge around the client-rendered text subtitles' letters.** A frozen fallback like
+    /// [`Preferences::subtitle_tone`]. Absence is Outline — see [`SubtitleEdge`]'s own doc. Skipped at
+    /// the default for the same reason as [`Preferences::subtitle_size`].
+    #[serde(default, deserialize_with = "de_soft_subtitle_edge", skip_serializing_if = "is_default_subtitle_edge")]
+    pub subtitle_edge: SubtitleEdge,
+    /// **The box behind the client-rendered text subtitles.** A frozen fallback like
+    /// [`Preferences::subtitle_tone`]. Absence is Off — see [`SubtitleBackground`]'s own doc. Skipped at
+    /// the default for the same reason as [`Preferences::subtitle_size`].
+    #[serde(default, deserialize_with = "de_soft_subtitle_background", skip_serializing_if = "is_default_subtitle_background")]
+    pub subtitle_background: SubtitleBackground,
     /// **How bright the player's overlay and captions are while the picture is HDR** — see
     /// [`HdrOverlayBrightness`]. A frozen fallback like [`Preferences::subtitle_tone`]. Absence is
     /// ThreeQuarters (the default dim). Skipped at the default for the same reason as [`Preferences::subtitle_size`].
@@ -133,8 +151,6 @@ pub struct Preferences {
     /// Opt-in to the URI engine (`On`); `Off` by default, the Feed engine every build had.
     #[serde(default, deserialize_with = "de_soft_uri_engine", skip_serializing_if = "UriEngine::is_default")]
     pub uri_engine: UriEngine,
-    #[serde(default, deserialize_with = "de_soft_receiver_audio", skip_serializing_if = "ReceiverAudio::is_default")]
-    pub receiver_audio: ReceiverAudio,
     /// Dolby Vision override (`Auto` or `Off`); `Auto` by default.
     #[serde(default, deserialize_with = "de_soft_dolby_vision_mode", skip_serializing_if = "DolbyVisionMode::is_default")]
     pub dolby_vision_mode: DolbyVisionMode,
@@ -142,6 +158,10 @@ pub struct Preferences {
     pub intro_skip: MarkerSkipMode,
     #[serde(default, deserialize_with = "de_soft_marker_skip", skip_serializing_if = "MarkerSkipMode::is_default")]
     pub credits_skip: MarkerSkipMode,
+    /// Whether Plex Companion remote-control listeners and remote playback commands are enabled;
+    /// `On` by default.
+    #[serde(default, deserialize_with = "de_soft_remote_control", skip_serializing_if = "RemoteControl::is_default")]
+    pub remote_control: RemoteControl,
     /// **What OK does on a Continue Watching card** — see [`DeckPress`]. A frozen fallback like
     /// [`Preferences::playback_quality`]: each profile keeps its own pick in `profile_prefs`, and a
     /// profile that has not picked reads this top-level key. Absence is Details, so a session written
@@ -218,6 +238,11 @@ pub struct Preferences {
     /// has no mute, so this is also the only sound control.
     #[serde(default = "super::default_true", deserialize_with = "super::de_soft_bool_on")]
     pub trailer_autoplay: bool,
+    /// **Detail page autoplay** ([`DetailAutoplay`]) — mutually exclusive choice between
+    /// `Trailers`, `ThemeMusic`, and `Off`. `None` falls back to `trailer_autoplay` so installs
+    /// predating this key preserve `Off` vs `Trailers`.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_soft_opt")]
+    pub detail_autoplay: Option<DetailAutoplay>,
     /// **Show the estimated local finish time beside the remaining clock.** The top-level value
     /// is the frozen install fallback; profiles keep their own value in `profile_prefs`. `None`
     /// means this build has never supplied a fallback, so the feature defaults ON.
@@ -271,17 +296,6 @@ pub struct Preferences {
     /// unreadable entry costs that entry.
     #[serde(default, deserialize_with = "super::de_soft_vec", skip_serializing_if = "Vec::is_empty")]
     pub server_key_pins: Vec<ServerKeyPin>,
-    /// **Native audio the pipeline of this television was watched refusing** — firmware family,
-    /// codec and channel count ([`NativeAudioRefusal`]). The player learns one when a native Load
-    /// ends in `type=18 num=200 Audio Codec Not Supported` (applied at once), or counts one proof each
-    /// time a refused-format open was rescued by a facet-clean conversion (applied once it holds
-    /// `LEARNED_REFUSAL_PROOFS`); the next play's start value (`devcaps::start_caps`,
-    /// from the rows in force, [`NativeAudioRefusal::applies`]) no longer announces the combination, so
-    /// that play is converted. The boot snapshot (`devcaps::caps`) is never rewritten.
-    /// An INSTALL fact: a property of this television's firmware, kept across sign-out and
-    /// across profiles. Skipped while empty, soft-parsed per entry.
-    #[serde(default, deserialize_with = "super::de_soft_vec", skip_serializing_if = "Vec::is_empty")]
-    pub native_audio_refused: Vec<NativeAudioRefusal>,
     /// **The library each top tab was last browsed in**, per profile — so a household with two TV
     /// libraries opens the one it actually watches instead of whichever the server happens to list
     /// first.
@@ -580,8 +594,6 @@ setting!(NextEpisodeModePref: NextEpisodeMode = next_episode_mode, "next_episode
     account false, live true, settings Some(SettingsWrite::Confirm), parse Soft);
 setting!(InstantDpadSeekingPref: InstantDpadSeeking = instant_dpad_seeking, "instant_dpad_seeking", Profile fallback LegacyInstallKey,
     account false, live true, settings Some(SettingsWrite::Confirm), parse Soft);
-setting!(ReceiverAudioPref: ReceiverAudio = receiver_audio, "receiver_audio", Profile fallback LegacyInstallKey,
-    account false, live true, settings Some(SettingsWrite::Confirm), parse Soft);
 setting!(UriEnginePref: UriEngine = uri_engine, "uri_engine", Profile fallback LegacyInstallKey,
     account false, live true, settings Some(SettingsWrite::Confirm), parse Soft);
 setting!(IntroSkipPref: MarkerSkipMode = intro_skip, "intro_skip", Profile fallback LegacyInstallKey,
@@ -589,6 +601,8 @@ setting!(IntroSkipPref: MarkerSkipMode = intro_skip, "intro_skip", Profile fallb
 setting!(CreditsSkipPref: MarkerSkipMode = credits_skip, "credits_skip", Profile fallback LegacyInstallKey,
     account false, live true, settings Some(SettingsWrite::Confirm), parse Soft);
 setting!(DolbyVisionModePref: DolbyVisionMode = dolby_vision_mode, "dolby_vision_mode", Profile fallback LegacyInstallKey,
+    account false, live true, settings Some(SettingsWrite::Confirm), parse Soft);
+setting!(RemoteControlPref: RemoteControl = remote_control, "remote_control", Profile fallback LegacyInstallKey,
     account false, live true, settings Some(SettingsWrite::Confirm), parse Soft);
 setting!(SkipIntervalPref: SkipInterval = skip_interval, "skip_interval", Profile fallback LegacyInstallKey,
     account false, live true, settings Some(SettingsWrite::Confirm), parse Soft);
@@ -600,9 +614,15 @@ setting!(SubtitleSizePref: SubtitleSize = subtitle_size, "subtitle_size", Profil
     account false, live true, settings Some(SettingsWrite::Optimistic), parse Soft);
 setting!(SubtitlePositionPref: SubtitlePosition = subtitle_position, "subtitle_position", Profile fallback LegacyInstallKey,
     account false, live true, settings Some(SettingsWrite::Optimistic), parse Soft);
+setting!(SubtitleFontPref: SubtitleFont = subtitle_font, "subtitle_font", Profile fallback LegacyInstallKey,
+    account false, live true, settings Some(SettingsWrite::Optimistic), parse Soft);
+setting!(SubtitleEdgePref: SubtitleEdge = subtitle_edge, "subtitle_edge", Profile fallback LegacyInstallKey,
+    account false, live true, settings Some(SettingsWrite::Optimistic), parse Soft);
+setting!(SubtitleBackgroundPref: SubtitleBackground = subtitle_background, "subtitle_background", Profile fallback LegacyInstallKey,
+    account false, live true, settings Some(SettingsWrite::Optimistic), parse Soft);
 setting!(HdrOverlayBrightnessPref: HdrOverlayBrightness = hdr_overlay_brightness, "hdr_overlay_brightness",
     Profile fallback LegacyInstallKey, account false, live true, settings Some(SettingsWrite::Optimistic), parse Soft);
-// The tone is the player panel's Color section AND Settings > Audio & subtitles' Subtitle colour row.
+// The tone is set on the Subtitle style page (Settings > Audio & subtitles), with position, size and font.
 setting!(SubtitleTonePref: SubtitleTone = subtitle_tone, "subtitle_tone", Profile fallback LegacyInstallKey,
     account false, live true, settings Some(SettingsWrite::Optimistic), parse Soft);
 // Enhancements have no Settings row: the player panel is their only writer.
@@ -623,10 +643,36 @@ impl Row for HudSelectionPref {
     const FALLBACK: Fallback = Fallback::LegacyInstallKey;
 }
 
-// The hero trailer autoplay switch (P1c) is the tenth per-profile scalar: the Settings root page's System
-// section saves it through the `choose` door (Confirm), and `player::preview::enabled` reads its cell every frame.
+// Legacy hero trailer autoplay switch kept for stored fallback & migration; the UI writes [`DetailAutoplayPref`].
 setting!(TrailerAutoplayPref: bool = trailer_autoplay, "trailer_autoplay", Profile fallback LegacyInstallKey,
-    account false, live true, settings Some(SettingsWrite::Confirm), parse BoolOn);
+    account false, live true, settings None, parse BoolOn);
+
+/// Unified Detail page autoplay (`Trailers`, `ThemeMusic`, `Off`). Absent falls back to the
+/// legacy `trailer_autoplay` boolean (`true` -> `Trailers`, `false` -> `Off`).
+pub struct DetailAutoplayPref;
+impl Row for DetailAutoplayPref {
+    const KEY: &'static str = "detail_autoplay";
+    const SCOPE: Scope = Scope::Profile;
+    const ACCOUNT_BOUND: bool = false;
+    const LIVE: bool = true;
+    const SETTINGS: Option<SettingsWrite> = Some(SettingsWrite::Confirm);
+    const PARSE: Parse = Parse::OptionalSoft;
+    const FALLBACK: Fallback = Fallback::LegacyInstallKey;
+}
+impl Setting for DetailAutoplayPref {
+    type Stored = Option<DetailAutoplay>;
+    type Value = DetailAutoplay;
+    fn stored(p: &Preferences) -> &Option<DetailAutoplay> { &p.detail_autoplay }
+    fn stored_mut(p: &mut Preferences) -> &mut Option<DetailAutoplay> { &mut p.detail_autoplay }
+    fn get(p: &Preferences) -> DetailAutoplay {
+        p.detail_autoplay.unwrap_or(if p.trailer_autoplay {
+            DetailAutoplay::Trailers
+        } else {
+            DetailAutoplay::Off
+        })
+    }
+    fn to_stored(v: DetailAutoplay) -> Option<DetailAutoplay> { Some(v) }
+}
 
 /// Estimated playback end time in the player HUD. `None` on disk means the default, ON.
 pub struct HudEndTimePref;
@@ -695,8 +741,6 @@ macro_rules! list_row {
 // The two lists of the account itself (`ACCOUNT_BOUND_PREFERENCES`).
 list_row!(PlaintextConsentRow: PlaintextConsent = plaintext_consent, "plaintext_consent", Account, account true);
 list_row!(ServerKeyPinsRow: ServerKeyPin = server_key_pins, "server_key_pins", Account, account true);
-// What this television's firmware refused: an install fact, so it survives sign-out.
-list_row!(NativeAudioRefusedRow: NativeAudioRefusal = native_audio_refused, "native_audio_refused", Install, account false);
 // The per-profile library lists. Sign-out clears them (`ACCOUNT_BOUND_PREFERENCES`), but their
 // records are not stamped: the one login that is not a sign-out (boot.rs, a stored session that
 // could not be activated) leaves them to the next account, as it always has.
@@ -738,15 +782,18 @@ pub const DESCRIPTORS: &[Descriptor] = &[
     Descriptor::of::<SubtitleTonePref>(),
     Descriptor::of::<SubtitleSizePref>(),
     Descriptor::of::<SubtitlePositionPref>(),
+    Descriptor::of::<SubtitleFontPref>(),
+    Descriptor::of::<SubtitleEdgePref>(),
+    Descriptor::of::<SubtitleBackgroundPref>(),
     Descriptor::of::<HdrOverlayBrightnessPref>(),
     Descriptor::of::<NextEpisodeModePref>(),
     Descriptor::of::<SkipIntervalPref>(),
     Descriptor::of::<InstantDpadSeekingPref>(),
     Descriptor::of::<UriEnginePref>(),
-    Descriptor::of::<ReceiverAudioPref>(),
     Descriptor::of::<DolbyVisionModePref>(),
     Descriptor::of::<IntroSkipPref>(),
     Descriptor::of::<CreditsSkipPref>(),
+    Descriptor::of::<RemoteControlPref>(),
     Descriptor::of::<DeckPressPref>(),
     Descriptor::of::<UnderPostersPref>(),
     Descriptor::of::<AudioEnhancementsPref>(),
@@ -755,12 +802,12 @@ pub const DESCRIPTORS: &[Descriptor] = &[
     Descriptor::of::<AutoSignInPref>(),
     Descriptor::of::<TrailerAutoplayPref>(),
     Descriptor::of::<HudEndTimePref>(),
+    Descriptor::of::<DetailAutoplayPref>(),
     Descriptor::of::<LastHeroBlurPref>(),
     Descriptor::of::<UiResolutionPref>(),
     Descriptor::of::<HoldHintTaughtPref>(),
     Descriptor::of::<PlaintextConsentRow>(),
     Descriptor::of::<ServerKeyPinsRow>(),
-    Descriptor::of::<NativeAudioRefusedRow>(),
     Descriptor::of::<LastLibraryRow>(),
     Descriptor::of::<LibraryViewsRow>(),
     Descriptor::of::<LibraryOrderRow>(),
@@ -859,7 +906,10 @@ impl<R: ProfileKeyed> ProfileRecords<R> for Vec<R> {
     }
     fn prune_foreign(&mut self, account: &str) -> bool {
         let before = self.len();
-        self.retain(|r| r.account() == account);
+        // A write that does not yet know its owner must not destroy records already stamped
+        // with one. The next write that does know prunes every stamp but its own.
+        let keep_owner = !super::is_owner_stamp(account);
+        self.retain(|r| r.account() == account || (keep_owner && super::is_owner_stamp(r.account())));
         self.len() != before
     }
     fn prune_empty(&mut self) {
@@ -1042,16 +1092,23 @@ impl<E: MemoryEntry> ProfileMemory<E> for Vec<ProfileList<E>> {
 /// cap drains the oldest), so the list never holds two records for one `(user, account)`. Returns
 /// whether anything changed.
 fn adopt_unstamped<E: MemoryEntry>(list: &mut Vec<ProfileList<E>>, account: &str) -> bool {
+    restamp_memory(list, "", account)
+}
+
+/// Move every record stamped `from` onto `to`, merging a profile that already has a `to` record.
+/// The `to` record's entry wins a clash. `from` and `to` differ; the caller checked. An empty
+/// `from` is the unstamped record [`adopt_unstamped`] moves.
+fn restamp_memory<E: MemoryEntry>(list: &mut Vec<ProfileList<E>>, from: &str, to: &str) -> bool {
     let mut changed = false;
     let mut at = 0;
     while at < list.len() {
-        if !list[at].account.is_empty() {
+        if list[at].account != from {
             at += 1;
             continue;
         }
         changed = true;
-        let Some(own) = list.position_of(&list[at].user, account) else {
-            list[at].account = account.to_string();
+        let Some(own) = list.position_of(&list[at].user, to) else {
+            list[at].account = to.to_string();
             at += 1;
             continue;
         };
@@ -1065,6 +1122,120 @@ fn adopt_unstamped<E: MemoryEntry>(list: &mut Vec<ProfileList<E>>, account: &str
         target.items = items;
     }
     changed
+}
+
+/// Move profile-prefs records stamped `from` onto `to`. A profile that already has a `to` record
+/// keeps every field it has picked; a field it never set is filled from the record being moved.
+fn restamp_profile_prefs(records: &mut Vec<ProfilePrefsRecord>, from: &str, to: &str) -> bool {
+    let mut changed = false;
+    let mut i = 0;
+    while i < records.len() {
+        if records[i].account != from {
+            i += 1;
+            continue;
+        }
+        let src = records.remove(i);
+        changed = true;
+        if let Some(at) = records.position_of(&src.user, to) {
+            profile_prefs::fill_absent(&mut records[at].prefs, &src.prefs);
+        } else {
+            records.push(ProfilePrefsRecord { account: to.to_string(), ..src });
+        }
+    }
+    records.prune_empty();
+    changed
+}
+
+/// Move plaintext answers stamped `from` onto `to`. A server `to` already answered keeps that
+/// answer; the `from` row for the same server is dropped.
+fn restamp_consent(list: &mut Vec<super::PlaintextConsent>, from: &str, to: &str) -> bool {
+    let mut changed = false;
+    let mut i = 0;
+    while i < list.len() {
+        if list[i].account != from {
+            i += 1;
+            continue;
+        }
+        changed = true;
+        let machine = list[i].machine_id.clone();
+        if list.iter().any(|c| c.account == to && c.machine_id == machine) {
+            list.remove(i);
+        } else {
+            list[i].account = to.to_string();
+            i += 1;
+        }
+    }
+    changed
+}
+
+/// One account-bound list the owner stamp moves or a different owner drops. The memory-door
+/// tenants, the per-profile settings and plaintext consent are different types; [`stamped_accounts`]
+/// is the one list [`rebind_account_records`] and [`drop_stamped_account_records`] walk, so a new
+/// tenant is named once.
+trait StampedAccount {
+    fn clear_records(&mut self);
+    fn restamp_records(&mut self, from: &str, to: &str) -> bool;
+}
+
+impl<E: MemoryEntry> StampedAccount for Vec<ProfileList<E>> {
+    fn clear_records(&mut self) { self.clear(); }
+    fn restamp_records(&mut self, from: &str, to: &str) -> bool { restamp_memory(self, from, to) }
+}
+
+impl StampedAccount for Vec<ProfilePrefsRecord> {
+    fn clear_records(&mut self) { self.clear(); }
+    fn restamp_records(&mut self, from: &str, to: &str) -> bool { restamp_profile_prefs(self, from, to) }
+}
+
+impl StampedAccount for Vec<PlaintextConsent> {
+    fn clear_records(&mut self) { self.clear(); }
+    fn restamp_records(&mut self, from: &str, to: &str) -> bool { restamp_consent(self, from, to) }
+}
+
+/// Every list a sign-in stamps with the owner. Order is not significant.
+fn stamped_accounts(session: &mut super::Session) -> [&mut dyn StampedAccount; 6] {
+    let prefs = &mut session.prefs;
+    [
+        &mut prefs.track_memory,
+        &mut prefs.subtitle_offsets,
+        &mut prefs.version_choices,
+        &mut prefs.recent_channels,
+        &mut prefs.profile_prefs,
+        &mut prefs.plaintext_consent,
+    ]
+}
+
+/// **Move records stamped `from` onto this session's [`super::account_stamp`].**
+///
+/// `from` is a token fingerprint ([`crate::plex::grant::account_key`]), not a token. Empty, or
+/// already the owner stamp, changes nothing. Used when a same-owner re-sign-in still holds the
+/// stored token, and by [`adopt_legacy_token_stamps`] for the session's own token. Idempotent:
+/// once the records carry the owner stamp, a second call finds nothing under `from`.
+pub fn rebind_account_records(session: &mut super::Session, from: &str) -> bool {
+    let to = super::account_stamp(session);
+    if from.is_empty() || to.is_empty() || from == to {
+        return false;
+    }
+    stamped_accounts(session).into_iter().fold(false, |changed, list| changed | list.restamp_records(from, &to))
+}
+
+/// **Drop every stamped account record.** A known different owner calls this: the lists carry a
+/// stamp, so leaving them would hand the previous account's version choice and recent channels
+/// back when that owner signs in again.
+pub fn drop_stamped_account_records(session: &mut super::Session) {
+    for list in stamped_accounts(session) {
+        list.clear_records();
+    }
+}
+
+/// **Adopt records an older build stamped with this session's token**, onto the owner stamp.
+///
+/// No-op when the roster names no owner (the stamp already is the token fingerprint) and when
+/// the records have already moved. A stamp that is not this session's token fingerprint is left
+/// where it is: that is another account's, or a token this session no longer holds.
+pub fn adopt_legacy_token_stamps(session: &mut super::Session) -> bool {
+    let from = crate::plex::grant::account_key(&session.account_token);
+    rebind_account_records(session, &from)
 }
 
 // ---- the household budget: one eviction rule, shared by the write door and the document guard ----
@@ -1189,11 +1360,12 @@ pub(super) fn evict_by_rule<R: EvictionRecord>(
 ///
 /// `still_over(freed)` is asked before every step with the logical bytes this call has taken out of
 /// `preferences` so far, and the call stops as soon as it says no. Returns the lists that lost
-/// entries and how many each lost. The lists it sheds are `track_memory`, `subtitle_offsets`,
-/// `version_choices` and `library_sorts`, in that order; `recent_channels` is NOT shed (its own cap,
-/// [`MAX_RECENT`] per profile, bounds it). A list that empties leaves the payload (each skips
-/// itself while empty), and a payload that does not hold a list as its typed form leaves it
-/// alone: shedding is for data this build wrote, never a reason to rewrite what it cannot read.
+/// entries and how many each lost. The lists it sheds are `server_catalog` (inside `profile_prefs`,
+/// a regenerable Frame-0 hint cache), `track_memory`, `subtitle_offsets`, `version_choices` and
+/// `library_sorts`, in that order; `recent_channels` is NOT shed (its own cap, [`MAX_RECENT`] per
+/// profile, bounds it). A list that empties leaves the payload (each skips itself while empty), and
+/// a payload that does not hold a list as its typed form leaves it alone: shedding is for data this
+/// build wrote, never a reason to rewrite what it cannot read.
 pub(super) fn shed_memory(
     preferences: &mut serde_json::Value,
     mut still_over: impl FnMut(usize) -> bool,
@@ -1207,6 +1379,7 @@ pub(super) fn shed_memory(
             shed.push((name, evicted));
         }
     };
+    note("server_catalog", shed_server_catalog(object, freed_total.get(), &mut still_over));
     note("track_memory", shed_list::<ProfileList<TrackMemoryEntry>>(object, "track_memory", freed_total.get(), &mut still_over));
     note(
         "subtitle_offsets",
@@ -1218,6 +1391,58 @@ pub(super) fn shed_memory(
     );
     note("library_sorts", shed_list::<super::LibraryViews>(object, "library_sorts", freed_total.get(), &mut still_over));
     shed
+}
+
+/// Evict cached Frame-0 `server_catalog` entries from `profile_prefs` records (largest catalog
+/// first), preserving each profile's user settings and `marker_grants`.
+fn shed_server_catalog(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    freed_before: usize,
+    still_over: &mut impl FnMut(usize) -> bool,
+) -> (usize, usize) {
+    let Some(raw) = object.get("profile_prefs") else {
+        return (0, 0);
+    };
+    let Ok(mut records) = serde_json::from_value::<Vec<ProfilePrefsRecord>>(raw.clone()) else {
+        return (0, 0);
+    };
+    if records.iter().all(|r| r.prefs.server_catalog.is_empty()) {
+        return (0, 0);
+    }
+    let before = logical(&records);
+    let mut evicted = 0usize;
+    let mut freed = 0usize;
+    while still_over(freed_before + freed) {
+        let victim = records
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| !r.prefs.server_catalog.is_empty())
+            .max_by_key(|(idx, r)| {
+                (
+                    r.prefs.server_catalog.len(),
+                    logical(&r.prefs.server_catalog),
+                    usize::MAX - *idx,
+                )
+            })
+            .map(|(idx, _)| idx);
+        let Some(at) = victim else { break };
+        records[at].prefs.server_catalog.pop();
+        records.prune_empty();
+        freed = if records.is_empty() {
+            before
+        } else {
+            before.saturating_sub(logical(&records))
+        };
+        evicted += 1;
+    }
+    if evicted > 0 {
+        if records.is_empty() {
+            object.remove("profile_prefs");
+        } else if let Ok(value) = serde_json::to_value(&records) {
+            object.insert("profile_prefs".to_string(), value);
+        }
+    }
+    (evicted, freed)
 }
 
 /// One list of the payload, brought back through its typed form `R`, shed by [`evict_by_rule`] and
@@ -1445,13 +1670,61 @@ fn is_default_subtitle_size(size: &SubtitleSize) -> bool {
     *size == SubtitleSize::default()
 }
 
+/// The subtitle font is a preference too: a spelling this build does not know degrades to Inter.
+fn de_soft_subtitle_font<'de, D>(d: D) -> Result<SubtitleFont, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Ok(v) = serde_json::Value::deserialize(d) else {
+        return Ok(SubtitleFont::Inter);
+    };
+    Ok(serde_json::from_value::<SubtitleFont>(v).unwrap_or_default())
+}
+
+/// `skip_serializing_if` needs a function, not just `PartialEq` with `Default::default()`.
+fn is_default_subtitle_font(font: &SubtitleFont) -> bool {
+    *font == SubtitleFont::default()
+}
+
+/// The subtitle edge is a preference too: a spelling this build does not know degrades to Outline.
+fn de_soft_subtitle_edge<'de, D>(d: D) -> Result<SubtitleEdge, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Ok(v) = serde_json::Value::deserialize(d) else {
+        return Ok(SubtitleEdge::default());
+    };
+    Ok(serde_json::from_value::<SubtitleEdge>(v).unwrap_or_default())
+}
+
+/// `skip_serializing_if` needs a function, not just `PartialEq` with `Default::default()`.
+fn is_default_subtitle_edge(edge: &SubtitleEdge) -> bool {
+    *edge == SubtitleEdge::default()
+}
+
+/// The subtitle background is a preference too: a spelling this build does not know degrades to Off.
+fn de_soft_subtitle_background<'de, D>(d: D) -> Result<SubtitleBackground, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Ok(v) = serde_json::Value::deserialize(d) else {
+        return Ok(SubtitleBackground::default());
+    };
+    Ok(serde_json::from_value::<SubtitleBackground>(v).unwrap_or_default())
+}
+
+/// `skip_serializing_if` needs a function, not just `PartialEq` with `Default::default()`.
+fn is_default_subtitle_background(background: &SubtitleBackground) -> bool {
+    *background == SubtitleBackground::default()
+}
+
 /// The subtitle position is a preference too: a spelling this build does not know degrades to Low.
 fn de_soft_subtitle_position<'de, D>(d: D) -> Result<SubtitlePosition, D::Error>
 where
     D: Deserializer<'de>,
 {
     let Ok(v) = serde_json::Value::deserialize(d) else {
-        return Ok(SubtitlePosition::Low);
+        return Ok(SubtitlePosition::LOW);
     };
     Ok(serde_json::from_value::<SubtitlePosition>(v).unwrap_or_default())
 }
@@ -1520,14 +1793,7 @@ where
     Ok(serde_json::from_value::<InstantDpadSeeking>(v).unwrap_or_default())
 }
 
-fn de_soft_receiver_audio<'de, D>(d: D) -> Result<ReceiverAudio, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = serde_json::Value::deserialize(d)?;
-    Ok(serde_json::from_value(value).unwrap_or_default())
-}
-
+/// The playback engine is a preference too: a spelling this build does not know degrades to Off.
 fn de_soft_uri_engine<'de, D>(d: D) -> Result<UriEngine, D::Error>
 where
     D: Deserializer<'de>,
@@ -1547,6 +1813,17 @@ where
         return Ok(DolbyVisionMode::default());
     };
     Ok(serde_json::from_value::<DolbyVisionMode>(v).unwrap_or_default())
+}
+
+/// Remote control is a preference too: a spelling this build does not know degrades to On.
+fn de_soft_remote_control<'de, D>(d: D) -> Result<RemoteControl, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Ok(v) = serde_json::Value::deserialize(d) else {
+        return Ok(RemoteControl::default());
+    };
+    Ok(serde_json::from_value::<RemoteControl>(v).unwrap_or_default())
 }
 
 /// The deck-press mode is a preference too: a spelling this build does not know degrades to Details.

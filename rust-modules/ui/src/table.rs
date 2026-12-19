@@ -59,7 +59,8 @@ pub enum Origin {
 const INERT_A: f32 = 0.45;
 /// The weight of a focused [`RowMove::Pickable`] row's chevron pair: dim, "this row can move".
 const PICKABLE_A: f32 = 0.45;
-/// The weight of a chevron the row cannot move toward (the first row's up, the last row's down).
+/// The weight of a chevron the row cannot move toward (the first row's up, the last row's down), and of
+/// a stepper's chevron toward the end of its range ([`Steps`]).
 const MOVE_END_A: f32 = 0.25;
 /// A [`RowMove::Lifted`] row grows by this about its centre ...
 const LIFT_SCALE: f32 = 1.03;
@@ -116,6 +117,23 @@ impl RowMove {
             _ => None,
         }
     }
+}
+
+/// **A stepper row's two directions** ([`Row::stepper`]): whether LEFT (`back`) and RIGHT (`fwd`) can still
+/// move its value. A stepper says it is one with a chevron each side of its read-out (`‹ 40 px ›`), drawn
+/// only while the row is FOCUSED, the one toward the end of a range at [`MOVE_END_A`]; the room for both
+/// is reserved on every stepper row, focused or not, so a column of read-outs does not move when focus
+/// walks it. What a step does is the page's: `ui::form`'s `RowKind::Stepper` and `ui::menu`'s
+/// `Out::Stepped` carry it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Steps {
+    pub back: bool,
+    pub fwd: bool,
+}
+
+impl Steps {
+    /// A value that steps both ways (a list that wraps, or a range away from both ends).
+    pub const BOTH: Steps = Steps { back: true, fwd: true };
 }
 
 pub struct Row {
@@ -184,10 +202,14 @@ pub struct Row {
     /// draws exactly as before.
     pub moving: RowMove,
     /// The row's action is **destructive** — it ends or removes something (Sign out, Remove from
-    /// Deck). Semantics only, never drawn: it exists so a menu never OPENS with its focus on one
+    /// Deck). It controls opening focus, independently of the visual [`Row::danger`] style.
+    /// It exists so a menu never OPENS with its focus on one
     /// ([`TableView::opening_row`]). A stray OK on a freshly opened menu must be harmless; the row
     /// stays one press away, it is simply never where focus starts.
     pub destructive: bool,
+    /// Permanent destructive action: danger ink at rest and a danger focus pill.
+    /// Reversible Remove rows keep their ordinary style and opening-focus protection.
+    pub danger: bool,
     /// How many CAPTION lines a [`Row::note`] wraps to in the table's text column (`1` until
     /// [`TableView::fit_notes`] has measured it). A cache of a pure function of (text, width,
     /// measure), so it lives in a `Cell` and draw may refresh it through `&self`.
@@ -196,6 +218,9 @@ pub struct Row {
     /// way a channel's number leads its station on the lineup face ([`TableView::lineup`]). Only a table
     /// in that face reserves the column and draws it; every other table ignores it.
     pub lead: Option<String>,
+    /// A **stepper** ([`Steps`], [`Row::stepper`]): LEFT and RIGHT step the read-out, and the focused row
+    /// wears a chevron each side of it. `None` (every row that never asks) draws exactly as before.
+    pub stepper: Option<Steps>,
 }
 impl Row {
     pub fn new(label: impl Into<String>) -> Self {
@@ -219,9 +244,17 @@ impl Row {
             inert: false,
             moving: RowMove::Off,
             destructive: false,
+            danger: false,
             note_lines: std::cell::Cell::new(1),
             lead: None,
+            stepper: None,
         }
+    }
+    /// Make this row a stepper ([`Row::stepper`]'s field): `back` / `fwd` say whether LEFT / RIGHT can still
+    /// move its value (`false` at a range's end, where that chevron is drawn quieter).
+    pub fn stepper(mut self, steps: Steps) -> Self {
+        self.stepper = Some(steps);
+        self
     }
     /// The row's leading number (see [`Row::lead`]'s field): `2010` before `PBS Nature`.
     pub fn lead(mut self, number: impl Into<String>) -> Self {
@@ -361,6 +394,12 @@ impl Row {
         self.destructive = v;
         self
     }
+    /// Use the destructive visual style and protect the menu's opening focus.
+    pub fn danger(mut self) -> Self {
+        self.danger = true;
+        self.destructive = true;
+        self
+    }
     /// `tall` is the TABLE's two-line measure — see [`TableView::tall_rows`]. A row cannot answer
     /// this alone: 92 and 98 are both correct, and which one applies is a property of the LIST.
     fn height_in(&self, tall: f32) -> f32 {
@@ -455,7 +494,7 @@ pub fn row_mut_in(sections: &mut [Section], gi: usize) -> Option<&mut Row> {
 /// A [`Row::separator`]'s row height. The hairline sits on its centre line, so this IS the gap
 /// between the two groups it divides — a gap between stacked blocks comes from a `space` rung, so
 /// it is the rung, not a hand-tuned number.
-const SEP_H: f32 = theme::space::MD;
+const SEP_H: f32 = theme::space::SM;
 /// The list's own vertical padding — air above the first row, air below the last.
 /// [`TableView::update`] subtracts it from the frame height it is given, so a caller never derives
 /// this number itself. It USED to be something every popover screen subtracted by hand
@@ -553,12 +592,12 @@ pub fn caps_band_h() -> f32 {
 
 /// Extra air between a page title band and the hairline under it (owner, 2026-10-01: "a bigger gap
 /// under the title"): the title sits on its own, then the divider, then the rows.
-const TITLE_GAP: f32 = 12.0;
+const TITLE_GAP: f32 = 0.0;
 /// The list's own air above its first row. `pub` because a panel that stacks something ABOVE the
 /// list (the Sources panel's level band) has to subtract it to put the SEAM on the space scale —
 /// otherwise the two paddings add and the gap lands between rungs.
-pub const TOP_PAD: f32 = 20.0;
-pub const BOT_PAD: f32 = 20.0;
+pub const TOP_PAD: f32 = 9.0;
+pub const BOT_PAD: f32 = 9.0;
 /// Distance from a table frame's top edge to the cap-top of its first section label.
 ///
 /// Route screens use this to align that label with the narrative title in the neighbouring
@@ -590,7 +629,7 @@ pub const LEAD_W: f32 = 72.0;
 /// The lineup face's pill corner radius (a list of channel rows, not a menu of actions).
 const LINEUP_PILL_RAD: f32 = 12.0;
 /// Focused-row pill corner radius. `pub` for the [`ROW_H`] caller shape.
-pub const PILL_RAD: f32 = 18.0;
+pub const PILL_RAD: f32 = 16.0;
 /// Pill inset from the row's top/bottom. `pub` for the [`ROW_H`] caller shape.
 pub const PILL_INSET: f32 = 3.0;
 const PANEL_BG: [f32; 4] = theme::SURFACE_PANEL; // opaque panel colour — fade masks + badge knockout
@@ -671,6 +710,16 @@ pub fn assert_no_fit_failures(out: &[String]) {
     assert!(out.is_empty(), "text the television would end in an ellipsis:\n  {}", out.join("\n  "));
 }
 const ACCESSORY_ICON_W: f32 = 26.0;
+/// The box of a stepper's chevron ([`Steps`]): the trailing accessory's own.
+const STEP_ICON_W: f32 = ACCESSORY_ICON_W;
+/// [`trailing_items`]' slots, in order: a stepper's back chevron, the read-out, its forward chevron, the
+/// badge run, the trailing icon.
+const TRAIL_N: usize = 5;
+const TRAIL_BACK: usize = 0;
+const TRAIL_VALUE: usize = 1;
+const TRAIL_FWD: usize = 2;
+const TRAIL_BADGES: usize = 3;
+const TRAIL_ICON: usize = 4;
 
 /// The horizontal space a lone trailing icon takes from the content edge: its INK width (per
 /// [`crate::icons::ink_x`]) plus [`ACCESSORY_GAP`]. The tests' yardstick for what [`trailing_items`]
@@ -681,8 +730,8 @@ fn ticon_slot_w(icon: crate::icons::Icon) -> f32 {
     (r - l) * ACCESSORY_ICON_W + ACCESSORY_GAP
 }
 
-/// **A row's trailing run, as ONE stack**: the read-out, then the badge run, then the trailing icon,
-/// [`ACCESSORY_GAP`] apart and anchored by the icon's INK at the content edge ([`Item::glyph`]: the
+/// **A row's trailing run, as ONE stack**: the read-out (between a stepper's two chevrons, [`Steps`]), then
+/// the badge run, then the trailing icon, [`ACCESSORY_GAP`] apart and anchored by the icon's INK at the content edge ([`Item::glyph`]: the
 /// icon is drawn so its ink, not its 26px box, ends on the edge a flush read-out ends on, whatever
 /// the glyph's own side bearing). `value_w` is the read-out's natural width, `None` for a row
 /// without one. The width the label may not use ([`trailing_reserved`]), where each run stands
@@ -691,9 +740,14 @@ fn ticon_slot_w(icon: crate::icons::Icon) -> f32 {
 ///
 /// A `board` table ([`TableView::page`]) stands the icon's BOX instead, the way the design
 /// system's flex row does, and [`trailing_stack`] spaces the runs by [`BOARD_TRAIL_GAP`].
-fn trailing_items(row: &Row, value_w: Option<f32>, measure: &dyn plx_machine::machine::Measure, board: bool) -> [Item; 3] {
+fn trailing_items(row: &Row, value_w: Option<f32>, measure: &dyn plx_machine::machine::Measure, board: bool) -> [Item; TRAIL_N] {
+    // a stepper's chevrons stand either side of the read-out, on every stepper row (drawn only on the
+    // focused one), so the read-outs of a column of steppers line up whichever row holds focus
+    let step = |icon| row.stepper.map_or(Item::absent(), |_| Item::glyph(icon, STEP_ICON_W));
     [
+        step(crate::icons::Icon::ChevronLeft),
         value_w.map_or(Item::absent(), Item::new),
+        step(crate::icons::Icon::Chevron),
         if row.badges.is_empty() { Item::absent() } else { Item::new(badge_run_w(&row.badges, measure)) },
         row.ticon.map_or(Item::absent(), |icon| {
             if board { Item::new(ACCESSORY_ICON_W) } else { Item::glyph(icon, ACCESSORY_ICON_W) }
@@ -702,13 +756,13 @@ fn trailing_items(row: &Row, value_w: Option<f32>, measure: &dyn plx_machine::ma
 }
 
 /// [`trailing_items`] anchored with its trailing edge at `right` (the content edge).
-fn trailing_stack(items: &[Item; 3], right: f32, board: bool) -> HStack<'_> {
+fn trailing_stack(items: &[Item; TRAIL_N], right: f32, board: bool) -> HStack<'_> {
     HStack::new(items, if board { BOARD_TRAIL_GAP } else { ACCESSORY_GAP }, Align::Trailing(right))
 }
 
 /// What a row reserves for its trailing run: the stack's width plus the [`ACCESSORY_GAP`] between
 /// the run and the label before it (0 for a row with no trailing run at all).
-fn trailing_reserved(items: &[Item; 3], board: bool) -> f32 {
+fn trailing_reserved(items: &[Item; TRAIL_N], board: bool) -> f32 {
     let width = trailing_stack(items, 0.0, board).width();
     if items.iter().any(|item| *item != Item::absent()) { width + ACCESSORY_GAP } else { 0.0 }
 }
@@ -1253,7 +1307,7 @@ impl TableView {
         }
         for section in &self.sections {
             if !section.header.is_empty() {
-                let header = measure.width_str(&section.header.to_uppercase(), theme::size::CAPTION, false);
+                let header = Self::caps_width(&section.header.to_uppercase(), self.header_tracking(), measure);
                 let band = if section.accessory.is_empty() {
                     header / h
                 } else {
@@ -1346,9 +1400,8 @@ impl TableView {
             if !section.header.is_empty() {
                 let header_text = section.header.to_uppercase();
                 // As the draw elides it: a board table tracks its caps, and the tracking is width too.
-                let header_nat = measure.width_str(&header_text, theme::size::CAPTION, false)
-                    + plx_gfx::text::tracking_extra(&header_text, self.header_tracking());
-                let (header_w, accessory_w) = Self::header_columns(section, frame_w, measure, headroom);
+                let header_nat = Self::caps_width(&header_text, self.header_tracking(), measure);
+                let (header_w, accessory_w) = self.header_columns(section, frame_w, measure, headroom);
                 if header_w + FIT_EPS < header_nat / headroom {
                     out.push(FitIssue { role: FitRole::Header, origin: section.header_origin, text: header_text, natural: header_nat, budget: header_w });
                 }
@@ -1533,12 +1586,18 @@ impl TableView {
     /// [`Section::accessory_app_prefix`]), the roles swap: the accessory is the primary, guaranteed
     /// at least that app text's width (hugged, like a row label), and the server header elides
     /// first. The accessory then elides only its server tail.
-    fn header_columns(section: &Section, frame_w: f32, measure: &dyn plx_machine::machine::Measure, headroom: f32) -> (f32, f32) {
+    /// Measured width of an upper-cased section header at `CAPTION`, including its letter-spacing.
+    fn caps_width(upper: &str, tracking: f32, measure: &dyn plx_machine::machine::Measure) -> f32 {
+        measure.width_str(upper, theme::size::CAPTION, false)
+            + plx_gfx::text::tracking_extra(upper, tracking)
+    }
+
+    fn header_columns(&self, section: &Section, frame_w: f32, measure: &dyn plx_machine::machine::Measure, headroom: f32) -> (f32, f32) {
         let span = (frame_w - 2.0 * CONTENT_X).max(0.0);
         if section.accessory.is_empty() {
             return (span, 0.0);
         }
-        let header_nat = measure.width_str(&section.header.to_uppercase(), theme::size::CAPTION, false) / headroom;
+        let header_nat = Self::caps_width(&section.header.to_uppercase(), self.header_tracking(), measure) / headroom;
         let accessory_nat = measure.width_str(&section.accessory, theme::size::MICRO, false).min(ACCESSORY_W) / headroom;
         let floor = Self::accessory_floor(section, measure) / headroom;
         if floor == 0.0 {
@@ -1609,19 +1668,39 @@ impl TableView {
     /// between two disabled rows the pill is ghost throughout (their two coverages add to one).
     /// 0 for a table with no disabled row, which then pays no walk.
     fn ghost_cover(&self) -> f32 {
-        if !self.shared_pill() || !self.sections.iter().any(|s| s.rows.iter().any(|r| r.disabled)) {
+        self.row_cover(|row| row.disabled)
+    }
+
+    /// The share of the shared pill's travel that sits on rows `matches` picks, by the coverage rule
+    /// the ink follows ([`Self::pill_cover`]); 0 when no row matches or no shared pill is drawn.
+    fn row_cover(&self, matches: impl Fn(&Row) -> bool) -> f32 {
+        if !self.shared_pill() || !self.sections.iter().any(|s| s.rows.iter().any(&matches)) {
             return 0.0;
         }
         let mut sum = 0.0f32;
         self.walk(|cy, gi, _| {
             if gi >= 0 {
                 let row = self.rows_at(gi);
-                if row.disabled {
+                if matches(row) {
                     sum += self.pill_cover(cy, row.height_in(self.tall_row_h()));
                 }
             }
         });
         sum.clamp(0.0, 1.0)
+    }
+
+    fn focus_fill(&self) -> [f32; 4] {
+        let danger = self.row_cover(|row| row.danger && !row.disabled);
+        let fill = Self::covered_color(crate::ACCENT, theme::DANGER, danger);
+        Self::covered_color(fill, theme::OVERLAY_FOCUS_PILL, self.ghost_cover())
+    }
+
+    fn covered_color(rest: [f32; 4], focused: [f32; 4], cover: f32) -> [f32; 4] {
+        match cover {
+            c if c <= 0.0 => rest,
+            c if c >= 1.0 => focused,
+            c => theme::cross(rest, focused, c),
+        }
     }
 
     /// How opaque ink whose top is at `ink_top` is drawn under the viewport's top edge `vis_top`:
@@ -1995,13 +2074,8 @@ impl TableView {
             // fades with its row's ink under the top edge (focus keeps a row of context above it,
             // so this only shows while the scroll is still catching up)
             let fade = Self::top_edge_alpha(py0 - PILL_INSET + ROW_INK_PAD, vis_top);
-            // solid under a usable row, the GHOST under an disabled one ([`Row::disabled`]), crossed
-            // by the same coverage rule the ink uses so a pill travelling between the two changes
-            // fill as it arrives; exactly `ACCENT` when no row opts in
-            let fill = match self.ghost_cover() {
-                g if g <= 0.0 => crate::ACCENT,
-                g => theme::cross(crate::ACCENT, theme::OVERLAY_FOCUS_PILL, g),
-            };
+            // The fill follows the same moving coverage as the row's ink. Disabled styling wins.
+            let fill = self.focus_fill();
             self.group_painter(p.alpha(fade), self.section_of_row(self.sel)).rrect(
                 pill,
                 self.pill_rad(),
@@ -2037,11 +2111,11 @@ impl TableView {
                 if sy + HDR_H > vis_top && sy < vis_bot {
                     let p = p.alpha(
                         bottom_alpha(sy + HDR_H - HDR_INK_PAD, HDR_INK_PAD)
-                            * Self::top_edge_alpha(sy + HEADER_CAP_INSET, vis_top),
+                            * Self::top_edge_alpha(sy + HEADER_CAP_INSET + 4.0, vis_top),
                     );
                     let hsz = theme::size::CAPTION;
                     let (cap_top, baseline) = plx_gfx::text::text_cap_band(hsz, 0);
-                    let band =Rect::new(content_x, sy + HEADER_CAP_INSET, (text_right - content_x).max(0.0), baseline - cap_top);
+                    let band =Rect::new(content_x, sy + HEADER_CAP_INSET + 4.0, (text_right - content_x).max(0.0), baseline - cap_top);
                     if let Some((title, x0)) = self.title_run(measure) {
                         let glyph = CString::new(TITLE_BACK_GLYPH).unwrap_or_default();
                         Label::new(glyph.as_ptr(), hsz, self.header_ink).v(VAlign::CapTop).draw(p, band);
@@ -2085,7 +2159,7 @@ impl TableView {
                         (text_right - content_x).max(0.0),
                         baseline - cap_top,
                     );
-                    let (header_w, accessory_w) = Self::header_columns(sec, frame.w, measure, 1.0);
+                    let (header_w, accessory_w) = self.header_columns(sec, frame.w, measure, 1.0);
                     draw_caps_label(p, header_band, &sec.header, header_w, self.header_ink, tracking, measure);
                     // trailing accessory, one rung down and on the header's own baseline. Elided,
                     // because it is the run that gives way (see `Section::accessory`).
@@ -2176,14 +2250,12 @@ impl TableView {
             // under its own pill a lifted row is fully on it, whatever the shared pill is doing
             let cover = if lifted { f32::from(u8::from(self.list_focused)) } else { self.pill_cover(cy, h) };
             // `cross` at the ends is exact, so a row at rest on either side is the colour it always was
-            let on_pill = |rest: [f32; 4], over: [f32; 4]| match cover {
-                c if c <= 0.0 => rest,
-                c if c >= 1.0 => over,
-                c => theme::cross(rest, over, c),
-            };
+            let on_pill = |rest, over| Self::covered_color(rest, over, cover);
             // a disabled row keeps its soft ink under the pill (the ghost): secondary, not near-black
             let base = if row.disabled {
                 on_pill(theme::DISABLED.label, theme::TEXT_SECONDARY)
+            } else if row.danger {
+                on_pill(theme::CONTROL_DANGER_IDLE_INK, theme::TEXT_PRIMARY)
             } else if row.moving == RowMove::Waiting {
                 // another row is being moved: this one reads in secondary ink until it is dropped
                 on_pill(theme::TEXT_SECONDARY, ink)
@@ -2229,10 +2301,34 @@ impl TableView {
             // anchored by the icon's ink at `text_right`; each part below is drawn where it stands.
             // The read-out is flush right at its item's trailing edge (below), so its width moves
             // nothing the draw reads: a zero-wide item places the same edge, and costs no measure.
-            let trailing_run = trailing_items(row, row.readout().map(|_| 0.0), measure, self.board);
+            //
+            // The read-out is elided to its column first: a stepper's back chevron stands left of the
+            // read-out as DRAWN, so a stepper row places it at its drawn width (every other row's
+            // read-out is the stack's first run and a zero-wide item places the same edges).
+            let vsz = theme::size::LABEL;
+            let readout = row.readout().map(|v| {
+                let value_w = self.row_columns(row, frame.w, measure).value_w;
+                plx_gfx::text::elide_by(v, value_w, false, |t| measure.width_str(t, vsz, VALUE_BOLD != 0))
+            });
+            let drawn_w = |v: &str| if row.stepper.is_some() { measure.width_str(v, vsz, VALUE_BOLD != 0) } else { 0.0 };
+            let trailing_run = trailing_items(row, readout.as_deref().map(drawn_w), measure, self.board);
             let trailing_at = |i: usize| trailing_stack(&trailing_run, text_right, self.board).placed().find(|s| s.i == i);
+            // a stepper's chevrons, on the focused row only, the one toward a range's end quieter
+            if let (true, Some(steps)) = (focused, row.stepper) {
+                let ink = on_pill(row_value_ink(row, false), row_value_ink(row, true));
+                for (icon, can, slot) in [
+                    (crate::icons::Icon::ChevronLeft, steps.back, TRAIL_BACK),
+                    (crate::icons::Icon::Chevron, steps.fwd, TRAIL_FWD),
+                ] {
+                    if let Some(at) = trailing_at(slot) {
+                        let a = if can { 1.0 } else { MOVE_END_A };
+                        let cs = STEP_ICON_W;
+                        crate::icons::draw(p, icon, Rect::new(at.box_x, cyc - cs * 0.5, cs, cs), theme::with_a(ink, ink[3] * a));
+                    }
+                }
+            }
             // trailing accessory (SVG), its BOX at the stack's `box_x` so its ink ends on the edge
-            if let (Some(ti), Some(at)) = (row.ticon, trailing_at(2)) {
+            if let (Some(ti), Some(at)) = (row.ticon, trailing_at(TRAIL_ICON)) {
                 let cs = ACCESSORY_ICON_W;
                 crate::icons::draw(p, ti, Rect::new(at.box_x, cyc - cs * 0.5, cs, cs), base);
             }
@@ -2251,7 +2347,7 @@ impl TableView {
                 // one measuring pass: laid out from 0, the last chip's trailing edge IS the run's
                 // width, and each chip is then drawn at `start + its offset`
                 let laid: Vec<(&Badge, Span)> = badge_spans(&row.badges, 0.0, measure).collect();
-                let start = trailing_at(1).map_or(text_right, |s| s.x);
+                let start = trailing_at(TRAIL_BADGES).map_or(text_right, |s| s.x);
                 for (b, span) in laid {
                     // the shared chip leaf in this row's contextual colours: the row's own ink for
                     // the label, the design's keyline for the ring (the pill's near-black ink over
@@ -2271,19 +2367,14 @@ impl TableView {
             // an alpha of the pill's own ink rather than a grey, which would go muddy on it. That
             // step is the ink's ALONE — the run itself is bold (see [`VALUE_BOLD`], which all three
             // calls below take so the measure and the paint can never be two different faces).
-            if let Some(v) = row.readout() {
+            if let Some(v) = readout {
                 let ink = on_pill(row_value_ink(row, false), row_value_ink(row, true));
-                // the value gives way before the label (`row_columns`): elided to its column
-                let vsz = theme::size::LABEL;
-                let value_w = self.row_columns(row, frame.w, measure).value_w;
-                let v = plx_gfx::text::elide_by(v, value_w, false, |t| {
-                    measure.width_str(t, vsz, VALUE_BOLD != 0)
-                });
+                // the value gives way before the label (`row_columns`): elided to its column, above
                 if let Ok(vc) = std::ffi::CString::new(v) {
                     let vy = plx_gfx::text::text_vcenter_y(vsz, VALUE_BOLD, cyc);
                     p.text(
                         vc.as_ptr(),
-                        trailing_at(0).map_or(text_right, |s| s.x + s.w),
+                        trailing_at(TRAIL_VALUE).map_or(text_right, |s| s.x + s.w),
                         vy,
                         vsz,
                         ink,
@@ -2829,19 +2920,21 @@ mod tests {
             ("short", "a handle also long enough to matter here"),
             ("S", ""),
         ];
-        for (header, accessory) in cases {
-            let sec = Section::new(header).accessory(accessory);
-            let (header_w, accessory_w) = TableView::header_columns(&sec, frame_w, &FixtureMeasure, 1.0);
-            let span = frame_w - 2.0 * CONTENT_X;
-            assert!(header_w >= 0.0 && accessory_w >= 0.0, "{header:?}/{accessory:?}: negative column");
-            if accessory.is_empty() {
-                assert_eq!(accessory_w, 0.0);
-                continue;
+        for table in [TableView::new(), TableView::page()] {
+            for (header, accessory) in cases {
+                let sec = Section::new(header).accessory(accessory);
+                let (header_w, accessory_w) = table.header_columns(&sec, frame_w, &FixtureMeasure, 1.0);
+                let span = frame_w - 2.0 * CONTENT_X;
+                assert!(header_w >= 0.0 && accessory_w >= 0.0, "{header:?}/{accessory:?}: negative column");
+                if accessory.is_empty() {
+                    assert_eq!(accessory_w, 0.0);
+                    continue;
+                }
+                assert!(
+                    header_w + ACCESSORY_GAP + accessory_w <= span + 0.01,
+                    "{header:?}/{accessory:?}: header_w={header_w} + gap + accessory_w={accessory_w} overruns the {span}px band — they would overlap",
+                );
             }
-            assert!(
-                header_w + ACCESSORY_GAP + accessory_w <= span + 0.01,
-                "{header:?}/{accessory:?}: header_w={header_w} + gap + accessory_w={accessory_w} overruns the {span}px band — they would overlap",
-            );
         }
     }
 
@@ -3125,8 +3218,8 @@ mod tests {
         t.set_title(Some("Style".into()));
         let r = t.title_rect(frame).expect("band");
         assert_eq!((r.x, r.y, r.h), (frame.x + SIDE, frame.y + TOP_PAD, HDR_H));
-        t.scroll.jump(10.0);
-        assert_eq!(t.title_rect(frame).map(|r| r.y), Some(frame.y + TOP_PAD - 10.0));
+        t.scroll.jump(4.0);
+        assert_eq!(t.title_rect(frame).map(|r| r.y), Some(frame.y + TOP_PAD - 4.0));
         t.scroll.jump(HDR_H + 50.0);
         assert_eq!(t.title_rect(frame), None, "scrolled out of the viewport");
         // the dim is the section's alone: title and its hairline keep the page's painter
@@ -3317,6 +3410,70 @@ mod tests {
 
     fn ink_of(runs: &[crate::draw_census::Run], text: &str) -> [f32; 4] {
         runs.iter().find(|r| r.text == text).unwrap_or_else(|| panic!("{text:?} not drawn: {runs:?}")).ink
+    }
+
+    fn danger_rows(sel: i32, disabled: bool) -> TableView {
+        let mut table = TableView::new();
+        table.set_sections(vec![Section::new("")
+            .row(Row::new("Remove from Continue Watching").licon(crate::icons::Icon::Close).destructive(true))
+            .row(Row::new("Remove from Watchlist").licon(crate::icons::Icon::Close).destructive(true))
+            .row(Row::new("Delete").licon(crate::icons::Icon::Trash).danger().disabled(disabled))], sel, false);
+        table
+    }
+
+    #[test]
+    fn a_danger_row_has_danger_ink_and_focus_without_restyling_reversible_rows() {
+        let _serial = plx_base::testlock::serial();
+        let resting = danger_rows(0, false);
+        let (_, runs) = ghost_frame(&resting);
+        assert_eq!(ink_of(&runs, "Delete"), theme::CONTROL_DANGER_IDLE_INK);
+        assert_eq!(ink_of(&runs, "Remove from Continue Watching"), crate::ACCENT_INK);
+        assert_eq!(ink_of(&runs, "Remove from Watchlist"), theme::TEXT_PRIMARY);
+        assert_eq!(resting.focus_fill(), crate::ACCENT);
+
+        let focused = danger_rows(2, false);
+        let (_, runs) = ghost_frame(&focused);
+        assert_eq!(ink_of(&runs, "Delete"), theme::TEXT_PRIMARY);
+        assert_eq!(focused.focus_fill(), theme::DANGER);
+        for name in ["Remove from Continue Watching", "Remove from Watchlist"] {
+            assert_eq!(ink_of(&runs, name), theme::TEXT_PRIMARY);
+        }
+        let mut idle = focused;
+        idle.list_focused = false;
+        let (pill, runs) = ghost_frame(&idle);
+        assert!(pill.is_none(), "no idle row fill");
+        assert_eq!(ink_of(&runs, "Delete"), theme::CONTROL_DANGER_IDLE_INK);
+        assert!(idle.sections[0].rows[2].destructive, "danger also protects opening focus");
+    }
+
+    #[test]
+    fn a_disabled_danger_row_uses_the_ordinary_disabled_style() {
+        let _serial = plx_base::testlock::serial();
+        let table = danger_rows(2, true);
+        let (_, runs) = ghost_frame(&table);
+        assert_eq!(ink_of(&runs, "Delete"), theme::TEXT_SECONDARY);
+        assert_eq!(table.focus_fill(), theme::OVERLAY_FOCUS_PILL);
+        let mut idle = table;
+        idle.list_focused = false;
+        let (_, runs) = ghost_frame(&idle);
+        assert_eq!(ink_of(&runs, "Delete"), theme::DISABLED.label);
+    }
+
+    #[test]
+    fn danger_fill_arrives_with_the_focus_pill_rather_than_the_selection() {
+        let _serial = plx_base::testlock::serial();
+        let mut table = danger_rows(1, false);
+        table.move_sel(1);
+        table.update(1.0 / 60.0, 600.0);
+        assert_eq!(table.focus_fill(), crate::ACCENT, "the pill has not reached Delete yet");
+        let mut crossing = false;
+        for _ in 0..240 {
+            table.update(1.0 / 60.0, 600.0);
+            let fill = table.focus_fill();
+            crossing |= fill != crate::ACCENT && fill != theme::DANGER;
+        }
+        assert!(crossing);
+        assert_eq!(table.focus_fill(), theme::DANGER);
     }
 
     /// Rows `Live` and `Gone` (disabled, its reason as the value) with focus on row `sel`.
@@ -3645,5 +3802,95 @@ mod tests {
         assert!((readout_edge(true) - (text_right - ACCESSORY_ICON_W - theme::space::SM)).abs() < 0.5);
         let (l, r) = crate::icons::ink_x(crate::icons::Icon::Chevron);
         assert!((readout_edge(false) - (text_right - (r - l) * ACCESSORY_ICON_W - ACCESSORY_GAP)).abs() < 0.5);
+    }
+
+    #[test]
+    fn board_server_header_with_remote_accessory_does_not_elide_when_it_fits() {
+        let _serial = plx_base::testlock::serial();
+        let m = &plx_base::fontcov::advances::ShippedMeasure;
+        let frame_w = crate::route_screen::RouteLayout::screen().sectioned_table().w;
+        let mut t = TableView::page();
+        t.set_sections(
+            vec![Section::new("SRV-WEST")
+                .server_header()
+                .accessory("Remote \u{b7} friend")
+                .server_accessory()
+                .accessory_app_prefix("Remote \u{b7}")
+                .row(Row::new("Shared Films").server_label())],
+            0,
+            false,
+        );
+        assert!(
+            t.fit_report(frame_w, m, fit::HEADROOM).is_empty(),
+            "unexpected fit issues on frame_w={frame_w}: {:?}",
+            t.fit_report(frame_w, m, fit::HEADROOM),
+        );
+        let runs = crate::draw_census::capture_runs(|| {
+            t.draw(crate::Painter::recording(), Rect::new(0.0, 0.0, frame_w, 300.0), m);
+        });
+        assert!(
+            runs.iter().any(|r| r.text == "SRV-WEST"),
+            "expected untruncated SRV-WEST header, got {:?}",
+            runs.iter().map(|r| &r.text).collect::<Vec<_>>(),
+        );
+        assert!(
+            runs.iter().any(|r| r.text == "Remote \u{b7} friend"),
+            "expected untruncated accessory, got {:?}",
+            runs.iter().map(|r| &r.text).collect::<Vec<_>>(),
+        );
+        assert!(
+            t.fit_report(t.measured_width(m), m, fit::HEADROOM).is_empty(),
+            "unexpected fit issues at measured_width={}: {:?}",
+            t.measured_width(m),
+            t.fit_report(t.measured_width(m), m, fit::HEADROOM),
+        );
+    }
+
+    /// **A stepper's chevrons stand either side of its read-out on the FOCUSED row only, and every stepper row
+    /// keeps their room**, so the read-outs of a column of steppers line up whichever row holds focus. A row at
+    /// a range's end still wears both (the one toward the end at [`MOVE_END_A`]).
+    #[test]
+    fn a_stepper_wears_its_chevrons_around_the_read_out_only_while_focused() {
+        use crate::icons::Icon;
+        let m = &crate::fixture::FixtureMeasure;
+        let frame = Rect::new(0.0, 0.0, 600.0, 400.0);
+        let table = |sel: i32, focused: bool| {
+            let mut t = TableView::new();
+            t.set_sections(
+                vec![Section::new("")
+                    .row(Row::new("Size").value("40 px").stepper(Steps::BOTH))
+                    .row(Row::new("Position").value("10 px").stepper(Steps { back: false, fwd: true }))
+                    .row(Row::new("Plain").value("Inter"))],
+                sel,
+                false,
+            );
+            t.list_focused = focused;
+            t
+        };
+        let icons = |t: &TableView| crate::draw_census::capture_icons(|| t.draw(crate::Painter::recording(), frame, m));
+        let runs = |t: &TableView| crate::draw_census::capture_runs(|| t.draw(crate::Painter::recording(), frame, m));
+        let chevrons = |t: &TableView| icons(t).into_iter().filter(|(i, _)| matches!(i, Icon::ChevronLeft | Icon::Chevron)).collect::<Vec<_>>();
+
+        assert!(chevrons(&table(0, false)).is_empty(), "no focus, no chevrons");
+        let on_size = chevrons(&table(0, true));
+        assert_eq!(on_size.len(), 2, "the focused stepper's pair, nothing on the others: {on_size:?}");
+        let value = runs(&table(0, true)).into_iter().find(|r| r.text == "40 px").expect("the read-out");
+        let (back, fwd) = (on_size[0].1, on_size[1].1);
+        assert_eq!((on_size[0].0, on_size[1].0), (Icon::ChevronLeft, Icon::Chevron));
+        assert!(back.x + back.w <= value.at.x - value.at.w + 0.5, "back stands left of the read-out: {back:?} {:?}", value.at);
+        assert!(fwd.x >= value.at.x - 0.5, "forward stands right of it: {fwd:?} {:?}", value.at);
+        assert!((back.y + back.h * 0.5 - (fwd.y + fwd.h * 0.5)).abs() < 0.5, "one line");
+
+        // the read-outs line up whichever stepper holds focus (the room is reserved on both)
+        let anchor = |t: &TableView, text: &str| runs(t).into_iter().find(|r| r.text == text).expect(text).at.x;
+        for t in [table(0, true), table(1, true), table(2, true), table(0, false)] {
+            assert!((anchor(&t, "40 px") - anchor(&t, "10 px")).abs() < 0.5, "stepper read-outs share one edge");
+        }
+        // a plain row's read-out stays flush right, past the stepper's forward chevron
+        let t = table(0, true);
+        assert!(anchor(&t, "Inter") > anchor(&t, "40 px"));
+
+        // at a range's end the pair is still drawn (the quiet one says where the end is)
+        assert_eq!(chevrons(&table(1, true)).len(), 2);
     }
 }

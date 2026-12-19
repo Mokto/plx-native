@@ -1490,6 +1490,48 @@ fn avio_stopped(s: &mut AvioState) -> c_int {
 /// transport failure.
 pub const BODY_HEAL_ATTEMPTS: u8 = 3;
 
+/// An unsized body that has already failed must not be reopened. A progressive transcode
+/// (`start.mkv`) has no length (`size` of `-1`, or `0` when the server said none); a Range GET
+/// restarts it from the head. A known length is not this refusal, failed or not.
+pub(crate) fn unsized_reopen_refused(size: i64, failed: bool) -> bool {
+    size <= 0 && failed
+}
+
+/// A cut curl body may be reopened at `off` only when the resource has a known length and `off`
+/// is still inside it. An unsized body is a progressive transcode (`start.mkv`): a Range GET
+/// restarts it from the head and must not be sent.
+pub(crate) fn curl_cut_may_reopen(size: i64, off: i64) -> bool {
+    !unsized_reopen_refused(size, true) && off >= 0 && off < size
+}
+
+#[cfg(test)]
+mod curl_cut_reopen_tests {
+    use super::{curl_cut_may_reopen, unsized_reopen_refused};
+
+    /// A progressive transcode has no length. Reopening it at a byte is the GET that makes PMS
+    /// start a second transcoder (`start.mkv` answers Range with 200).
+    #[test]
+    fn an_unsized_transcode_is_not_reopened_at_a_byte() {
+        assert!(!curl_cut_may_reopen(-1, 0));
+        assert!(!curl_cut_may_reopen(-1, 1_424));
+        assert!(!curl_cut_may_reopen(0, 0));
+        assert!(curl_cut_may_reopen(8, 4));
+        assert!(!curl_cut_may_reopen(8, 8), "at the length is the end, not a cut");
+        assert!(!curl_cut_may_reopen(8, -1));
+    }
+
+    /// The refusal both transports share: no length, and the body has already failed.
+    #[test]
+    fn an_unsized_body_that_already_failed_is_not_reopened() {
+        for size in [-1, 0] {
+            assert!(unsized_reopen_refused(size, true), "{size}");
+            assert!(!unsized_reopen_refused(size, false), "a live unsized body may still be opened: {size}");
+        }
+        assert!(!unsized_reopen_refused(8, true), "a known length is healed on its own terms");
+        assert!(!unsized_reopen_refused(8, false));
+    }
+}
+
 /// How long a direct-play socket read waits for a byte before the transfer counts as cut.
 const BODY_SILENCE: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -1669,11 +1711,17 @@ pub extern "C" fn read_cb(op: *mut c_void, dst: *mut u8, n: c_int) -> c_int {
                     let cut = cs
                         .body_failure()
                         .is_some_and(|f| matches!(f.rc, 18 | 55 | 56 | 92));
-                    let inside = s.off >= 0 && (s.size < 0 || s.off < s.size);
-                    if direct_play && cut && inside && s.heal.take(s.off) {
+                    // A known length, still inside it. An unsized body is a progressive transcode
+                    // (`start.mkv`): PMS answers a Range with 200 and starts another transcoder on
+                    // the same session (#1329). The socket arm already refuses that cut
+                    // (`may_heal_at_offset`). Mark the heal failed without sending the GET; the
+                    // player stops the session the reopen would have restarted.
+                    if direct_play && cut && curl_cut_may_reopen(s.size, s.off) && s.heal.take(s.off) {
                         if cs.seek(s.off) {
                             continue;
                         }
+                    } else if direct_play && unsized_reopen_refused(s.size, cut) {
+                        cs.note_reopen_unsent(s.off);
                     }
                 }
                 // Teardown was handled above through the AU flag and remains EOF. A negative
@@ -1786,6 +1834,16 @@ pub extern "C" fn seek_cb(op: *mut c_void, offset: i64, whence: c_int) -> i64 {
                 port,
                 path,
             } => {
+                // An unsized body that already died is a progressive transcode, on plain HTTP
+                // the same as on curl. libavformat heals a read error by calling this, and the
+                // GET would start a second transcoder. `!sized` accepts a 200, so the refusal
+                // has to land before the request, not after the status.
+                if unsized_reopen_refused(s.size, s.io_failed) {
+                    plx_base::eventlog::log(
+                        "ff: seek_cb reopen refused: unsized body already failed",
+                    );
+                    return -1;
+                }
                 plx_net::stream::http_close(*hs);
                 let origin = Origin::http(&host.to_string_lossy(), *port);
                 let from = path.to_string_lossy().into_owned();
@@ -1849,7 +1907,18 @@ pub extern "C" fn seek_cb(op: *mut c_void, offset: i64, whence: c_int) -> i64 {
             // any 2xx. That is the one behavioural difference between these two arms, and it is
             // deliberate: bytes from the head of the file, delivered as though they were the bytes
             // at `target`, are corruption that looks like success.
-            Src::Curl(cs) => cs.seek(target),
+            // An unsized body that already died is a progressive transcode. libavformat heals a
+            // read error by calling this, and the GET would start a second transcoder on the
+            // session in the URL. Refuse before the request; the failure is recorded so the
+            // player stops that session.
+            Src::Curl(cs) => {
+                if unsized_reopen_refused(s.size, cs.body_failure().is_some()) {
+                    cs.note_reopen_unsent(target);
+                    false
+                } else {
+                    cs.seek(target)
+                }
+            }
             Src::Idle => false,
         };
         if let Some(cs) = hopped_to_tls {
@@ -3321,10 +3390,7 @@ fn adts_freq_index(rate: c_int) -> Option<u8> {
 /// it decode each frame as 1024 plain-LC samples into a 2048-sample slot, an audible gap/crackle
 /// every frame (Maxton Hall, HE-AAC 5.1). Falls back to codecpar for ASC-less streams.
 unsafe fn adts_params(acp: *const AVCodecParameters) -> Option<(u8, u8)> {
-    let chan_fallback = {
-        let ch = (*acp).ch_layout.nb_channels;
-        if (1..=7).contains(&ch) { ch as u8 } else { 2 }
-    };
+    let width = (*acp).ch_layout.nb_channels;
     // AudioSpecificConfig: aot(5) freqIdx(4) [+24-bit rate if idx==15] chanCfg(4) …
     let (ed, n) = ((*acp).extradata, (*acp).extradata_size);
     if !ed.is_null() && n >= 2 {
@@ -3332,17 +3398,26 @@ unsafe fn adts_params(acp: *const AVCodecParameters) -> Option<(u8, u8)> {
         let aot = (b0 >> 3) & 0x1F;
         let freq_idx = (((b0 & 0x07) << 1) | (b1 >> 7)) as u8;
         if aot != 31 && freq_idx <= 12 {
-            let chan = ((b1 >> 3) & 0x0F) as u8;
-            let ch = if (1..=7).contains(&chan) {
-                chan
-            } else {
-                chan_fallback
-            };
-            return Some((freq_idx, ch));
+            return Some((freq_idx, adts_chan_cfg(((b1 >> 3) & 0x0F) as u8, width)));
         }
         // escape-coded AOT / explicit 24-bit rate — exotic; fall through to codecpar
     }
-    adts_freq_index((*acp).sample_rate).map(|fi| (fi, chan_fallback))
+    adts_freq_index((*acp).sample_rate).map(|fi| (fi, adts_chan_cfg(0, width)))
+}
+
+/// The ADTS channel configuration (3 bits, 1 to 7) for a track whose AudioSpecificConfig states
+/// `asc_chan` (0 when there is none) and whose layout is `width` channels wide. A configuration ADTS
+/// cannot carry falls back to the width, and an eight-channel track to 7: configuration 12 (7.1 with
+/// rear surrounds, what FFmpeg's encoder writes) and a PCE-described 7.1 have config 7's elements
+/// (SCE, three CPEs, LFE), so the decoder takes all eight (the rear pair lands on config 7's front-wide
+/// positions). Anything else unknown is stereo.
+pub(crate) fn adts_chan_cfg(asc_chan: u8, width: i32) -> u8 {
+    match (asc_chan, width) {
+        (1..=7, _) => asc_chan,
+        (_, 1..=7) => width as u8,
+        (_, 8) => 7,
+        _ => 2,
+    }
 }
 
 /// 7-byte ADTS header for a raw AAC frame of `payload_len` bytes. LG's Starfish decodes
@@ -3641,9 +3716,8 @@ pub fn hls_open_source(
     let origin = &resource.origin;
     if origin.is_tls() {
         let url = format!("{}{}", origin.base(), request_path);
-        // `curlio` follows any redirect itself and does not expose where it landed; the requested
-        // resource is the only base this path knows.
-        let (src, size) = hls_open_curl(&url, aq, net, deadline, checkpoint)?;
+        // The range reader follows redirects within this origin and does not expose where it landed.
+        let (src, size) = hls_open_curl(&url, origin, aq, net, deadline, checkpoint)?;
         Ok((src, size, resource.clone()))
     } else {
         hls_open_plain(origin, request_path, aq, net, deadline, checkpoint)
@@ -3651,9 +3725,10 @@ pub fn hls_open_source(
 }
 
 /// The https half of [`hls_open_source`]: reuse the session's curl multi when it has one, else
-/// dial a fresh reserved source. Also where a plaintext open lands after a redirect to https.
+/// dial a fresh reserved source confined to the same origin for its lifetime.
 fn hls_open_curl(
     url: &str,
+    origin: &Origin,
     aq: *mut AuQueue,
     net: &mut HlsNet,
     deadline: Option<std::time::Instant>,
@@ -3705,9 +3780,9 @@ fn hls_open_curl(
     if unsafe { crate::aq::aq_is_aborted(aq) } {
         return Err(HlsExit::Aborted);
     }
-    let opened = net.range.open_reserved_checked(
+    let opened = net.range.open_reserved_on_origin(
         url,
-        0,
+        origin,
         reservation,
         deadline,
         &mut *checkpoint,
@@ -4348,13 +4423,13 @@ fn resolve_audio_stamps(stamps: &mut [AudioStamp], start_ns: i64) -> Result<usiz
         }
     }
     if stamps.iter().any(|stamp| stamp.raw_ns.is_none()) {
-        return Err("AAC timestamp hole has no duration anchor");
+        return Err(HLS_AAC_NO_ANCHOR);
     }
     if stamps
         .windows(2)
         .any(|pair| pair[1].raw_ns.expect("resolved") < pair[0].raw_ns.expect("resolved"))
     {
-        return Err("AAC timestamps move backwards");
+        return Err(HLS_AAC_BACKWARDS);
     }
     Ok(missing)
 }
@@ -4392,6 +4467,7 @@ pub struct HlsSegmentOutput {
     pub video_height: i32,
     pub video_tail_ns: i64,
     pub audio_tail_ns: Option<i64>,
+    pub video_pts_dropped: usize,
 }
 
 /// A body with a declared length is complete only after every declared byte reached AVIO.  FFmpeg
@@ -4588,7 +4664,7 @@ pub unsafe fn hls_demux_segment(
         )
     });
     if vi < 0 {
-        return Err(HlsExit::Failed("HLS segment has no video stream"));
+        return Err(HlsExit::Failed(HLS_MISSING_VIDEO_STREAM));
     }
     let vst = *streams.add(vi as usize);
     let vcp = stream_codecpar(vst);
@@ -4630,6 +4706,7 @@ pub unsafe fn hls_demux_segment(
     }
     let mut aubuf = Vec::with_capacity(4 * 1024 * 1024);
     let mut video_packets = 0usize;
+    let mut video_pts_dropped = 0usize;
     let mut audio_packets = 0usize;
     let mut audio_stamps = Vec::new();
     let mut first_au_at = None;
@@ -4658,7 +4735,14 @@ pub unsafe fn hls_demux_segment(
         if si == vi {
             let Some(raw_pts) = pts_ns_opt(input.pkt, vst) else {
                 av_packet_unref(input.pkt);
-                return Err(HlsExit::Failed("HLS video packet has no timestamp"));
+                if live {
+                    video_pts_dropped += 1;
+                    // Bound loss within one cut with the splice policy's count backstop.
+                    if video_pts_dropped < usize::from(LIVE_START_SKIP_MAX_SEGMENTS) {
+                        continue;
+                    }
+                }
+                return Err(HlsExit::Failed(HLS_VIDEO_NO_TIMESTAMP));
             };
             let is_key = ts_h264_access_unit(
                 std::slice::from_raw_parts((*input.pkt).data, (*input.pkt).size.max(0) as usize),
@@ -4766,13 +4850,20 @@ pub unsafe fn hls_demux_segment(
         return Err(HlsExit::Failed("segment body ended before Content-Length"));
     }
 
+    if video_pts_dropped > 0 {
+        plx_base::eventlog::log(&format!(
+            "hls: video-no-pts segment={} dropped={}",
+            segment.sequence, video_pts_dropped,
+        ));
+    }
     if video_packets == 0 {
         if live_cut_start.as_ref().is_some_and(|start| !start.primed()) {
             return Err(HlsExit::Failed(HLS_MISSING_IDR));
         }
-        return Err(HlsExit::Failed(
-            "HLS segment produced no video access units",
-        ));
+        return Err(HlsExit::Failed(HLS_NO_VIDEO_AUS));
+    }
+    if video_pts_dropped > video_packets {
+        return Err(HlsExit::Failed(HLS_VIDEO_NO_TIMESTAMP));
     }
     let (synthesized_audio, mut audio_tail_ns) = stamp_segment_audio(&mut audio_stamps,
         first_video_raw_ns.filter(|_| live), clock, &mut aus).map_err(HlsExit::Failed)?;
@@ -4833,6 +4924,7 @@ pub unsafe fn hls_demux_segment(
         video_height,
         video_tail_ns,
         audio_tail_ns,
+        video_pts_dropped,
     })
 }
 
@@ -4841,7 +4933,8 @@ fn hls_feed_segment(
     aq: *mut AuQueue,
     aqa: *mut AuQueue,
     session: &mut dyn DemuxSession,
-) -> Result<(), HlsExit> {
+    first_audio_published: &mut bool,
+) -> Result<bool, HlsExit> {
     session.media().publish(DemuxEffect::AudioExpected(output.transfer.audio_expected));
     // Close the race with the main-thread pump: before the first AU can satisfy the decoder prime,
     // publish how long this acquisition actually cost.  The pump then requires at least that much
@@ -4858,8 +4951,16 @@ fn hls_feed_segment(
     // first video AU is accepted by the active queue; a rejected candidate and a failed first push
     // must remain invisible to the video-plane actuator.
     let mut raster_published = false;
+    let mut parked = false;
     for au in &output.aus {
         let queue = if au.es == 1 { aq } else { aqa };
+        if crate::aq::aq_would_park(queue) {
+            parked = true;
+        }
+        if au.es == 2 && !*first_audio_published {
+            session.media().publish(DemuxEffect::FirstAudioPts(au.pts_ns));
+            *first_audio_published = true;
+        }
         if crate::aq::aq_push(
             queue,
             au.data.as_ptr(),
@@ -4884,7 +4985,7 @@ fn hls_feed_segment(
             session.media().publish(DemuxEffect::AudioTailNs(au.pts_ns));
         }
     }
-    Ok(())
+    Ok(parked)
 }
 
 pub struct HlsCursor {
@@ -4922,8 +5023,29 @@ pub struct HlsCursor {
     /// ([`is_live_session_source`]). Every open, a reload included, starts
     /// [`LIVE_START_CUSHION_NS`] behind its edge; polled every [`LIVE_POLL`].
     pub live: bool,
-    /// Fresh opens may pass at most this many undecodable cuts before failing closed.
-    pub live_start_skips_left: u8,
+    /// Fresh opens may pass undecodable mid-GOP cuts within this bounded budget before failing closed.
+    pub live_start_skips: LiveStartSkipBudget,
+    /// Continuing live streams may skip isolated bad commercial/splice cuts within this bounded budget
+    /// (reset on every decoded segment).
+    pub live_splice_skips: LiveStartSkipBudget,
+    /// Up to half of [`LIVE_START_SKIP_DURATION`] / [`LIVE_START_SKIP_MAX_SEGMENTS`] of segments
+    /// immediately preceding `start_index` on an already-populated live playlist, sorted ascending so
+    /// `.pop()` walks backward to recover the enclosing IDR with zero live wait.
+    pub live_pre_cushion: Vec<crate::hls::Segment>,
+    /// Bounded 64-sample Lindley drawdown of live `.m3u8` publication intervals (independent of both
+    /// bitrate and segment download speed).
+    pub arrival_drawdown: plx_playback_contract::arrival_drawdown::ArrivalDrawdown,
+    /// Timestamp of the last on-edge live playlist growth (preceded by an empty poll). Invalidated
+    /// to `None` across download-bound catch-ups, pauses, and full-queue parks.
+    pub live_edge_growth_at: Option<std::time::Instant>,
+    /// Whether an empty playlist poll (`new == 0`) was observed since the last live playlist growth.
+    pub live_saw_empty_poll: bool,
+    /// When the current empty-poll stretch began for drawdown fallback after an invalidated anchor
+    /// (cleared across user pauses).
+    pub live_empty_since: Option<std::time::Instant>,
+    /// Cumulative native user-pause duration last seen from the observer; a change invalidates
+    /// `live_edge_growth_at` even if an entire Pause->Resume cycle ran while blocked.
+    pub live_seen_pause_elapsed: std::time::Duration,
     /// When the live playlist last stopped bringing segments: `None` while it grows. Until
     /// [`live_stall_limit`] has passed the same cursor keeps polling the same playlist (no reopen,
     /// no new session; the pump holds the clock on "Buffering" once the fed media runs out); past
@@ -4940,7 +5062,58 @@ const H264_IDR_WITHOUT_SPS: &str = "IDR has no in-band or cached SPS";
 const H264_IDR_WITHOUT_PPS: &str = "IDR has no in-band or cached PPS";
 const HLS_MISSING_RASTER: &str = "HLS segment has invalid video dimensions";
 const HLS_MISSING_IDR: &str = "HLS segment does not begin with an IDR";
-const LIVE_START_SKIP_SEGMENTS: u8 = 3;
+const HLS_MISSING_VIDEO_STREAM: &str = "HLS segment has no video stream";
+const HLS_VIDEO_NO_TIMESTAMP: &str = "HLS video packet has no timestamp";
+const HLS_NO_VIDEO_AUS: &str = "HLS segment produced no video access units";
+const HLS_AAC_NO_ANCHOR: &str = "AAC timestamp hole has no duration anchor";
+const HLS_AAC_BACKWARDS: &str = "AAC timestamps move backwards";
+/// Broadcast and IPTV H.264 live feeds commonly use 4–10 s GOPs. Bounding the live-start skip by
+/// skipped media duration (10 s) with a segment-count backstop (12, for sub-second cuts) lets
+/// long-GOP H.264/AAC channels direct-play instead of failing over to PMS transcoding after 3 cuts,
+/// while genuinely undecodable channels still fail closed.
+const LIVE_START_SKIP_DURATION: std::time::Duration = std::time::Duration::from_secs(10);
+const LIVE_START_SKIP_MAX_SEGMENTS: u8 = 12;
+
+/// Bounded live-start skip budget for undecodable mid-GOP cuts (no SPS/PPS or IDR).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LiveStartSkipBudget {
+    pub skipped_duration: std::time::Duration,
+    pub skipped_segments: u8,
+    pub active: bool,
+}
+
+impl LiveStartSkipBudget {
+    pub const fn for_live(live: bool) -> Self {
+        Self {
+            skipped_duration: std::time::Duration::ZERO,
+            skipped_segments: 0,
+            active: live,
+        }
+    }
+
+    pub fn try_skip(&mut self, duration: std::time::Duration) -> Option<bool> {
+        if !self.active
+            || self.skipped_segments >= LIVE_START_SKIP_MAX_SEGMENTS
+            || self.skipped_duration >= LIVE_START_SKIP_DURATION
+        {
+            return None;
+        }
+        let first = self.skipped_segments == 0;
+        self.skipped_segments = self.skipped_segments.saturating_add(1);
+        self.skipped_duration = self.skipped_duration.saturating_add(duration);
+        Some(first)
+    }
+
+    pub fn exhaust(&mut self) {
+        self.active = false;
+    }
+
+    /// Zero counts after a healthy segment while preserving whether live skipping is active.
+    pub fn reset(&mut self) {
+        self.skipped_segments = 0;
+        self.skipped_duration = std::time::Duration::ZERO;
+    }
+}
 /// The maintainer's webOS 4.5 run (PR #993): a Threadfin channel's playlist stopped growing at 4:19,
 /// with no end marker, and the reader re-read it every 500 ms for good while the picture froze and
 /// nothing told the viewer. The read fails instead. It is not a decode failure: the recording has
@@ -4985,6 +5158,55 @@ fn hls_failure_effects(why: &'static str, pushed_any: bool) -> impl Iterator<Ite
     let stalled = (why == HLS_LIVE_STALLED).then_some(DemuxEffect::LiveStalled);
     let flag = if pushed_any { DemuxEffect::IoFailed } else { DemuxEffect::FailFault(DemuxFault::HlsFailed) };
     stalled.into_iter().chain([flag])
+}
+
+/// Update `cursor.arrival_drawdown` from one live playlist refresh (`new_durations_us`).
+///
+/// Only growths preceded by an empty poll (`live_saw_empty_poll == true`) represent true
+/// upstream publication instants and set `live_edge_growth_at`. Download-bound catch-ups (`new > 0`
+/// with no preceding empty poll), viewer pauses, and full-queue parks invalidate `live_edge_growth_at`
+/// so a late client read never underestimates the next inter-publication period.
+fn observe_live_playlist_refresh(
+    cursor: &mut HlsCursor,
+    new_durations_us: &[u64],
+    now: std::time::Instant,
+    paused_or_elapsed_changed: bool,
+) -> bool {
+    cursor
+        .arrival_drawdown
+        .set_floor_us(cursor.target_duration_secs.saturating_mul(1_000_000));
+    if paused_or_elapsed_changed {
+        cursor.invalidate_live_publication_anchor();
+        cursor.live_empty_since = None;
+    }
+    if new_durations_us.is_empty() {
+        if !paused_or_elapsed_changed {
+            cursor.live_saw_empty_poll = true;
+            cursor.live_empty_since.get_or_insert(now);
+        }
+        return false;
+    }
+    if cursor.live_saw_empty_poll {
+        if let Some(prev) = cursor.live_edge_growth_at {
+            let dt_pub = u64::try_from(now.saturating_duration_since(prev).as_micros())
+                .unwrap_or(u64::MAX);
+            cursor
+                .arrival_drawdown
+                .observe_batch(dt_pub, new_durations_us, false);
+        } else if let Some(empty_since) = cursor.live_empty_since {
+            let empty_wait = u64::try_from(now.saturating_duration_since(empty_since).as_micros())
+                .unwrap_or(u64::MAX);
+            cursor
+                .arrival_drawdown
+                .observe_batch(empty_wait, new_durations_us, true);
+        }
+        cursor.live_edge_growth_at = Some(now);
+        cursor.live_saw_empty_poll = false;
+    } else {
+        cursor.live_edge_growth_at = None;
+    }
+    cursor.live_empty_since = None;
+    true
 }
 
 /// Whether a live playlist read that brought `new` segments has now been unchanged for longer than
@@ -5034,20 +5256,69 @@ impl LiveCutStart {
 }
 
 impl HlsCursor {
-    fn skip_live_start(&mut self, segment: &crate::hls::Segment, net: &HlsNet, error: HlsExit) -> bool {
-        let continuing = net.carry.as_ref().is_some_and(|carry|
-            carry.scope == carry_scope(segment) && carry.raster.0 > 0 && carry.raster.1 > 0);
-        if !self.live || self.live_start_skips_left == 0 || continuing
-            || !matches!(error, HlsExit::Failed(HLS_MISSING_RASTER | HLS_MISSING_IDR
+    pub(crate) fn invalidate_live_publication_anchor(&mut self) {
+        self.live_edge_growth_at = None;
+        self.live_saw_empty_poll = false;
+        self.live_empty_since = None;
+    }
+
+    pub(crate) fn live_drawdown_with_poll_margin_us(&self) -> u64 {
+        if !self.live {
+            return 0;
+        }
+        let poll_us =
+            u64::try_from(playlist_poll(true, self.target_duration_secs).as_micros())
+                .unwrap_or(u64::MAX);
+        self.arrival_drawdown.peak_with_poll_margin_us(poll_us)
+    }
+
+    fn skip_live_start(&mut self, segment: &crate::hls::Segment, net: &HlsNet, error: &HlsExit) -> bool {
+        if !self.live || is_continuing_carry(net, segment)
+            || !matches!(*error, HlsExit::Failed(HLS_MISSING_RASTER | HLS_MISSING_IDR
                 | H264_IDR_WITHOUT_SPS | H264_IDR_WITHOUT_PPS)) {
             return false;
         }
-        if self.live_start_skips_left == LIVE_START_SKIP_SEGMENTS {
+        let Some(first) = self.live_start_skips.try_skip(segment.duration) else {
+            return false;
+        };
+        if first {
             plx_base::eventlog::log("hls: live start skips undecodable cuts until an SPS/IDR segment (bounded)");
         }
-        self.live_start_skips_left -= 1;
         true
     }
+
+    fn skip_live_splice(&mut self, segment: &crate::hls::Segment, net: &HlsNet, error: &HlsExit) -> bool {
+        if !self.live || !is_continuing_carry(net, segment) {
+            return false;
+        }
+        let HlsExit::Failed(reason) = *error else {
+            return false;
+        };
+        if !matches!(
+            reason,
+            HLS_NO_VIDEO_AUS
+                | HLS_MISSING_VIDEO_STREAM
+                | HLS_VIDEO_NO_TIMESTAMP
+                | HLS_AAC_BACKWARDS
+                | HLS_AAC_NO_ANCHOR
+        ) {
+            return false;
+        }
+        if self.live_splice_skips.try_skip(segment.duration).is_none() {
+            return false;
+        }
+        plx_base::eventlog::log(&format!(
+            "hls: live splice skipped bad cut seg={} ({reason})",
+            segment.sequence
+        ));
+        true
+    }
+}
+
+fn is_continuing_carry(net: &HlsNet, segment: &crate::hls::Segment) -> bool {
+    net.carry.as_ref().is_some_and(|carry| {
+        carry.scope == carry_scope(segment) && carry.raster.0 > 0 && carry.raster.1 > 0
+    })
 }
 
 /// How far behind a live recording's edge playback starts. Measured on the TV 2026-10-21: started
@@ -5114,6 +5385,7 @@ struct HlsRoundPort<'a> {
     timeline: &'a mut crate::hls::SegmentTimeline,
     prefetched: &'a mut Option<ActiveMedia>,
     session: &'a mut dyn DemuxSession,
+    first_audio_published: &'a mut bool,
     aq: *mut AuQueue,
     aqa: *mut AuQueue,
     publication_gate: AqPublicationPort,
@@ -5318,7 +5590,7 @@ impl HlsRoundPort<'_> {
             return FeedObservation::Failed { trial, failure: FeedFailure::Protocol };
         }
         for (output, _, _) in &self.staged {
-            if let Err(error) = hls_feed_segment(output, self.aq, self.aqa, self.session) {
+            if let Err(error) = hls_feed_segment(output, self.aq, self.aqa, self.session, self.first_audio_published) {
                 return FeedObservation::Failed { trial, failure: hls_feed_failure(error) };
             }
         }
@@ -5436,7 +5708,14 @@ pub fn hls_cursor_open(
             target_duration_secs: 1,
             start_applied: false,
             live: true,
-            live_start_skips_left: LIVE_START_SKIP_SEGMENTS,
+            live_start_skips: LiveStartSkipBudget::for_live(true),
+            live_splice_skips: LiveStartSkipBudget::for_live(true),
+            live_pre_cushion: Vec::new(),
+            arrival_drawdown: plx_playback_contract::arrival_drawdown::ArrivalDrawdown::new(),
+            live_edge_growth_at: None,
+            live_saw_empty_poll: false,
+            live_empty_since: None,
+            live_seen_pause_elapsed: std::time::Duration::ZERO,
             live_unchanged_since: None,
             live_held_next: 0,
         });
@@ -5449,13 +5728,14 @@ pub fn hls_cursor_open(
         "hls: master one-variant bandwidth={} fetch_ms={master_ms}",
         master.variant.bandwidth
     ));
+    let live = is_live_session_source(path);
     Ok(HlsCursor {
         publishes_duration,
         declared_bps: master.variant.bandwidth,
         auth,
         media: master.variant.resource,
         // A live session's conversion has no end either: its tracker's memory is bounded too.
-        tracker: if is_live_session_source(path) {
+        tracker: if live {
             crate::hls::MediaTracker::live()
         } else {
             crate::hls::MediaTracker::default()
@@ -5464,8 +5744,15 @@ pub fn hls_cursor_open(
         ended: false,
         target_duration_secs: 1,
         start_applied: false,
-        live: is_live_session_source(path),
-        live_start_skips_left: if is_live_session_source(path) { LIVE_START_SKIP_SEGMENTS } else { 0 },
+        live,
+        live_start_skips: LiveStartSkipBudget::for_live(live),
+        live_splice_skips: LiveStartSkipBudget::for_live(live),
+        live_pre_cushion: Vec::new(),
+        arrival_drawdown: plx_playback_contract::arrival_drawdown::ArrivalDrawdown::new(),
+        live_edge_growth_at: None,
+        live_saw_empty_poll: false,
+        live_empty_since: None,
+        live_seen_pause_elapsed: std::time::Duration::ZERO,
         live_unchanged_since: None,
         live_held_next: 0,
     })
@@ -5552,6 +5839,30 @@ fn hls_cursor_next(
                             .media_sequence
                             .saturating_add(media.segments.len() as u64)
                     });
+                if cursor.live {
+                    // Retain up to half of the startup skip budget immediately before
+                    // `first_sequence` in ascending order so `.pop()` walks backward to recover
+                    // the enclosing IDR with zero live wait while leaving >= half the budget for
+                    // forward skips.
+                    let half_duration = LIVE_START_SKIP_DURATION / 2;
+                    let half_segments = usize::from(LIVE_START_SKIP_MAX_SEGMENTS) / 2;
+                    let mut kept_duration = std::time::Duration::ZERO;
+                    let mut pre_cushion = Vec::new();
+                    for segment in refresh
+                        .new_segments
+                        .iter()
+                        .filter(|segment| segment.sequence < first_sequence)
+                        .rev()
+                    {
+                        if pre_cushion.len() >= half_segments || kept_duration >= half_duration {
+                            break;
+                        }
+                        kept_duration = kept_duration.saturating_add(segment.duration);
+                        pre_cushion.push(segment.clone());
+                    }
+                    pre_cushion.reverse();
+                    cursor.live_pre_cushion = pre_cushion;
+                }
                 let before = refresh.new_segments.len();
                 refresh
                     .new_segments
@@ -5567,14 +5878,45 @@ fn hls_cursor_next(
                 refresh.end_list
             ));
             let new = refresh.new_segments.len();
+            let new_durations_us: Vec<u64> = if cursor.live && !refresh.end_list {
+                refresh
+                    .new_segments
+                    .iter()
+                    .map(|segment| {
+                        u64::try_from(segment.duration.as_micros()).unwrap_or(u64::MAX)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             cursor.pending.extend(refresh.new_segments);
             cursor.ended = refresh.end_list;
-            if cursor.live && !cursor.ended && live_playlist_stalled(&mut cursor.live_unchanged_since,
-                new, std::time::Instant::now(), live_stall_limit(cursor.target_duration_secs)) {
-                plx_base::eventlog::log(&format!(
-                    "hls: live playlist unchanged for {}s with no end marker; giving up the read",
-                    live_stall_limit(cursor.target_duration_secs).as_secs()));
-                return Err(HlsExit::Failed(HLS_LIVE_STALLED));
+            if cursor.live && !cursor.ended {
+                let now = std::time::Instant::now();
+                let paused_or_elapsed_changed = {
+                    let is_paused = net.observer.paused() == Some(true);
+                    let clock_elapsed = net
+                        .observer
+                        .pause_clock()
+                        .map(|clock| clock.elapsed)
+                        .unwrap_or(cursor.live_seen_pause_elapsed);
+                    let changed = clock_elapsed != cursor.live_seen_pause_elapsed;
+                    cursor.live_seen_pause_elapsed = clock_elapsed;
+                    is_paused || changed
+                };
+                let _ = observe_live_playlist_refresh(
+                    cursor,
+                    &new_durations_us,
+                    now,
+                    paused_or_elapsed_changed,
+                );
+                if live_playlist_stalled(&mut cursor.live_unchanged_since,
+                    new, now, live_stall_limit(cursor.target_duration_secs)) {
+                    plx_base::eventlog::log(&format!(
+                        "hls: live playlist unchanged for {}s with no end marker; giving up the read",
+                        live_stall_limit(cursor.target_duration_secs).as_secs()));
+                    return Err(HlsExit::Failed(HLS_LIVE_STALLED));
+                }
             }
         }
         if cursor.pending.is_empty() && !cursor.ended {
@@ -5844,6 +6186,7 @@ pub fn hls_stall_abort_outcome(
             video_height: 0,
             video_tail_ns: -1,
             audio_tail_ns: None,
+            video_pts_dropped: 0,
         },
         clock,
         true,
@@ -5971,7 +6314,7 @@ type ActiveMedia = (
 /// The physical read shared by adaptive and fixed HLS. It leaves an aborted
 /// object on the cursor and returns its censored transfer without feeding it.
 fn hls_read_active(
-    cursor: &mut HlsCursor, net: &mut HlsNet, timeline: crate::hls::SegmentTimeline,
+    cursor: &mut HlsCursor, net: &mut HlsNet, timeline: &mut crate::hls::SegmentTimeline,
     prefetched: &mut Option<ActiveMedia>, aq: *mut AuQueue, acodec: &str,
     at_floor: Option<bool>,
 ) -> Result<Option<ActiveMedia>, HlsExit> {
@@ -5982,7 +6325,7 @@ fn hls_read_active(
 }
 
 fn hls_read_active_with<F>(
-    cursor: &mut HlsCursor, net: &mut HlsNet, timeline: crate::hls::SegmentTimeline,
+    cursor: &mut HlsCursor, net: &mut HlsNet, timeline: &mut crate::hls::SegmentTimeline,
     prefetched: &mut Option<ActiveMedia>, aq: *mut AuQueue, at_floor: Option<bool>,
     mut demux: F,
 ) -> Result<Option<ActiveMedia>, HlsExit>
@@ -5990,7 +6333,20 @@ where F: FnMut(&crate::hls::Segment, &crate::hls::InheritedAuth,
     &mut crate::hls::SegmentClock, &mut HlsNet, SegmentAcquisition)
     -> Result<HlsSegmentOutput, HlsExit>,
 {
-    if let Some(round) = prefetched.take() { return Ok(Some(round)); }
+    if let Some(round) = prefetched.take() {
+        if !round.3 {
+            if round.1.video_pts_dropped == 0 {
+                cursor.live_splice_skips.reset();
+            } else if cursor.live
+                && is_continuing_carry(net, &round.0)
+                && cursor.live_splice_skips.try_skip(round.0.duration).is_none()
+            {
+                return Err(HlsExit::Failed(HLS_VIDEO_NO_TIMESTAMP));
+            }
+        }
+        return Ok(Some(round));
+    }
+    let mut deferred_after_backtrack: Vec<crate::hls::Segment> = Vec::new();
     loop {
         let Some(segment) = hls_cursor_next(cursor, aq, net, None)? else { return Ok(None); };
         let mut clock = timeline.begin(segment.duration)
@@ -6001,10 +6357,47 @@ where F: FnMut(&crate::hls::Segment, &crate::hls::InheritedAuth,
             .map(|guard| guard.reserve_ms_at_start).unwrap_or(-1);
         match demux(&segment, &cursor.auth, &mut clock, net, acquisition) {
             Ok(output) => {
-                cursor.live_start_skips_left = 0;
+                if !deferred_after_backtrack.is_empty() {
+                    plx_base::eventlog::log(&format!(
+                        "hls: live start anchored backward onto seg={} with {} deferred cut(s)",
+                        segment.sequence,
+                        deferred_after_backtrack.len(),
+                    ));
+                    for deferred in deferred_after_backtrack {
+                        cursor.pending.push_front(deferred);
+                    }
+                } else if cursor.live_start_skips.active && cursor.live_start_skips.skipped_segments > 0 {
+                    plx_base::eventlog::log(&format!(
+                        "hls: live start primed after skipping {} undecodable cut(s) ({}ms)",
+                        cursor.live_start_skips.skipped_segments,
+                        cursor.live_start_skips.skipped_duration.as_millis(),
+                    ));
+                }
+                cursor.live_pre_cushion.clear();
+                cursor.live_start_skips.exhaust();
+                if output.video_pts_dropped == 0 {
+                    cursor.live_splice_skips.reset();
+                } else if cursor.live
+                    && is_continuing_carry(net, &segment)
+                    && cursor.live_splice_skips.try_skip(segment.duration).is_none()
+                {
+                    return Err(HlsExit::Failed(HLS_VIDEO_NO_TIMESTAMP));
+                }
                 return Ok(Some((segment, output, clock, false)));
             }
-            Err(error) if cursor.skip_live_start(&segment, net, error) => continue,
+            Err(error) if cursor.skip_live_start(&segment, net, &error) => {
+                if let Some(prev) = cursor.live_pre_cushion.pop() {
+                    deferred_after_backtrack.push(segment);
+                    cursor.pending.push_front(prev);
+                } else {
+                    deferred_after_backtrack.clear();
+                }
+                continue;
+            }
+            Err(error) if cursor.skip_live_splice(&segment, net, &error) => {
+                timeline.commit(clock);
+                continue;
+            }
             Err(HlsExit::StallAbort(transfer)) => return Ok(Some(hls_stall_abort_outcome(
                 segment, clock, transfer, stall_reserve_ms, cursor,
             ))),
@@ -6025,7 +6418,7 @@ impl HlsRoundPort<'_> {
                     return Err(HlsExit::Failed("adaptive active round read repeated"));
                 }
                 let Some(media) = hls_read_active(
-                    self.cursor, self.net, *self.timeline, self.prefetched,
+                    self.cursor, self.net, self.timeline, self.prefetched,
                     self.aq, self.acodec, at_floor,
                 )? else { return Ok(ActiveObservation::Ended { round }); };
                 let acquisition = hls_acquisition(&media.1, media.0.duration, self.cursor.declared_bps);
@@ -6039,9 +6432,18 @@ impl HlsRoundPort<'_> {
                     return Err(HlsExit::Failed("adaptive active feed without read"));
                 };
                 if !output.aus.is_empty() {
-                    hls_feed_segment(output, self.aq, self.aqa, self.session)?;
+                    if self.cursor.live {
+                        self.session.media().publish(DemuxEffect::LiveDrawdownUs(
+                            self.cursor.live_drawdown_with_poll_margin_us(),
+                        ));
+                    }
+                    let parked = hls_feed_segment(output, self.aq, self.aqa, self.session, self.first_audio_published)?;
+                    if parked && self.cursor.live {
+                        self.cursor.invalidate_live_publication_anchor();
+                    }
                     self.session.media().publish(DemuxEffect::RecoverySegment {
-                        total_us: output.transfer.total_us, duration: segment.duration,
+                        total_us: output.transfer.total_us,
+                        duration: segment.duration,
                     });
                     self.timeline.commit(*clock);
                 }
@@ -6102,7 +6504,7 @@ fn hls_demux(
     hs: *mut HttpStream,
     transport: DemuxTransport,
     session: &mut dyn DemuxSession,
-) -> Result<(), HlsExit> {
+) -> Result<bool, HlsExit> {
     // The change detector is process-global, so a second playback of the same stream would
     // otherwise log nothing at all. Cleared here rather than on teardown: this is the one place
     // that runs exactly once per HLS demux, whatever ended the previous one.
@@ -6126,17 +6528,27 @@ fn hls_demux(
     // estimate by the exact cumulative interval.
     session.clock_mut().begin_pause_lane(PauseLane::Hls);
     let mut prefetched: Option<ActiveMedia> = None;
+    let mut first_audio_published = false;
 
     loop {
         let Some(adaptive_session) = adaptive.as_mut() else {
             let Some((segment, output, clock, fetch_abandoned)) = hls_read_active(
-                &mut cursor, &mut net, timeline, &mut prefetched, aq, acodec, None,
+                &mut cursor, &mut net, &mut timeline, &mut prefetched, aq, acodec, None,
             )? else { break; };
             let delivered = !output.aus.is_empty();
             if delivered {
-                hls_feed_segment(&output, aq, aqa, session)?;
+                if cursor.live {
+                    session.media().publish(DemuxEffect::LiveDrawdownUs(
+                        cursor.live_drawdown_with_poll_margin_us(),
+                    ));
+                }
+                let parked = hls_feed_segment(&output, aq, aqa, session, &mut first_audio_published)?;
+                if parked && cursor.live {
+                    cursor.invalidate_live_publication_anchor();
+                }
                 session.media().publish(DemuxEffect::RecoverySegment {
-                    total_us: output.transfer.total_us, duration: segment.duration,
+                    total_us: output.transfer.total_us,
+                    duration: segment.duration,
                 });
                 timeline.commit(clock);
             }
@@ -6159,6 +6571,7 @@ fn hls_demux(
             round: None, trial: None, origin,
             cursor: &mut cursor, timeline: &mut timeline,
             prefetched: &mut prefetched, session,
+            first_audio_published: &mut first_audio_published,
             aq, aqa, publication_gate: AqPublicationPort(aq),
             net: &mut net, acodec, current: None, reserve: None,
             source: None, candidate: None, segment: None,
@@ -6166,8 +6579,8 @@ fn hls_demux(
         };
         match adaptive_session.drive_round(off, &mut physical) {
             plx_playback_contract::adaptive::AdaptiveProgress::Continue => continue,
-            plx_playback_contract::adaptive::AdaptiveProgress::Ended
-            | plx_playback_contract::adaptive::AdaptiveProgress::OriginalPublished => break,
+            plx_playback_contract::adaptive::AdaptiveProgress::Ended => return Ok(true),
+            plx_playback_contract::adaptive::AdaptiveProgress::OriginalPublished => return Ok(false),
             plx_playback_contract::adaptive::AdaptiveProgress::Aborted =>
                 return Err(HlsExit::Aborted),
             plx_playback_contract::adaptive::AdaptiveProgress::PhysicalFailure(error) =>
@@ -6176,7 +6589,7 @@ fn hls_demux(
                 return Err(HlsExit::Failed(message)),
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Whether a demux exit that published no access unit is a playback failure — the ONE rule both
@@ -6712,26 +7125,13 @@ pub fn demux(
     path: String,
     acodec: String,
     transport: DemuxTransport,
-    session: Box<dyn DemuxSession>,
+    mut session: Box<dyn DemuxSession>,
     abr: Option<Box<dyn plx_playback_contract::adaptive::AdaptiveSession>>,
     auto_original: Option<Box<dyn plx_playback_contract::adaptive::OriginalSession>>,
     aq: SendPtr<AuQueue>,
     aqa: SendPtr<AuQueue>,
     hs: SendPtr<HttpStream>,
 ) {
-    demux_with_receiver(off, origin, path, acodec, transport, session, abr, auto_original,
-        aq, aqa, hs, crate::receiver::Mode::Standard);
-}
-
-pub(crate) fn demux_with_receiver(
-    off: &plx_base::task::OffFrame, origin: Origin, path: String, acodec: String,
-    transport: DemuxTransport, mut session: Box<dyn DemuxSession>,
-    abr: Option<Box<dyn plx_playback_contract::adaptive::AdaptiveSession>>,
-    auto_original: Option<Box<dyn plx_playback_contract::adaptive::OriginalSession>>,
-    aq: SendPtr<AuQueue>, aqa: SendPtr<AuQueue>, hs: SendPtr<HttpStream>,
-    receiver: crate::receiver::Mode,
-) {
-    use crate::receiver::Mode;
     PUSHED_ANY.store(false, Ordering::Relaxed);
     session.media().publish(DemuxEffect::SideAnchor(None));
     // Refuse rather than read a struct whose shape we do not know (see `boot`). EOF must still be
@@ -6759,7 +7159,7 @@ pub(crate) fn demux_with_receiver(
             hls_demux(off, &origin, &path, &acodec, abr, aq_p, aqa_p, hs_p, transport, session.as_mut())
         }));
         match outcome {
-            Ok(Ok(())) | Ok(Err(HlsExit::Aborted)) => {}
+            Ok(Ok(_)) | Ok(Err(HlsExit::Aborted)) => {}
             Ok(Err(HlsExit::Failed(why))) => {
                 session.media().record(&format!("hls: demux failed: {why}"));
                 for effect in hls_failure_effects(why, PUSHED_ANY.load(Ordering::Relaxed)) {
@@ -6787,6 +7187,9 @@ pub(crate) fn demux_with_receiver(
             Err(_) => {
                 session.media().record("hls: demux panicked");
                 session.media().publish(DemuxEffect::FailFault(DemuxFault::DemuxPanicked));
+                if PUSHED_ANY.load(Ordering::Relaxed) {
+                    session.media().publish(DemuxEffect::IoFailed);
+                }
             }
         }
         if unproductive_exit_failed(PUSHED_ANY.load(Ordering::Relaxed), unsafe {
@@ -6794,8 +7197,13 @@ pub(crate) fn demux_with_receiver(
         }) {
             session.media().publish(DemuxEffect::FailFault(DemuxFault::NoAccessUnits));
         }
-        crate::aq::aq_set_eof(aq_p);
-        crate::aq::aq_set_eof(aqa_p);
+        if matches!(outcome, Ok(Ok(true))) {
+            crate::aq::aq_set_eof(aq_p);
+            crate::aq::aq_set_eof(aqa_p);
+        } else {
+            crate::aq::aq_set_stopped(aq_p);
+            crate::aq::aq_set_stopped(aqa_p);
+        }
         session.media().record("hls: segmented demux ended");
         return;
     }
@@ -6835,6 +7243,7 @@ pub(crate) fn demux_with_receiver(
     // libavformat may have left broken, and a one-off leak on a path that is meant never to run is
     // cheaper than a segfault. The session ends here either way.
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut reached_eof = false;
         // Run-once breakable block, NOT a retry loop: every `break` below is an early exit to the
         // EOF/cleanup tail after it. It used to be a real loop that reopened the whole
         // AVFormatContext on a fresh URL, which is how a direct-play seek was supposed to reach its
@@ -7084,20 +7493,6 @@ pub(crate) fn demux_with_receiver(
                 };
                 // Native DTS: the set's own decoder takes the core. Not when the Load declared the lossy PCM,
                 // which is the app decoding DTS itself (`pcm_dec` below, `Caps::app_decodes_lossy_track`).
-                let mut dts_hbr = crate::receiver::DtsHd::default();
-                let mut mat = crate::receiver::Mat::default();
-                if receiver != Mode::Standard {
-                    let expected: &[u8] = if receiver == Mode::HbrTrueHd { b"truehd" } else { b"dts" };
-                    if ai < 0 || std::ffi::CStr::from_ptr(avcodec_get_name(
-                        (*stream_codecpar(*streams.add(ai as usize))).codec_id
-                    )).to_bytes() != expected {
-                        session.media().record("ff: receiver passthrough source codec did not match the Load");
-                        session.media().publish(DemuxEffect::Failed);
-                        avformat_close_input(&mut fmt);
-                        free_avio(avio);
-                        break;
-                    }
-                }
                 let dts_audio = ai >= 0 && !pcm_lossy() && std::ffi::CStr::from_ptr(avcodec_get_name(
                     (*stream_codecpar(*streams.add(ai as usize))).codec_id
                 )).to_bytes() == b"dts";
@@ -7113,7 +7508,7 @@ pub(crate) fn demux_with_receiver(
                 // panel plays the wrong pitch. Not at a speed: that session's Load declares the
                 // speed decoder's own PCM (`engine::app_pcm_for_rate`), `SpeedDecoder` below decodes
                 // it too, and the two must never both decode one stream.
-                let app_decoded = if ai >= 0 && receiver == Mode::Standard {
+                let app_decoded = if ai >= 0 {
                     let name = std::ffi::CStr::from_ptr(avcodec_get_name(
                         (*stream_codecpar(*streams.add(ai as usize))).codec_id
                     )).to_string_lossy();
@@ -7128,7 +7523,7 @@ pub(crate) fn demux_with_receiver(
                 // The Load said PCM but this stream has no app decoder (float or 8-bit LPCM under
                 // PMS's `pcm`): refuse it the way an open refusal ends. Fed raw, the TV would play
                 // it as the declared S16/S32 — noise, with no error to recover from.
-                if ai >= 0 && receiver == Mode::Standard && pcm_load_feeds_raw(
+                if ai >= 0 && pcm_load_feeds_raw(
                     pcm_out().is_some(), FEED_AUDIO.load(Ordering::Relaxed), app_decoded.is_some(),
                 ) {
                     let name = std::ffi::CStr::from_ptr(avcodec_get_name(
@@ -7187,21 +7582,6 @@ pub(crate) fn demux_with_receiver(
                 } else {
                     None
                 };
-                // Opus goes to the television's own decoder (`ff_native_audio.rs`; its header travels
-                // in the Load). What is fed natively is recorded for the player, which learns a
-                // refusal from it. FLAC, ALAC and LPCM are decoded in the app (`pcm_dec`) and are not native.
-                if ai >= 0 && FEED_AUDIO.load(Ordering::Relaxed) && speed_dec.is_none() {
-                    let acp = stream_codecpar(*streams.add(ai as usize));
-                    let aname = std::ffi::CStr::from_ptr(avcodec_get_name((*acp).codec_id)).to_string_lossy().into_owned();
-                    if let Some(kind) = native_audio::Kind::from_ffmpeg_name(&aname) {
-                        let channels = u32::try_from((*acp).ch_layout.nb_channels).unwrap_or(0);
-                        session.media().record(&format!(
-                            "ff: {aname} fed to the TV's own decoder (channels={channels} rate={})",
-                            (*acp).sample_rate
-                        ));
-                        native_audio::publish_fed(kind, channels);
-                    }
-                }
                 let dur = fmt_duration(fmt);
                 if dur > 0 {
                     session.media().publish(DemuxEffect::DurationNs(dur.saturating_mul(1000)));
@@ -7325,6 +7705,30 @@ pub(crate) fn demux_with_receiver(
                     avformat_close_input(&mut fmt);
                     free_avio(avio);
                     break;
+                }
+                // Opus and native DTS go to the television's own decoder (`ff_native_audio.rs`): record
+                // only after framing / LoadMismatch guards pass and never when the app is decoding PCM
+                // or running off 1x speed, so app-decoded DTS never triggers a native decoder refusal.
+                if ai >= 0 {
+                    let acp = stream_codecpar(*streams.add(ai as usize));
+                    let aname = std::ffi::CStr::from_ptr(avcodec_get_name((*acp).codec_id))
+                        .to_string_lossy()
+                        .into_owned();
+                    if let Some(kind) = native_audio_fed_for(
+                        &aname,
+                        FEED_AUDIO.load(Ordering::Relaxed),
+                        pcm_out().is_some(),
+                        pcm_dec.is_some(),
+                        speed_permille == crate::shared::RATE_NORMAL,
+                        speed_dec.is_some(),
+                    ) {
+                        let channels = u32::try_from((*acp).ch_layout.nb_channels).unwrap_or(0);
+                        session.media().record(&format!(
+                            "ff: {aname} fed to the TV's own decoder (channels={channels} rate={})",
+                            (*acp).sample_rate
+                        ));
+                        native_audio::publish_fed(kind, channels);
+                    }
                 }
                 // WHAT THE STREAM ACTUALLY IS, not just what it is called. `codec=hevc` is the same
                 // four letters for an SDR file, an HDR10 file, a Dolby Vision Profile 8.1 file whose
@@ -7563,6 +7967,7 @@ pub(crate) fn demux_with_receiver(
                         // Genuine end of stream, teardown, or an unrecovered I/O error published by
                         // `frame_read_failed`. NOT an app seek — that is serviced at the top of this
                         // loop and never surfaces as a read error.
+                        reached_eof = !state.io_failed && !crate::aq::aq_is_aborted(aq_p);
                         if let Some((au_pts, au)) = pcm_batch.as_mut().and_then(|b| b.take()) {
                             crate::aq::aq_push_gated(
                                 aqa_p, au.as_ptr(), au.len() as c_int, au_pts, 1, 2, audio_push_gate(aq_p, headroom.video_reach_ns()),
@@ -7741,6 +8146,9 @@ pub(crate) fn demux_with_receiver(
                         );
                         av_packet_unref(pkt);
                         if pushed != 0 {
+                            if !crate::aq::aq_is_aborted(aq_p) {
+                                session.media().publish(DemuxEffect::IoFailed);
+                            }
                             break;
                         }
                         PUSHED_ANY.store(true, Ordering::Relaxed);
@@ -7769,38 +8177,6 @@ pub(crate) fn demux_with_receiver(
                                 }
                             }
                             rv
-                        } else if receiver != Mode::Standard {
-                            let raw = if (*pkt).data.is_null() || (*pkt).size <= 0 {
-                                &[]
-                            } else {
-                                std::slice::from_raw_parts((*pkt).data, (*pkt).size as usize)
-                            };
-                            let packed = match receiver {
-                                Mode::DtsCore => dts_core_packet(raw)
-                                    .and_then(|core| crate::receiver::dts_iec61937(&core))
-                                    .map(|burst| vec![(pts, burst)]).ok_or(()),
-                                Mode::HbrDts => dts_core_packet(raw).ok_or(())
-                                    .and_then(|core| dts_hbr.push(raw, &core, pts))
-                                    .map(|chunk| chunk.into_iter().collect()),
-                                Mode::HbrTrueHd => mat.au(raw, pts),
-                                Mode::Standard => unreachable!(),
-                            };
-                            let Ok(packed) = packed else {
-                                session.media().record("ff: unsupported or incomplete receiver audio packet");
-                                session.media().publish(DemuxEffect::FailFault(DemuxFault::DtsCoreMissing));
-                                session.media().publish(DemuxEffect::IoFailed);
-                                av_packet_unref(pkt);
-                                break;
-                            };
-                            let mut result = 0;
-                            for (time, chunk) in packed {
-                                result = crate::aq::aq_push_gated(
-                                    aqa_p, chunk.as_ptr(), chunk.len() as c_int, time, 1, 2, gate,
-                                    || state.drain_wire(),
-                                );
-                                if result != 0 { break; }
-                            }
-                            result
                         } else if aac_adts.is_some() {
                             // one 7-byte ADTS header so LG's decoder can frame the AAC: added to the raw
                             // frames of Matroska/MP4, not stacked on a transport stream's own (#1084)
@@ -7881,6 +8257,9 @@ pub(crate) fn demux_with_receiver(
                             break;
                         }
                         if pushed != 0 {
+                            if !crate::aq::aq_is_aborted(aq_p) && !crate::aq::aq_is_aborted(aqa_p) {
+                                session.media().publish(DemuxEffect::IoFailed);
+                            }
                             break;
                         }
                         let step = headroom.after_audio(pts);
@@ -7967,6 +8346,7 @@ pub(crate) fn demux_with_receiver(
             }
             break;
         }
+        reached_eof
     })); // end panic barrier. The body above is deliberately NOT re-indented into the closure: a
     // ~340-line whitespace diff would bury every real change this file ever gets again.
 
@@ -8006,8 +8386,13 @@ pub(crate) fn demux_with_receiver(
         session.media().record("ff: demux produced no access units — treating as a failure");
         session.media().publish(DemuxEffect::FailFault(DemuxFault::NoAccessUnits));
     }
-    crate::aq::aq_set_eof(aq_p);
-    crate::aq::aq_set_eof(aqa_p); // EOF on the audio lane too
+    if matches!(outcome, Ok(true) | Err(_)) {
+        crate::aq::aq_set_eof(aq_p);
+        crate::aq::aq_set_eof(aqa_p); // EOF on the audio lane too
+    } else {
+        crate::aq::aq_set_stopped(aq_p);
+        crate::aq::aq_set_stopped(aqa_p);
+    }
     session.media().record("ff: demux ended");
 }
 
@@ -8023,3 +8408,48 @@ mod packet_framing_tests;
 #[cfg(test)]
 #[path = "ff_hls_live_tests.rs"]
 mod hls_live_tests;
+
+/// Pure gate deciding whether a demuxed audio stream is natively fed to Starfish (`Opus` / `Dts`)
+/// rather than decoded to PCM by the app (`pcm_out` / `pcm_dec`) or time-stretched off 1x.
+fn native_audio_fed_for(
+    codec_name: &str,
+    feed_audio: bool,
+    pcm_declared: bool,
+    has_pcm_dec: bool,
+    normal_rate: bool,
+    has_speed_dec: bool,
+) -> Option<native_audio::Kind> {
+    if !feed_audio || pcm_declared || has_pcm_dec || !normal_rate || has_speed_dec {
+        return None;
+    }
+    native_audio::Kind::from_ffmpeg_name(codec_name)
+}
+
+#[cfg(test)]
+mod native_audio_fed_tests {
+    use super::{native_audio, native_audio_fed_for};
+
+    #[test]
+    fn native_audio_fed_for_gates_on_pcm_rate_and_codec() {
+        assert_eq!(
+            native_audio_fed_for("opus", true, false, false, true, false),
+            Some(native_audio::Kind::Opus)
+        );
+        assert_eq!(
+            native_audio_fed_for("dts", true, false, false, true, false),
+            Some(native_audio::Kind::Dts)
+        );
+        for other in ["ac3", "eac3", "aac", "flac", "pcm_s16le", "dca", ""] {
+            assert_eq!(
+                native_audio_fed_for(other, true, false, false, true, false),
+                None,
+                "{other:?}"
+            );
+        }
+        assert_eq!(native_audio_fed_for("dts", false, false, false, true, false), None);
+        assert_eq!(native_audio_fed_for("dts", true, true, false, true, false), None);
+        assert_eq!(native_audio_fed_for("dts", true, false, true, true, false), None);
+        assert_eq!(native_audio_fed_for("dts", true, false, false, false, false), None);
+        assert_eq!(native_audio_fed_for("dts", true, false, false, true, true), None);
+    }
+}

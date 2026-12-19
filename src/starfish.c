@@ -11,16 +11,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__arm__) && defined(__linux__)
-int plx_receiver_ioctl(int fd, unsigned long request, unsigned long arg);
-
-/* Forward ARM's r2 unchanged, including for calls without an ioctl argument. */
-int plx_ioctl_entry(int fd, unsigned long request, unsigned long arg) __asm__("ioctl");
-int plx_ioctl_entry(int fd, unsigned long request, unsigned long arg) {
-    return plx_receiver_ioctl(fd, request, arg);
-}
-#endif
-
 extern FILE *elogf;   /* the event log (owned by the boot shim) */
 
 /* ---- LG StarfishMediaAPIs (libplayerAPIs): mangled C++ symbols. `this` is an
