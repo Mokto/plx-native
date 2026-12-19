@@ -120,17 +120,23 @@ struct ActiveEntry<S> {
 }
 
 struct WatchInner<S> {
-    current_token: Option<u64>,
+    high_water: u64,
+    starting_token: Option<u64>,
     active: Option<ActiveEntry<S>>,
 }
 
-/// Single-mutex owner of the active sound-output watch and its ownership token.
+/// Single-mutex owner of the active sound-output watch and its monotonic ownership token.
 ///
-/// The mutex is NEVER held across blocking LS2 startup: `begin_start(token)` claims `current_token`
-/// and retires any older handle, blocking startup runs unlocked, and `finish_start(token, ...)`
-/// installs the handle ONLY if `current_token == Some(token)` (otherwise dropping the newly started
-/// handle immediately outside the lock). `stop(token)` only touches state owned by `token`, so a
-/// late stop from an older generation can never clobber a newer live watch.
+/// The mutex is NEVER held across blocking LS2 startup:
+/// - `begin_start(token)` rejects any stale or already-cancelled token (`token == 0 || token <= high_water`)
+///   without touching the live watch or calling LS2; otherwise it advances `high_water = token`,
+///   records `starting_token = Some(token)`, and drops any older handle outside the lock.
+/// - Blocking LS2 startup runs unlocked.
+/// - `finish_start(token, ...)` installs the handle ONLY if `high_water == token && starting_token == Some(token)`
+///   (otherwise dropping the newly started handle immediately outside the lock).
+/// - `stop(token)` advances `high_water` if `token > high_water` (so a not-yet-entered `start(token)`
+///   will be rejected), clears `starting_token` if it matches `token`, and drops `active` ONLY if
+///   `active.token == token` (never touching a handle owned by another token).
 struct WatchSlot<S> {
     inner: Mutex<WatchInner<S>>,
 }
@@ -139,25 +145,33 @@ impl<S> WatchSlot<S> {
     const fn new() -> Self {
         Self {
             inner: Mutex::new(WatchInner {
-                current_token: None,
+                high_water: 0,
+                starting_token: None,
                 active: None,
             }),
         }
     }
 
-    fn begin_start(&self, token: u64) {
+    /// Claim ownership for `token` ahead of blocking LS2 startup. Returns `false` if `token` is
+    /// zero, stale (`<= high_water`), or already cancelled by an earlier `stop(token)`.
+    fn begin_start(&self, token: u64) -> bool {
         let prev = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            guard.current_token = Some(token);
+            if token == 0 || token <= guard.high_water {
+                return false;
+            }
+            guard.high_water = token;
+            guard.starting_token = Some(token);
             guard.active.take()
         };
         drop(prev);
+        true
     }
 
     fn fail_start(&self, token: u64) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.current_token == Some(token) {
-            guard.current_token = None;
+        if guard.starting_token == Some(token) {
+            guard.starting_token = None;
         }
     }
 
@@ -186,7 +200,8 @@ impl<S> WatchSlot<S> {
 
         let rejected = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if guard.current_token == Some(token) {
+            if guard.high_water == token && guard.starting_token == Some(token) {
+                guard.starting_token = None;
                 guard.active = Some(ActiveEntry {
                     token,
                     sub,
@@ -210,10 +225,16 @@ impl<S> WatchSlot<S> {
     }
 
     fn stop(&self, token: u64) {
+        if token == 0 {
+            return;
+        }
         let dropped = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if guard.current_token == Some(token) {
-                guard.current_token = None;
+            if token > guard.high_water {
+                guard.high_water = token;
+            }
+            if guard.starting_token == Some(token) {
+                guard.starting_token = None;
             }
             if guard.active.as_ref().is_some_and(|a| a.token == token) {
                 guard.active.take()
@@ -242,10 +263,6 @@ impl<S> WatchSlot<S> {
                             .map_or(WatchStatus::Unchanged, WatchStatus::Active);
                     }
                     SubPoll::Closed => {
-                        let tok = active.token;
-                        if guard.current_token == Some(tok) {
-                            guard.current_token = None;
-                        }
                         dropped = guard.active.take();
                         break WatchStatus::Disconnected;
                     }
@@ -274,10 +291,6 @@ impl<S> WatchSlot<S> {
                             } else {
                                 "sound watch: notification unreadable — failing closed"
                             });
-                            let tok = active.token;
-                            if guard.current_token == Some(tok) {
-                                guard.current_token = None;
-                            }
                             dropped = guard.active.take();
                             break WatchStatus::Refused;
                         }
@@ -308,7 +321,9 @@ mod live {
     static WATCH: WatchSlot<Subscription> = WatchSlot::new();
 
     pub(super) fn start(token: u64) -> WatchStart {
-        WATCH.begin_start(token);
+        if !WATCH.begin_start(token) {
+            return WatchStart::Unavailable;
+        }
         let major = plx_os::tv::device::info().major;
         let Some((uri, payload, parser)) = watch_target(major) else {
             WATCH.fail_start(token);
@@ -557,6 +572,39 @@ mod tests {
         // Stopping token 3 releases it cleanly.
         watch.stop(3);
         assert_eq!(drops3.load(Ordering::SeqCst), 1);
+        assert_eq!(watch.poll(), WatchStatus::Disconnected);
+    }
+
+    #[test]
+    fn stale_older_start_and_pre_cancelled_newer_start_preserve_live_watch() {
+        let watch = WatchSlot::<FakeSub>::new();
+        let drops2 = Arc::new(AtomicUsize::new(0));
+
+        // Token 2 starts and installs cleanly.
+        assert!(watch.begin_start(2));
+        let (sub2, _) = FakeSub::new(Arc::clone(&drops2));
+        assert_eq!(
+            watch.finish_start(2, sub2, parse_active_output, &active_json("external_arc"), 1),
+            WatchStart::Active("external_arc".into())
+        );
+
+        // (a) Stale older worker calling begin_start(1) after token 2 is rejected without touching watch 2.
+        assert!(!watch.begin_start(1), "stale token <= high_water must be rejected before LS2");
+        assert!(!watch.begin_start(0), "zero token must always be rejected");
+        assert_eq!(drops2.load(Ordering::SeqCst), 0);
+        assert_eq!(watch.poll(), WatchStatus::Unchanged);
+
+        // (b) Pre-cancelling token 3 via stop(3) BEFORE begin_start(3) arrives rejects token 3
+        //     without disturbing watch 2.
+        watch.stop(3);
+        assert_eq!(drops2.load(Ordering::SeqCst), 0, "stop(3) must not touch watch 2");
+        assert_eq!(watch.poll(), WatchStatus::Unchanged);
+        assert!(!watch.begin_start(3), "pre-cancelled token 3 must be rejected when it arrives");
+        assert_eq!(drops2.load(Ordering::SeqCst), 0);
+        assert_eq!(watch.poll(), WatchStatus::Unchanged);
+
+        watch.stop(2);
+        assert_eq!(drops2.load(Ordering::SeqCst), 1);
         assert_eq!(watch.poll(), WatchStatus::Disconnected);
     }
 }

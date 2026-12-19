@@ -8695,6 +8695,18 @@ pub fn defer_receiver_withdrawal(ps: &mut PlaybackSession, why: &'static str) {
     ));
 }
 
+/// Abandon a deferred receiver withdrawal when the in-flight native `Load` times out or fails
+/// before returning, so the pump can hand off to the regular `load_failed` / timeout path instead
+/// of staying in `Connecting` forever.
+pub fn abandon_receiver_withdrawal(ps: &mut PlaybackSession, why: &'static str) {
+    if let Some(token) = ps.receiver_watch_token.take() {
+        plx_os::tv::sound::stop_watch(token);
+    }
+    if ps.receiver_state.is_watch_active() || ps.receiver_state.pending_withdrawal().is_some() {
+        ps.receiver_state = super::receiver::ReceiverState::Refused { why };
+    }
+}
+
 /// Update the active receiver output name while staying on a valid receiver output.
 pub fn update_receiver_output(ps: &mut PlaybackSession, new_output: String) {
     if let super::receiver::ReceiverState::Planned { plan, output, .. } = &mut ps.receiver_state {
@@ -17365,7 +17377,7 @@ mod companion_coderabbit_tests {
         set_carried_audio_for_test(&mut ps, dts_1);
         set_receiver_state_for_test(
             &mut ps,
-            super::receiver::ReceiverState::Planned {
+            crate::route::receiver::ReceiverState::Planned {
                 plan: ReceiverAudioPlan::DtsCore { output: "external_arc".into() },
                 output: "external_arc".into(),
                 pref: ReceiverAudio::DtsCore,
@@ -17408,7 +17420,7 @@ mod companion_coderabbit_tests {
         ps.accept_requested_rate(1250);
         assert_eq!(
             withdraw_receiver(&mut ps, "switched to tv_speaker off 1x"),
-            super::receiver::ReceiverWithdrawal::RebuildServer
+            crate::route::receiver::ReceiverWithdrawal::RebuildServer
         );
     }
 }

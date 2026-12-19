@@ -232,7 +232,7 @@ mod watch_test_support {
     struct SpyState {
         start: StartMock,
         poll: PollMock,
-        current_token: Option<u64>,
+        high_water: u64,
         active_token: Option<u64>,
         starts: u32,
         stops: u32,
@@ -253,7 +253,7 @@ mod watch_test_support {
             *SPY.lock().unwrap_or_else(|e| e.into_inner()) = Some(SpyState {
                 start,
                 poll,
-                current_token: None,
+                high_water: 0,
                 active_token: None,
                 starts: 0,
                 stops: 0,
@@ -299,8 +299,11 @@ mod watch_test_support {
     pub(super) fn try_start(token: u64) -> Option<WatchStart> {
         let mut g = SPY.lock().unwrap_or_else(|e| e.into_inner());
         let s = g.as_mut()?;
+        if token == 0 || token <= s.high_water {
+            return Some(WatchStart::Unavailable);
+        }
         s.starts += 1;
-        s.current_token = Some(token);
+        s.high_water = token;
         let reply = match s.start {
             StartMock::Active(o) => {
                 s.active_token = Some(token);
@@ -325,15 +328,19 @@ mod watch_test_support {
     pub(super) fn try_stop(token: u64) -> bool {
         let mut g = SPY.lock().unwrap_or_else(|e| e.into_inner());
         let Some(s) = g.as_mut() else { return false };
-        let matched_current = s.current_token == Some(token);
-        let matched_active = s.active_token == Some(token);
-        if matched_current {
-            s.current_token = None;
+        if token == 0 {
+            s.stale_stops += 1;
+            return true;
         }
+        let pre_cancel = token > s.high_water;
+        if pre_cancel {
+            s.high_water = token;
+        }
+        let matched_active = s.active_token == Some(token);
         if matched_active {
             s.active_token = None;
         }
-        if matched_current || matched_active {
+        if matched_active || pre_cancel {
             s.stops += 1;
         } else {
             s.stale_stops += 1;

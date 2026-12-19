@@ -625,12 +625,19 @@ fn maybe_withdraw_receiver(
         return false;
     };
     if !ps.readout().raw().load.load_thread_finished {
+        if ps.readout().raw().flags.load_failed {
+            crate::route::abandon_receiver_withdrawal(ps, reason);
+            return false;
+        }
         if pending_why.is_none() {
             crate::route::defer_receiver_withdrawal(ps, reason);
         }
         let load = pa.tick_feed_load(now, crate::route::uses_hls_transport(ps), SPEED_AUDIO_DEADLINE_MS);
         if let Some(timeout) = load.timeout {
             note_load_timeout(timeout);
+            pa.publish_feed_attempt_view(ps);
+            crate::route::abandon_receiver_withdrawal(ps, reason);
+            return false;
         }
         hold_connecting_state(ps, true);
         return true;
@@ -2418,6 +2425,13 @@ mod flight_tests {
             let mut ps = crate::route::PlaybackSession::IDLE;
             let flight = FlightRig::start_direct(&mut ps, Duration::from_millis(delay_ms));
             Rig::on(ps, flight)
+        }
+
+        /// [`Rig::direct`] with a pending Rust Load-return gate (`load_returned == false`).
+        fn direct_load_return_pending(delay_ms: u64) -> Rig {
+            let mut ps = crate::route::PlaybackSession::IDLE;
+            let flight = FlightRig::start_direct(&mut ps, Duration::from_millis(delay_ms));
+            Rig::on_with_load_return(ps, flight, false)
         }
 
         /// [`Rig::direct`] a cold Auto Original: the watched source that never opened.
@@ -5995,6 +6009,85 @@ mod flight_tests {
         assert_eq!(rig.flight.decisions(), 1);
         let replacement = rig.flight.decision_requests().first().cloned().unwrap_or_default();
         assert!(!replacement.contains("dca"), "no DTS admission on fallback: {replacement}");
+    }
+
+    #[test]
+    fn off_receiver_watch_while_load_pending_timeout_leaves_connecting() {
+        use plx_os::devcaps::Caps;
+        use plx_os::tv::sound::{PollMock, ReceiverOffer, StartMock, WatchSpyGuard};
+        use plx_playback_contract::feed::ReceiverAudioPlan;
+        use plx_plex::plex::session::ReceiverAudio;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let mut rig = Rig::direct_load_return_pending(150);
+        let epoch = engine_epoch(&mut rig).expect("live engine");
+        let spy = WatchSpyGuard::install(StartMock::Active("external_arc"), PollMock::Unchanged);
+        let tok = plx_os::tv::sound::next_watch_token();
+        assert_eq!(
+            plx_os::tv::sound::start_watch(tok),
+            plx_os::tv::sound::WatchStart::Active("external_arc".into())
+        );
+        let start_caps = Arc::new(Caps::assumed());
+        rig.flight.begin_attempt(&rig.ps);
+        FlightRig::plan_on(&mut rig.ps, start_caps);
+        FlightRig::declare_audio(&mut rig.ps, "dca", 6);
+        crate::route::set_receiver_watch_token_for_test(&mut rig.ps, Some(tok));
+        crate::route::set_receiver_state_for_test(
+            &mut rig.ps,
+            crate::route::receiver::ReceiverState::Planned {
+                plan: ReceiverAudioPlan::DtsCore { output: "external_arc".into() },
+                output: "external_arc".into(),
+                pref: ReceiverAudio::DtsCore,
+                offer: ReceiverOffer::DtsCore,
+            },
+        );
+
+        struct ReleaseOnDrop(Arc<AtomicBool>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let release_load = Arc::new(AtomicBool::new(false));
+        let _release_guard = ReleaseOnDrop(Arc::clone(&release_load));
+        let release_worker = Arc::clone(&release_load);
+        {
+            let mut eng = rig.pa.engine().expect("live engine");
+            eng.stage = plx_play_feed::shared::Stage::Loading;
+            eng.load_th = Some(std::thread::spawn(move || {
+                while !release_worker.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }));
+        }
+
+        // Output switches away while Load is still stuck: enters PendingWithdraw without blocking.
+        spy.set_poll(PollMock::Active("tv_speaker"));
+        rig.frame();
+        assert!(crate::route::receiver_withdrawal_pending(&rig.ps).is_some());
+        assert_eq!(
+            crate::player::state(&rig.ps),
+            crate::player::PlaybackState::Connecting
+        );
+
+        // Expire the 20 s native Load budget while `load_th` is still blocked: the frame must
+        // hand off to `load_failed` / timeout handling and leave `Connecting`, never looping forever.
+        assert!(FEED_SHARED.test_backdate_native_load_issued(epoch, Duration::from_secs(21)));
+        rig.frame();
+        assert!(
+            crate::route::receiver_withdrawal_pending(&rig.ps).is_none(),
+            "PendingWithdraw must be abandoned when the native Load budget expires"
+        );
+        assert!(
+            FEED_SHARED.load_timed_out.load(Acquire),
+            "20 s Load timeout must be surfaced"
+        );
+        assert_ne!(
+            crate::player::state(&rig.ps),
+            crate::player::PlaybackState::Connecting,
+            "playback must leave Connecting when Load times out during PendingWithdraw"
+        );
     }
 }
 

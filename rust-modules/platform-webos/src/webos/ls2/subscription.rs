@@ -193,7 +193,9 @@ fn run(
         unsafe { LSErrorFree(&mut error) };
         plx_base::eventlog::log(&format!("ls2sub: LSCall failed ({msg})"));
         finish_with_error(&shared, SubFail::Setup);
-        let _ = registration.unregister();
+        if !registration.unregister() {
+            std::mem::forget(registration);
+        }
         return;
     }
 
@@ -221,10 +223,11 @@ fn run(
         pump(&registration);
     }
 
-    if let Err(msg) = registration.unregister() {
-        plx_base::eventlog::log(&format!(
-            "ls2sub: LSUnregister failed ({msg}); leaking registration and callback context"
-        ));
+    let released = registration.unregister();
+    if !released {
+        plx_base::eventlog::log(
+            "ls2sub: LSUnregister failed; leaking registration and callback context",
+        );
         std::mem::forget(ctx);
         std::mem::forget(registration);
     }
