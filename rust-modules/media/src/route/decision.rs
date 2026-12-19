@@ -12053,8 +12053,77 @@ fn start_receiver_watch_for_gen(gen: u32) -> (Option<u64>, plx_os::tv::sound::Wa
     (Some(token), watch)
 }
 
+/// Regrade any saved `auto_original` direct-play candidate on `plan` against non-receiver caps
+/// before dropping the resolve's sound-output watch.
+///
+/// Under `Quality::Auto`, `build_stream` may admit a receiver-only DTS track for the saved
+/// `auto_original` candidate and then start playback on HLS (`!plan.tsession.is_empty()`). When
+/// `finalize_resolve_receiver_watch` drops the watch on that non-direct plan, the installed
+/// session runs with `ReceiverState::Off` (no receiver passthrough). Without regrading here, a
+/// later ABR climb back to Original would treat the saved candidate as `feeds_part()` and open
+/// raw native `"DTS"` direct play on a TV without a DTS decoder.
+fn regrade_plan_original_without_receiver(caps: &plx_os::devcaps::Caps, plan: &mut Plan) {
+    let Some(candidate) = plan.auto_original.as_ref() else {
+        return;
+    };
+    if !candidate.feeds_part() {
+        return;
+    }
+    let stripped;
+    let non_receiver = if caps.receiver == plx_os::devcaps::ReceiverAdmission::NONE {
+        caps
+    } else {
+        stripped = caps
+            .clone()
+            .with_receiver_admission(plx_os::devcaps::ReceiverAdmission::NONE);
+        &stripped
+    };
+    if let Some(carried) = candidate.audio.clone() {
+        let dp = audio_direct_plays_with(
+            non_receiver,
+            plan.direct_play_mode,
+            &carried.codec,
+            carried.channels,
+            carried.sample_rate,
+        );
+        if let Some(candidate) = plan.auto_original.as_mut() {
+            if !candidate.retarget_audio(&carried, dp) {
+                plan.auto_original = None;
+                plan.original_declined = Some(OriginalDeclined::TrackPickDropped);
+            }
+        }
+        return;
+    }
+    // Server-default candidate (`candidate.audio == None`): grade the resolved audio track if
+    // known, else fall back to `plan.src_acodec`.
+    let dp = if let Some(carried) = plan.audio.as_ref().filter(|a| !a.codec.is_empty()) {
+        audio_direct_plays_with(
+            non_receiver,
+            plan.direct_play_mode,
+            &carried.codec,
+            carried.channels,
+            carried.sample_rate,
+        )
+    } else if !plan.src_acodec.is_empty() {
+        audio_direct_plays_with(non_receiver, plan.direct_play_mode, &plan.src_acodec, 0, 0)
+    } else {
+        true
+    };
+    if !dp {
+        if let Some(candidate) = plan.auto_original.as_mut() {
+            if candidate.dovi.base_layer_unusable() {
+                plan.auto_original = None;
+                plan.original_declined = Some(OriginalDeclined::TrackPickDropped);
+            } else {
+                candidate.audio_converted = true;
+            }
+        }
+    }
+}
+
 /// Attach the resolved receiver plan and watch token to `plan` when resolve `gen` is still
-/// current and produced a Feed direct-play plan; otherwise release `watch_token` cleanly.
+/// current and produced a Feed direct-play plan; otherwise regrade any saved `auto_original`
+/// candidate against non-receiver caps and release `watch_token` cleanly.
 fn finalize_resolve_receiver_watch(
     gen: u32,
     watch_token: Option<u64>,
@@ -12062,6 +12131,7 @@ fn finalize_resolve_receiver_watch(
     receiver_audio: plx_plex::plex::session::ReceiverAudio,
     receiver_offer: plx_os::tv::sound::ReceiverOffer,
     requested_rate_permille: i32,
+    caps: &plx_os::devcaps::Caps,
     plan: &mut Plan,
 ) {
     let Some(token) = watch_token else {
@@ -12097,6 +12167,7 @@ fn finalize_resolve_receiver_watch(
             return;
         }
     }
+    regrade_plan_original_without_receiver(caps, plan);
     plx_os::tv::sound::stop_watch(token);
 }
 
@@ -13018,6 +13089,7 @@ fn request_play_with_queue(
             quality: env.quality,
             rate_permille: env.requested_rate_permille,
         };
+        let base_caps = std::sync::Arc::clone(&env.caps);
         let mut receiver_watch_token: Option<u64> = None;
         let mut receiver_output_confirmed: Option<String> = None;
         if live_ready
@@ -13071,6 +13143,7 @@ fn request_play_with_queue(
             env.receiver_audio,
             env.receiver_offer,
             env.requested_rate_permille,
+            &base_caps,
             &mut plan,
         );
         let landing = super::resolve_mailbox::PlayLanding {
@@ -17182,6 +17255,7 @@ mod companion_coderabbit_tests {
             direct_play_mode: DirectPlayMode::Auto,
             ..Default::default()
         };
+        let base_caps = plx_os::devcaps::Caps::assumed();
         finalize_resolve_receiver_watch(
             gen1,
             Some(tok1),
@@ -17189,6 +17263,7 @@ mod companion_coderabbit_tests {
             ReceiverAudio::DtsCore,
             ReceiverOffer::DtsCore,
             plx_playback_contract::RATE_NORMAL,
+            &base_caps,
             &mut plan1,
         );
         assert_eq!(plan1.receiver_watch_token, None);
@@ -17224,6 +17299,7 @@ mod companion_coderabbit_tests {
             ReceiverAudio::DtsCore,
             ReceiverOffer::DtsCore,
             plx_playback_contract::RATE_NORMAL,
+            &base_caps,
             &mut plan2,
         );
         assert_eq!(spy.counts(), (2, 2), "late finalize must not double-stop");
@@ -17264,6 +17340,7 @@ mod companion_coderabbit_tests {
             direct_play_mode: DirectPlayMode::Auto,
             ..Default::default()
         };
+        let base_caps = plx_os::devcaps::Caps::assumed();
         finalize_resolve_receiver_watch(
             gen1,
             Some(tok1),
@@ -17271,6 +17348,7 @@ mod companion_coderabbit_tests {
             ReceiverAudio::DtsCore,
             ReceiverOffer::DtsCore,
             plx_playback_contract::RATE_NORMAL,
+            &base_caps,
             &mut plan1,
         );
         assert_eq!(plan1.receiver_watch_token, Some(tok1));
@@ -17303,6 +17381,7 @@ mod companion_coderabbit_tests {
             ReceiverAudio::DtsCore,
             ReceiverOffer::DtsCore,
             plx_playback_contract::RATE_NORMAL,
+            &base_caps,
             &mut plan2,
         );
         assert_eq!(plan2.receiver_watch_token, Some(tok2));
@@ -17422,5 +17501,212 @@ mod companion_coderabbit_tests {
             withdraw_receiver(&mut ps, "switched to tv_speaker off 1x"),
             crate::route::receiver::ReceiverWithdrawal::RebuildServer
         );
+    }
+
+    #[test]
+    fn auto_hls_plan_dropping_receiver_watch_regrades_dts_original_candidate_without_receiver() {
+        use crate::route::resolve_mailbox::MailboxInput;
+        use plx_os::devcaps::{Caps, ReceiverAdmission};
+        use plx_os::tv::sound::{PollMock, ReceiverOffer, StartMock, WatchSpyGuard, WatchStart};
+        use plx_plex::plex::session::{DirectPlayMode, ReceiverAudio};
+
+        let _serial = plx_base::testlock::serial();
+        reset_in_flight_watch_for_test();
+        let spy = WatchSpyGuard::install(StartMock::Active("external_arc"), PollMock::Unchanged);
+
+        let base_caps = Caps::assumed();
+        let admitted_caps = base_caps
+            .clone()
+            .with_receiver_admission(ReceiverAdmission { dts_core: true });
+        assert!(audio_direct_plays_with(
+            &admitted_caps,
+            DirectPlayMode::Auto,
+            "dca",
+            6,
+            48_000,
+        ));
+        assert!(!audio_direct_plays_with(
+            &base_caps,
+            DirectPlayMode::Auto,
+            "dca",
+            6,
+            48_000,
+        ));
+
+        let dts_track = CarriedAudio {
+            sid: 10,
+            ordinal: 0,
+            codec: "dca".into(),
+            channels: 6,
+            can_normalize_loudness: false,
+            immersive: false,
+            sample_rate: 48_000,
+            bit_depth: 0,
+        };
+
+        // Case 1: Auto starts on HLS (`!plan.tsession.is_empty()`) while holding a saved direct
+        // Original candidate for receiver-only DTS. Dropping the watch must regrade the candidate
+        // to `audio_converted = true` (`!feeds_part()`) so HLS->Original climbs to a server remux,
+        // never raw native "DTS" direct play.
+        let _ = step_mailbox(MailboxInput::BeginResolve {
+            is_preview: false,
+            resume_ns: None,
+        });
+        let gen1 = resolve_gen();
+        let (tok1, started1) = start_receiver_watch_for_gen(gen1);
+        assert_eq!(started1, WatchStart::Active("external_arc".into()));
+        let mut hls_dts = Plan {
+            url: "https://example.invalid/hls/index.m3u8".into(),
+            tsession: "hls-sess-1".into(),
+            acodec: "aac".into(),
+            src_acodec: "dca".into(),
+            direct_play_mode: DirectPlayMode::Auto,
+            auto_original: Some(AutoOriginalCandidate {
+                audio: Some(dts_track.clone()),
+                ..test_original_candidate(None)
+            }),
+            ..Default::default()
+        };
+        assert!(hls_dts.auto_original.as_ref().unwrap().feeds_part());
+        finalize_resolve_receiver_watch(
+            gen1,
+            tok1,
+            Some("external_arc"),
+            ReceiverAudio::DtsCore,
+            ReceiverOffer::DtsCore,
+            plx_playback_contract::RATE_NORMAL,
+            &admitted_caps,
+            &mut hls_dts,
+        );
+        assert_eq!(hls_dts.receiver_watch_token, None);
+        assert_eq!(hls_dts.receiver_state, crate::route::receiver::ReceiverState::Off);
+        assert_eq!(spy.counts(), (1, 1));
+        let cand = hls_dts
+            .auto_original
+            .as_ref()
+            .expect("SDR/HDR DTS keeps remux Original candidate");
+        assert!(!cand.feeds_part(), "DTS Original candidate must not feed Part without receiver");
+        assert!(cand.audio_converted);
+        assert_eq!(
+            recovery_flavour(cand, plx_plex::plex::AudioEnhancements::NONE),
+            RecoveryFlavour::Remux(plx_plex::plex::AudioEnhancements::NONE)
+        );
+
+        // Installing the plan leaves `attempt_caps` with no receiver admission.
+        let mut ps = PlaybackSession::IDLE;
+        begin_attempt_for_test(&mut ps, std::sync::Arc::new(base_caps.clone()));
+        let mut meta = plx_data::stores::metadata::MetadataStore::default();
+        let _ = apply_plan(&mut ps, &mut meta, hls_dts, "rk-1", CandidatePurpose::NewCandidate);
+        assert_eq!(ps.attempt_caps().receiver, ReceiverAdmission::NONE);
+        assert_eq!(ps.receiver_watch_token, None);
+        retire_stopped_playback(&mut ps, StopKind::Visit);
+
+        // Case 2: DV Profile 5 (unusable base layer) + receiver-only DTS cannot remux either, so
+        // dropping the watch clears `auto_original` cleanly.
+        let (tok2, _) = start_receiver_watch_for_gen(gen1);
+        let mut hls_dv5_dts = Plan {
+            url: "https://example.invalid/hls/index.m3u8".into(),
+            tsession: "hls-sess-2".into(),
+            acodec: "aac".into(),
+            src_acodec: "dca".into(),
+            direct_play_mode: DirectPlayMode::Auto,
+            auto_original: Some(AutoOriginalCandidate {
+                dovi: plx_data::metadata::Dovi {
+                    present: true,
+                    profile: 5,
+                    bl_compat: 0,
+                    ..plx_data::metadata::Dovi::NONE
+                },
+                audio: Some(dts_track),
+                ..test_original_candidate(None)
+            }),
+            ..Default::default()
+        };
+        finalize_resolve_receiver_watch(
+            gen1,
+            tok2,
+            Some("external_arc"),
+            ReceiverAudio::DtsCore,
+            ReceiverOffer::DtsCore,
+            plx_playback_contract::RATE_NORMAL,
+            &base_caps,
+            &mut hls_dv5_dts,
+        );
+        assert!(hls_dv5_dts.auto_original.is_none());
+        assert_eq!(
+            hls_dv5_dts.original_declined,
+            Some(OriginalDeclined::TrackPickDropped)
+        );
+
+        // Case 3: Native AC-3 5.1 stays direct-playable when Auto starts on HLS and drops the watch.
+        let (tok3, _) = start_receiver_watch_for_gen(gen1);
+        let ac3_track = CarriedAudio {
+            sid: 11,
+            ordinal: 0,
+            codec: "ac3".into(),
+            channels: 6,
+            can_normalize_loudness: false,
+            immersive: false,
+            sample_rate: 48_000,
+            bit_depth: 0,
+        };
+        let mut hls_ac3 = Plan {
+            url: "https://example.invalid/hls/index.m3u8".into(),
+            tsession: "hls-sess-3".into(),
+            acodec: "aac".into(),
+            src_acodec: "ac3".into(),
+            direct_play_mode: DirectPlayMode::Auto,
+            auto_original: Some(AutoOriginalCandidate {
+                audio: Some(ac3_track),
+                ..test_original_candidate(None)
+            }),
+            ..Default::default()
+        };
+        finalize_resolve_receiver_watch(
+            gen1,
+            tok3,
+            Some("external_arc"),
+            ReceiverAudio::DtsCore,
+            ReceiverOffer::DtsCore,
+            plx_playback_contract::RATE_NORMAL,
+            &base_caps,
+            &mut hls_ac3,
+        );
+        let ac3_cand = hls_ac3.auto_original.as_ref().expect("AC-3 candidate retained");
+        assert!(ac3_cand.feeds_part(), "native AC-3 keeps direct Original candidate");
+        assert!(!ac3_cand.audio_converted);
+
+        // Case 4: Server-default candidate (`candidate.audio == None`) with `src_acodec == "dca"`
+        // also flips to `audio_converted = true`.
+        let (tok4, _) = start_receiver_watch_for_gen(gen1);
+        let mut hls_default_dts = Plan {
+            url: "https://example.invalid/hls/index.m3u8".into(),
+            tsession: "hls-sess-4".into(),
+            acodec: "aac".into(),
+            src_acodec: "dca".into(),
+            direct_play_mode: DirectPlayMode::Auto,
+            auto_original: Some(AutoOriginalCandidate {
+                audio: None,
+                ..test_original_candidate(None)
+            }),
+            ..Default::default()
+        };
+        finalize_resolve_receiver_watch(
+            gen1,
+            tok4,
+            Some("external_arc"),
+            ReceiverAudio::DtsCore,
+            ReceiverOffer::DtsCore,
+            plx_playback_contract::RATE_NORMAL,
+            &base_caps,
+            &mut hls_default_dts,
+        );
+        let default_cand = hls_default_dts
+            .auto_original
+            .as_ref()
+            .expect("server-default DTS keeps remux candidate");
+        assert!(!default_cand.feeds_part());
+        assert!(default_cand.audio_converted);
+        let _ = step_mailbox(MailboxInput::Cancel);
     }
 }
