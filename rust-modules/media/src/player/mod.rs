@@ -3400,6 +3400,7 @@ mod tests {
                 output: "external_arc".into(),
                 pref: ReceiverAudio::DtsCore,
                 offer: ReceiverOffer::DtsCore,
+                watch_token: None,
             },
         );
         let attempt = crate::route::RouteStartAttempt::fixture();
@@ -3435,10 +3436,16 @@ mod tests {
             ReceiverAudioPlan::DtsCore { output: "external_arc".into() }
         );
         let feed_facts = facts.to_feed();
+        let (declared_audio, _) = plx_play_feed::native_executor::audio_declaration(
+            "dca",
+            feed_facts.pcm.is_some(),
+        )
+        .expect("1x receiver fallback must resolve audio declaration");
+        assert_eq!(declared_audio, "PCM");
         let payload = plx_play_feed::native_executor::build_av_payload_from_facts(
             &feed_facts,
             "HEVC",
-            "DTS",
+            declared_audio,
             plx_play_feed::ENVELOPE_UHD60,
             RATE_NORMAL,
             feed_open::payload_options(&feed_facts),

@@ -621,10 +621,8 @@ pub struct PlaybackSession {
     /// kept outside [`AppliedRouteProjection`], so a rollback (an Original trial that failed) can
     /// never re-open it.
     rpu_dv: RpuDv,
-    /// Session-owned receiver passthrough state (Off / Planned / PendingWithdraw / Refused).
-    receiver_state: super::receiver::ReceiverState,
-    /// Unique watch token owning the active sound-output subscription for this session (if any).
-    receiver_watch_token: Option<u64>,
+    /// Session-owned single-writer receiver passthrough lifecycle machine (owns active watch token).
+    receiver: super::receiver::ReceiverMachine,
     /// **Does the audio elementary stream we are feeding carry Dolby Atmos?** The Load payload's
     /// `contents.immersive` node turns on it ([`crate::player::engine`]).
     ///
@@ -2178,8 +2176,7 @@ impl PlaybackSession {
         src_dovi: plx_data::metadata::Dovi::NONE,
         src_dv_decision: plx_data::metadata::DvDecision::NONE,
         rpu_dv: RpuDv::Closed,
-        receiver_state: super::receiver::ReceiverState::Off,
-        receiver_watch_token: None,
+        receiver: super::receiver::ReceiverMachine::new(),
         stream_immersive: false,
         codec_probe_retried: false,
         title: [0; 128],
@@ -2306,8 +2303,7 @@ impl PlaybackSession {
             src_dovi,
             src_dv_decision,
             rpu_dv,
-            receiver_state,
-            receiver_watch_token,
+            receiver,
             stream_immersive,
             codec_probe_retried,
             title,
@@ -2411,8 +2407,7 @@ impl PlaybackSession {
             src_dovi: *src_dovi,
             src_dv_decision: *src_dv_decision,
             rpu_dv: *rpu_dv,
-            receiver_state: receiver_state.clone(),
-            receiver_watch_token: *receiver_watch_token,
+            receiver: receiver.clone(),
             stream_immersive: *stream_immersive,
             codec_probe_retried: *codec_probe_retried,
             title: *title,
@@ -2446,7 +2441,7 @@ impl PlaybackSession {
         let admission = if self.requested_rate_permille == plx_playback_contract::RATE_NORMAL
             && self.readout().play_rate_permille() == plx_playback_contract::RATE_NORMAL
         {
-            self.receiver_state.admission()
+            self.receiver.admission()
         } else {
             plx_os::devcaps::ReceiverAdmission::NONE
         };
@@ -2462,10 +2457,7 @@ impl PlaybackSession {
     /// starts from it; the previous request's, and whatever it had narrowed, is dropped.
     pub(super) fn begin_attempt(&mut self, caps: std::sync::Arc<plx_os::devcaps::Caps>) {
         self.recovery = Some(crate::player::recovery::OpenRecovery::new(caps));
-        if let Some(token) = self.receiver_watch_token.take() {
-            plx_os::tv::sound::stop_watch(token);
-        }
-        self.receiver_state = super::receiver::ReceiverState::Off;
+        let _ = step_receiver(self, super::receiver::ReceiverEvent::Reset);
         self.reset_backend_offers();
     }
 
@@ -2599,10 +2591,7 @@ pub(crate) enum StopKind {
 /// because the retry it serves plays the viewer's pick under the same request. A queue handoff ends the
 /// visit through its own fresh request ([`begin_track_selection`] with no retry).
 pub(crate) fn retire_stopped_playback(ps: &mut PlaybackSession, kind: StopKind) {
-    if let Some(token) = ps.receiver_watch_token.take() {
-        plx_os::tv::sound::stop_watch(token);
-    }
-    ps.receiver_state = super::receiver::ReceiverState::Off;
+    let _ = step_receiver(ps, super::receiver::ReceiverEvent::Reset);
     clear_url(ps);
     ps.sess.clear();
     // an abandoned playback never spends: nothing will start under the plan that held the pick
@@ -8662,6 +8651,27 @@ pub fn stream_pcm_is_lossy(ps: &PlaybackSession) -> bool {
     ps.attempt_caps().app_decodes_lossy_track(&ps.stream_acodec, channels, rate, forced_direct_play(ps))
 }
 
+/// Drive [`PlaybackSession::receiver`] through one event, executing any emitted
+/// [`ReceiverEffect::StopWatch`] side effect and returning any [`ReceiverEffect::Withdrawn`]
+/// summary to the caller.
+fn step_receiver(
+    ps: &mut PlaybackSession,
+    ev: super::receiver::ReceiverEvent,
+) -> Option<(&'static str, bool)> {
+    let mut withdrawn = None;
+    for fx in ps.receiver.step(ev) {
+        match fx {
+            super::receiver::ReceiverEffect::StopWatch(token) => {
+                plx_os::tv::sound::stop_watch(token);
+            }
+            super::receiver::ReceiverEffect::Withdrawn { why, was_passthrough } => {
+                withdrawn = Some((why, was_passthrough));
+            }
+        }
+    }
+    withdrawn
+}
+
 /// Current receiver passthrough plan for this session's active stream.
 pub fn receiver_plan(ps: &PlaybackSession) -> plx_playback_contract::feed::ReceiverAudioPlan {
     if is_transcoding(ps)
@@ -8682,34 +8692,31 @@ pub fn receiver_plan(ps: &PlaybackSession) -> plx_playback_contract::feed::Recei
     {
         return plx_playback_contract::feed::ReceiverAudioPlan::Standard;
     }
-    ps.receiver_state.plan()
+    ps.receiver.plan()
 }
 
 /// Whether the session currently owns a live sound-output watch (`ReceiverState::Planned`).
 pub fn receiver_watch_active(ps: &PlaybackSession) -> bool {
-    ps.receiver_state.is_watch_active()
+    ps.receiver.is_watch_active()
 }
 
 /// If a withdrawal was deferred while a native `Load` was still running, returns its reason.
 pub fn receiver_withdrawal_pending(ps: &PlaybackSession) -> Option<&'static str> {
-    ps.receiver_state.pending_withdrawal()
+    ps.receiver.pending_withdrawal()
 }
 
 /// Defer receiver withdrawal until an in-flight native `Load` thread finishes (`!load_thread_finished`),
 /// immediately stopping the sound-output watch and stripping receiver admission so no IEC 61937
 /// burst can be fed and the UI frame thread never blocks on `Load`.
 pub fn defer_receiver_withdrawal(ps: &mut PlaybackSession, why: &'static str) {
-    if !ps.receiver_state.is_watch_active() {
+    if !ps.receiver.is_watch_active() {
         return;
     }
     let was_passthrough = receiver_plan(ps).is_passthrough();
-    ps.receiver_state = super::receiver::ReceiverState::PendingWithdraw {
-        why,
-        was_passthrough,
-    };
-    if let Some(token) = ps.receiver_watch_token.take() {
-        plx_os::tv::sound::stop_watch(token);
-    }
+    let _ = step_receiver(
+        ps,
+        super::receiver::ReceiverEvent::DeferWithdraw { why, was_passthrough },
+    );
     crate::player::log(&format!(
         "receiver passthrough: deferring withdrawal until Load returns ({why})"
     ));
@@ -8719,32 +8726,19 @@ pub fn defer_receiver_withdrawal(ps: &mut PlaybackSession, why: &'static str) {
 /// before returning, so the pump can hand off to the regular `load_failed` / timeout path instead
 /// of staying in `Connecting` forever.
 pub fn abandon_receiver_withdrawal(ps: &mut PlaybackSession, why: &'static str) {
-    if let Some(token) = ps.receiver_watch_token.take() {
-        plx_os::tv::sound::stop_watch(token);
-    }
-    if ps.receiver_state.is_watch_active() || ps.receiver_state.pending_withdrawal().is_some() {
-        ps.receiver_state = super::receiver::ReceiverState::Refused { why };
-    }
+    let _ = step_receiver(ps, super::receiver::ReceiverEvent::Abandon { why });
 }
 
 /// Update the active receiver output name while staying on a valid receiver output.
 pub fn update_receiver_output(ps: &mut PlaybackSession, new_output: String) {
-    if let super::receiver::ReceiverState::Planned { plan, output, .. } = &mut ps.receiver_state {
-        *output = new_output.clone();
-        if let plx_playback_contract::feed::ReceiverAudioPlan::DtsCore { output: plan_out } = plan {
-            *plan_out = new_output;
-        }
-    }
+    let _ = step_receiver(ps, super::receiver::ReceiverEvent::UpdateOutput(new_output));
 }
 
 /// Re-run the pure receiver planner on the currently selected audio track (e.g. after a native
 /// AC-3 <-> DTS track switch).
 fn replan_receiver_for_current_track(ps: &mut PlaybackSession) {
-    let (output, pref, offer) = match &ps.receiver_state {
-        super::receiver::ReceiverState::Planned { output, pref, offer, .. } => {
-            (output.clone(), *pref, *offer)
-        }
-        _ => return,
+    let Some((output, pref, offer)) = ps.receiver.planned_config().map(|(o, p, f)| (o.to_string(), p, f)) else {
+        return;
     };
     let (codec, channels, sample_rate) = ps.cur_audio.as_ref().map_or_else(
         || (ps.stream_acodec.as_str(), stream_achannels(ps), 0),
@@ -8776,12 +8770,7 @@ fn replan_receiver_for_current_track(ps: &mut PlaybackSession) {
             sample_rate,
         })
     };
-    ps.receiver_state = super::receiver::ReceiverState::Planned {
-        plan: next_plan,
-        output,
-        pref,
-        offer,
-    };
+    let _ = step_receiver(ps, super::receiver::ReceiverEvent::SetPlan(next_plan));
 }
 
 /// Withdraw receiver passthrough for this play request (output left receiver, watch failed/refused,
@@ -8789,20 +8778,16 @@ fn replan_receiver_for_current_track(ps: &mut PlaybackSession) {
 /// watch. Handles both live `Planned` sessions and deferred `PendingWithdraw` sessions once their
 /// native `Load` has returned. Never touches `OpenRecovery` or refusal learning.
 pub fn withdraw_receiver(ps: &mut PlaybackSession, why: &'static str) -> super::receiver::ReceiverWithdrawal {
-    let (reason, was_passthrough) = match &ps.receiver_state {
-        super::receiver::ReceiverState::Planned { .. } => (why, receiver_plan(ps).is_passthrough()),
-        super::receiver::ReceiverState::PendingWithdraw {
-            why: orig_why,
-            was_passthrough,
-        } => (*orig_why, *was_passthrough),
-        super::receiver::ReceiverState::Off | super::receiver::ReceiverState::Refused { .. } => {
-            return super::receiver::ReceiverWithdrawal::NotActive;
-        }
+    let was_passthrough_now = receiver_plan(ps).is_passthrough();
+    let Some((reason, was_passthrough)) = step_receiver(
+        ps,
+        super::receiver::ReceiverEvent::Withdraw {
+            why,
+            was_passthrough: was_passthrough_now,
+        },
+    ) else {
+        return super::receiver::ReceiverWithdrawal::NotActive;
     };
-    ps.receiver_state = super::receiver::ReceiverState::Refused { why: reason };
-    if let Some(token) = ps.receiver_watch_token.take() {
-        plx_os::tv::sound::stop_watch(token);
-    }
     if let Some(audio) = ps.cur_audio.clone() {
         let dp = audio_track_direct_plays(ps, &audio.codec, audio.channels, audio.sample_rate);
         if let Some(candidate) = ps.auto_original.as_mut() {
@@ -8873,7 +8858,7 @@ pub fn dispatch_engineless_receiver_rebuild(ps: &mut PlaybackSession, offset_sec
 /// Seed receiver passthrough state directly in unit/hostsim tests without touching LS2.
 #[cfg(any(test, feature = "test-support"))]
 pub fn set_receiver_state_for_test(ps: &mut PlaybackSession, state: super::receiver::ReceiverState) {
-    ps.receiver_state = state;
+    let _ = ps.receiver.step(super::receiver::ReceiverEvent::Install(state));
 }
 
 /// PURE half of [`stream_pcm`]: the carried track must be the same codec, with a stated rate and
@@ -12052,11 +12037,6 @@ pub(super) fn reset_in_flight_watch_for_test() {
     *IN_FLIGHT_RESOLVE_WATCH.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-#[cfg(test)]
-pub fn set_receiver_watch_token_for_test(ps: &mut PlaybackSession, token: Option<u64>) {
-    ps.receiver_watch_token = token;
-}
-
 fn clear_in_flight_watch_if_token(token: u64) {
     let mut guard = IN_FLIGHT_RESOLVE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_some_and(|(_, t)| t == token) {
@@ -12198,8 +12178,8 @@ fn finalize_resolve_receiver_watch(
                 output: output.to_string(),
                 pref: receiver_audio,
                 offer: receiver_offer,
+                watch_token: Some(token),
             };
-            plan.receiver_watch_token = Some(token);
             return;
         }
     }
@@ -12213,7 +12193,7 @@ fn finalize_resolve_receiver_watch(
 /// engine, and a transcode plan additionally owns `Plan::tsession`. Generation cancellation only
 /// decides whether the UI may install the value; it does not make either server object disappear.
 fn retire_abandoned_plan(plan: Plan) {
-    if let Some(token) = plan.receiver_watch_token {
+    if let Some(token) = plan.receiver_state.watch_token() {
         clear_in_flight_watch_if_token(token);
         plx_os::tv::sound::stop_watch(token);
     }
@@ -13643,7 +13623,7 @@ pub fn cancel_play(ps: &mut PlaybackSession) {
     let cancelled_token = {
         let mut guard = IN_FLIGHT_RESOLVE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
         match *guard {
-            Some((g, tok)) if g == in_flight_gen && ps.receiver_watch_token != Some(tok) => {
+            Some((g, tok)) if g == in_flight_gen && ps.receiver.watch_token() != Some(tok) => {
                 *guard = None;
                 Some(tok)
             }
@@ -14035,13 +14015,12 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
         // spends; what the previous landing merely held is superseded by this one (`None` below).
         let confirmed_pick_spends = std::mem::take(&mut s.confirmed_pick_spends);
         let reconfigure_pause_goal = s.reconfigure_pause_goal;
-        if let Some(old_token) = s.receiver_watch_token {
-            if plan.receiver_watch_token != Some(old_token) {
+        let mut receiver = std::mem::take(&mut s.receiver);
+        for fx in receiver.step(super::receiver::ReceiverEvent::Install(plan.receiver_state)) {
+            if let super::receiver::ReceiverEffect::StopWatch(old_token) = fx {
                 plx_os::tv::sound::stop_watch(old_token);
             }
         }
-        let receiver_state = plan.receiver_state;
-        let receiver_watch_token = plan.receiver_watch_token;
         *s = PlaybackSession {
             attempt_view: crate::player::attempt_view::AttemptView::EMPTY,
             // A new plan is not a new item or a torn-down engine: the readout's members live
@@ -14159,8 +14138,7 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
             src_dovi: plan.src_dovi,
             src_dv_decision: plan.src_dv_decision,
             rpu_dv: plan.rpu_dv,
-            receiver_state,
-            receiver_watch_token,
+            receiver,
             stream_immersive: plan.immersive,
             // A landing is a fresh playback: the one-shot probe-retry budget starts unspent.
             codec_probe_retried: false,
@@ -17303,7 +17281,7 @@ mod companion_coderabbit_tests {
             &base_caps,
             &mut plan1,
         );
-        assert_eq!(plan1.receiver_watch_token, None);
+        assert_eq!(plan1.receiver_state.watch_token(), None);
         assert_eq!(spy.counts(), (1, 1), "cancelled resolve must stop its own watch");
         assert_eq!(spy.active_token(), None);
 
@@ -17388,7 +17366,7 @@ mod companion_coderabbit_tests {
             &base_caps,
             &mut plan1,
         );
-        assert_eq!(plan1.receiver_watch_token, Some(tok1));
+        assert_eq!(plan1.receiver_state.watch_token(), Some(tok1));
         assert!(plan1.receiver_state.is_watch_active());
 
         // Gen 2 supersedes gen 1 and starts its own watch BEFORE gen 1 is retired.
@@ -17421,7 +17399,7 @@ mod companion_coderabbit_tests {
             &base_caps,
             &mut plan2,
         );
-        assert_eq!(plan2.receiver_watch_token, Some(tok2));
+        assert_eq!(plan2.receiver_state.watch_token(), Some(tok2));
 
         // Retiring plan1 MUST NOT stop gen 2's watch.
         retire_abandoned_plan(plan1);
@@ -17453,7 +17431,18 @@ mod companion_coderabbit_tests {
         assert_eq!(started1, WatchStart::Active("external_arc".into()));
         let tok1 = tok1.expect("tok1");
         let mut ps = PlaybackSession::IDLE;
-        ps.receiver_watch_token = Some(tok1);
+        set_receiver_state_for_test(
+            &mut ps,
+            crate::route::receiver::ReceiverState::Planned {
+                plan: plx_playback_contract::feed::ReceiverAudioPlan::DtsCore {
+                    output: "external_arc".into(),
+                },
+                output: "external_arc".into(),
+                pref: plx_plex::plex::session::ReceiverAudio::DtsCore,
+                offer: plx_os::tv::sound::ReceiverOffer::DtsCore,
+                watch_token: Some(tok1),
+            },
+        );
 
         cancel_play(&mut ps);
         assert_eq!(spy.counts(), (1, 0), "cancel_play keeps the installed session's watch alive");
@@ -17498,6 +17487,7 @@ mod companion_coderabbit_tests {
                 output: "external_arc".into(),
                 pref: ReceiverAudio::DtsCore,
                 offer: ReceiverOffer::DtsCore,
+                watch_token: None,
             },
         );
         assert_eq!(
@@ -17615,7 +17605,7 @@ mod companion_coderabbit_tests {
             &admitted_caps,
             &mut hls_dts,
         );
-        assert_eq!(hls_dts.receiver_watch_token, None);
+        assert_eq!(hls_dts.receiver_state.watch_token(), None);
         assert_eq!(hls_dts.receiver_state, crate::route::receiver::ReceiverState::Off);
         assert_eq!(spy.counts(), (1, 1));
         let cand = hls_dts
@@ -17635,7 +17625,7 @@ mod companion_coderabbit_tests {
         let mut meta = plx_data::stores::metadata::MetadataStore::default();
         let _ = apply_plan(&mut ps, &mut meta, hls_dts, "rk-1", CandidatePurpose::NewCandidate);
         assert_eq!(ps.attempt_caps().receiver, ReceiverAdmission::NONE);
-        assert_eq!(ps.receiver_watch_token, None);
+        assert_eq!(ps.receiver.watch_token(), None);
         retire_stopped_playback(&mut ps, StopKind::Visit);
 
         // Case 2: DV Profile 5 (unusable base layer) + receiver-only DTS cannot remux either, so
@@ -17800,7 +17790,6 @@ mod companion_coderabbit_tests {
             audio: Some(ac3_analyzed),
             ..test_original_candidate(None)
         });
-        set_receiver_watch_token_for_test(&mut ps, Some(tok));
         set_receiver_state_for_test(
             &mut ps,
             crate::route::receiver::ReceiverState::Planned {
@@ -17808,6 +17797,7 @@ mod companion_coderabbit_tests {
                 output: "external_arc".into(),
                 pref: ReceiverAudio::DtsCore,
                 offer: ReceiverOffer::DtsCore,
+                watch_token: Some(tok),
             },
         );
         assert_eq!(receiver_plan(&ps), ReceiverAudioPlan::Standard);
@@ -17929,7 +17919,6 @@ mod companion_coderabbit_tests {
             sample_rate: 48_000,
             bit_depth: 0,
         });
-        set_receiver_watch_token_for_test(&mut ps, Some(tok));
         set_receiver_state_for_test(
             &mut ps,
             crate::route::receiver::ReceiverState::Planned {
@@ -17937,6 +17926,7 @@ mod companion_coderabbit_tests {
                 output: "external_arc".into(),
                 pref: ReceiverAudio::DtsCore,
                 offer: ReceiverOffer::DtsCore,
+                watch_token: Some(tok),
             },
         );
 
@@ -17946,7 +17936,7 @@ mod companion_coderabbit_tests {
         assert!(stream_pcm_is_lossy(&ps));
         assert_eq!(ps.installed_feed_recipe(), crate::route::backend_policy::OfferId::FEED_APP_AUDIO);
         replan_receiver_for_current_track(&mut ps);
-        assert_eq!(ps.receiver_state.plan(), ReceiverAudioPlan::Standard);
+        assert_eq!(ps.receiver.plan(), ReceiverAudioPlan::Standard);
 
         // Explicit withdrawal on DecodeInApp stops the watch and strips ReceiverAdmission.
         abandon_receiver_withdrawal(&mut ps, "in-app audio decode fallback");

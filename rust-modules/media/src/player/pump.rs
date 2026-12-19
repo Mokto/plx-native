@@ -5808,7 +5808,6 @@ mod flight_tests {
         rig.flight.begin_attempt(&rig.ps);
         FlightRig::plan_on(&mut rig.ps, start_caps.clone());
         FlightRig::declare_audio(&mut rig.ps, "dca", 6);
-        crate::route::set_receiver_watch_token_for_test(&mut rig.ps, Some(tok));
         crate::route::set_receiver_state_for_test(
             &mut rig.ps,
             crate::route::receiver::ReceiverState::Planned {
@@ -5816,6 +5815,7 @@ mod flight_tests {
                 output: "external_arc".into(),
                 pref: ReceiverAudio::DtsCore,
                 offer: ReceiverOffer::DtsCore,
+                watch_token: Some(tok),
             },
         );
         // Steady state: watch is Unchanged and no demux fault -> passthrough stays active.
@@ -5891,7 +5891,6 @@ mod flight_tests {
         rig.flight.begin_attempt(&rig.ps);
         FlightRig::plan_on(&mut rig.ps, start_caps.clone());
         FlightRig::declare_audio(&mut rig.ps, "dca", 6);
-        crate::route::set_receiver_watch_token_for_test(&mut rig.ps, Some(tok));
         crate::route::set_receiver_state_for_test(
             &mut rig.ps,
             crate::route::receiver::ReceiverState::Planned {
@@ -5899,6 +5898,7 @@ mod flight_tests {
                 output: "external_arc".into(),
                 pref: ReceiverAudio::DtsCore,
                 offer: ReceiverOffer::DtsCore,
+                watch_token: Some(tok),
             },
         );
 
@@ -5954,7 +5954,6 @@ mod flight_tests {
         rig.flight.begin_attempt(&rig.ps);
         FlightRig::plan_on(&mut rig.ps, start_caps.clone());
         FlightRig::declare_audio(&mut rig.ps, "dca", 6);
-        crate::route::set_receiver_watch_token_for_test(&mut rig.ps, Some(tok));
         crate::route::set_receiver_state_for_test(
             &mut rig.ps,
             crate::route::receiver::ReceiverState::Planned {
@@ -5962,6 +5961,7 @@ mod flight_tests {
                 output: "external_arc".into(),
                 pref: ReceiverAudio::DtsCore,
                 offer: ReceiverOffer::DtsCore,
+                watch_token: Some(tok),
             },
         );
 
@@ -6037,7 +6037,6 @@ mod flight_tests {
         rig.flight.begin_attempt(&rig.ps);
         FlightRig::plan_on(&mut rig.ps, start_caps);
         FlightRig::declare_audio(&mut rig.ps, "dca", 6);
-        crate::route::set_receiver_watch_token_for_test(&mut rig.ps, Some(tok));
         crate::route::set_receiver_state_for_test(
             &mut rig.ps,
             crate::route::receiver::ReceiverState::Planned {
@@ -6045,6 +6044,7 @@ mod flight_tests {
                 output: "external_arc".into(),
                 pref: ReceiverAudio::DtsCore,
                 offer: ReceiverOffer::DtsCore,
+                watch_token: Some(tok),
             },
         );
 
@@ -6108,7 +6108,6 @@ mod flight_tests {
             plx_os::tv::sound::start_watch(tok),
             plx_os::tv::sound::WatchStart::Active("external_arc".into())
         );
-        crate::route::set_receiver_watch_token_for_test(&mut rig.ps, Some(tok));
         crate::route::set_receiver_state_for_test(
             &mut rig.ps,
             crate::route::receiver::ReceiverState::Planned {
@@ -6116,6 +6115,7 @@ mod flight_tests {
                 output: "external_arc".into(),
                 pref: ReceiverAudio::DtsCore,
                 offer: ReceiverOffer::DtsCore,
+                watch_token: Some(tok),
             },
         );
         assert_eq!(

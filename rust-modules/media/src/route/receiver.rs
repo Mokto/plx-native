@@ -1,8 +1,11 @@
-//! Pure receiver passthrough admission, planning, and watch-status classification.
+//! Pure receiver passthrough admission, planning, watch-status classification, and
+//! single-writer session lifecycle machine ([`ReceiverMachine`]).
 //!
 //! No IO, no globals, no `cfg(test)` forks: the resolve worker supplies the initial
 //! `WatchStart` answer and the pump supplies each `WatchStatus` poll; this module
-//! decides `ReceiverAdmission`, `ReceiverAudioPlan`, and withdrawal reasons once.
+//! decides `ReceiverAdmission`, `ReceiverAudioPlan`, withdrawal reasons, and
+//! [`ReceiverEffect::StopWatch`] effects once.
+#![deny(clippy::wildcard_enum_match_arm)]
 
 use plx_os::devcaps::{ReceiverAdmission, AUDIO_RATE_CEILING, DTS_HD_CHANNELS};
 use plx_os::tv::sound::{receiver_output, ReceiverOffer, WatchStart, WatchStatus};
@@ -98,7 +101,8 @@ pub fn plan(input: PlanInput<'_>) -> ReceiverAudioPlan {
     }
 }
 
-/// Session-owned receiver passthrough lifecycle state (one enum with data, no loose flags).
+/// Session-owned receiver passthrough lifecycle state (one enum with data, no loose flags or
+/// parallel watch-token field).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ReceiverState {
     /// Receiver passthrough was not admitted for this session.
@@ -112,6 +116,7 @@ pub enum ReceiverState {
         output: String,
         pref: ReceiverAudio,
         offer: ReceiverOffer,
+        watch_token: Option<u64>,
     },
     /// Withdrawal triggered while a native `Load` thread was still running (`!load_thread_finished`).
     /// The sound-output watch is already stopped and receiver admission is stripped; the pump
@@ -147,13 +152,236 @@ impl ReceiverState {
     }
 
     pub fn is_watch_active(&self) -> bool {
-        matches!(self, Self::Planned { .. })
+        match self {
+            Self::Planned { .. } => true,
+            Self::Off | Self::PendingWithdraw { .. } | Self::Refused { .. } => false,
+        }
     }
 
     pub fn pending_withdrawal(&self) -> Option<&'static str> {
         match self {
             Self::PendingWithdraw { why, .. } => Some(*why),
             Self::Off | Self::Planned { .. } | Self::Refused { .. } => None,
+        }
+    }
+
+    pub fn watch_token(&self) -> Option<u64> {
+        match self {
+            Self::Planned { watch_token, .. } => *watch_token,
+            Self::Off | Self::PendingWithdraw { .. } | Self::Refused { .. } => None,
+        }
+    }
+}
+
+/// Inputs that advance [`ReceiverMachine`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReceiverEvent {
+    /// Install a resolved plan's receiver state, stopping any displaced session watch whose
+    /// token differs from the incoming state's token.
+    Install(ReceiverState),
+    /// End or reset the play attempt, stopping any active sound-output watch.
+    Reset,
+    /// Update the active receiver output name while staying on a valid receiver output.
+    UpdateOutput(String),
+    /// Update the per-track plan (`DtsCore` vs `Standard`) while `Planned`.
+    SetPlan(ReceiverAudioPlan),
+    /// Defer withdrawal while an in-flight native `Load` thread has not finished yet.
+    /// Stops the watch immediately and strips receiver admission.
+    DeferWithdraw {
+        why: &'static str,
+        was_passthrough: bool,
+    },
+    /// Abandon a live or deferred watch (e.g. Load timeout/failure or `DecodeInApp` fallback).
+    /// Stops any active watch and moves to `Refused`.
+    Abandon {
+        why: &'static str,
+    },
+    /// Complete withdrawal from `Planned` or `PendingWithdraw`, stopping any active watch,
+    /// moving to `Refused`, and emitting [`ReceiverEffect::Withdrawn`].
+    Withdraw {
+        why: &'static str,
+        was_passthrough: bool,
+    },
+}
+
+/// Effects emitted by [`ReceiverMachine::transition`] for `route::decision` to execute.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReceiverEffect {
+    /// Stop the platform sound-output subscription owned by `token`.
+    StopWatch(u64),
+    /// A live (`Planned`) or deferred (`PendingWithdraw`) session completed withdrawal.
+    Withdrawn {
+        why: &'static str,
+        was_passthrough: bool,
+    },
+}
+
+/// Single-writer Sans-IO machine owning a session's receiver passthrough lifecycle and active
+/// sound-output watch token.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReceiverMachine {
+    state: ReceiverState,
+}
+
+impl ReceiverMachine {
+    pub const fn new() -> Self {
+        Self { state: ReceiverState::Off }
+    }
+
+    pub fn admission(&self) -> ReceiverAdmission {
+        self.state.admission()
+    }
+
+    pub fn plan(&self) -> ReceiverAudioPlan {
+        self.state.plan()
+    }
+
+    pub fn is_watch_active(&self) -> bool {
+        self.state.is_watch_active()
+    }
+
+    pub fn pending_withdrawal(&self) -> Option<&'static str> {
+        self.state.pending_withdrawal()
+    }
+
+    pub fn watch_token(&self) -> Option<u64> {
+        self.state.watch_token()
+    }
+
+    pub fn planned_config(&self) -> Option<(&str, ReceiverAudio, ReceiverOffer)> {
+        match &self.state {
+            ReceiverState::Planned { output, pref, offer, .. } => {
+                Some((output.as_str(), *pref, *offer))
+            }
+            ReceiverState::Off
+            | ReceiverState::PendingWithdraw { .. }
+            | ReceiverState::Refused { .. } => None,
+        }
+    }
+
+    pub fn step(&mut self, ev: ReceiverEvent) -> Vec<ReceiverEffect> {
+        let mut fx = Vec::new();
+        self.transition(ev, &mut fx);
+        fx
+    }
+
+    fn transition(&mut self, ev: ReceiverEvent, fx: &mut Vec<ReceiverEffect>) {
+        match ev {
+            ReceiverEvent::Install(next) => {
+                let old_token = self.state.watch_token();
+                let next_token = next.watch_token();
+                if let Some(old) = old_token {
+                    if next_token != Some(old) {
+                        fx.push(ReceiverEffect::StopWatch(old));
+                    }
+                }
+                self.state = next;
+            }
+            ReceiverEvent::Reset => {
+                if let Some(token) = self.state.watch_token() {
+                    fx.push(ReceiverEffect::StopWatch(token));
+                }
+                self.state = ReceiverState::Off;
+            }
+            ReceiverEvent::UpdateOutput(new_output) => {
+                self.state = match std::mem::replace(&mut self.state, ReceiverState::Off) {
+                    ReceiverState::Planned {
+                        plan,
+                        output: _,
+                        pref,
+                        offer,
+                        watch_token,
+                    } => {
+                        let next_plan = match plan {
+                            ReceiverAudioPlan::DtsCore { output: _ } => {
+                                ReceiverAudioPlan::DtsCore { output: new_output.clone() }
+                            }
+                            ReceiverAudioPlan::Standard => ReceiverAudioPlan::Standard,
+                        };
+                        ReceiverState::Planned {
+                            plan: next_plan,
+                            output: new_output,
+                            pref,
+                            offer,
+                            watch_token,
+                        }
+                    }
+                    other @ (ReceiverState::Off
+                    | ReceiverState::PendingWithdraw { .. }
+                    | ReceiverState::Refused { .. }) => other,
+                };
+            }
+            ReceiverEvent::SetPlan(next_plan) => {
+                self.state = match std::mem::replace(&mut self.state, ReceiverState::Off) {
+                    ReceiverState::Planned {
+                        plan: _,
+                        output,
+                        pref,
+                        offer,
+                        watch_token,
+                    } => ReceiverState::Planned {
+                        plan: next_plan,
+                        output,
+                        pref,
+                        offer,
+                        watch_token,
+                    },
+                    other @ (ReceiverState::Off
+                    | ReceiverState::PendingWithdraw { .. }
+                    | ReceiverState::Refused { .. }) => other,
+                };
+            }
+            ReceiverEvent::DeferWithdraw { why, was_passthrough } => {
+                match &self.state {
+                    ReceiverState::Planned { watch_token, .. } => {
+                        if let Some(token) = *watch_token {
+                            fx.push(ReceiverEffect::StopWatch(token));
+                        }
+                        self.state = ReceiverState::PendingWithdraw { why, was_passthrough };
+                    }
+                    ReceiverState::Off
+                    | ReceiverState::PendingWithdraw { .. }
+                    | ReceiverState::Refused { .. } => {}
+                }
+            }
+            ReceiverEvent::Abandon { why } => {
+                match &self.state {
+                    ReceiverState::Planned { watch_token, .. } => {
+                        if let Some(token) = *watch_token {
+                            fx.push(ReceiverEffect::StopWatch(token));
+                        }
+                        self.state = ReceiverState::Refused { why };
+                    }
+                    ReceiverState::PendingWithdraw { .. } => {
+                        self.state = ReceiverState::Refused { why };
+                    }
+                    ReceiverState::Off | ReceiverState::Refused { .. } => {}
+                }
+            }
+            ReceiverEvent::Withdraw { why, was_passthrough } => {
+                match &self.state {
+                    ReceiverState::Planned { watch_token, .. } => {
+                        if let Some(token) = *watch_token {
+                            fx.push(ReceiverEffect::StopWatch(token));
+                        }
+                        self.state = ReceiverState::Refused { why };
+                        fx.push(ReceiverEffect::Withdrawn { why, was_passthrough });
+                    }
+                    ReceiverState::PendingWithdraw {
+                        why: orig_why,
+                        was_passthrough: orig_passthrough,
+                    } => {
+                        let reason = *orig_why;
+                        let was = *orig_passthrough;
+                        self.state = ReceiverState::Refused { why: reason };
+                        fx.push(ReceiverEffect::Withdrawn {
+                            why: reason,
+                            was_passthrough: was,
+                        });
+                    }
+                    ReceiverState::Off | ReceiverState::Refused { .. } => {}
+                }
+            }
         }
     }
 }
@@ -346,6 +574,7 @@ mod tests {
                 output: "external_arc".into(),
                 pref: ReceiverAudio::DtsCore,
                 offer: ReceiverOffer::DtsCore,
+                watch_token: None,
             },
         );
         assert!(receiver_watch_active(&ps));
@@ -378,6 +607,7 @@ mod tests {
                 output: "external_arc".into(),
                 pref: ReceiverAudio::DtsCore,
                 offer: ReceiverOffer::DtsCore,
+                watch_token: None,
             },
         );
         assert_eq!(withdraw_receiver(&mut ps, "switched to tv_speaker"), ReceiverWithdrawal::Quiet);
@@ -397,9 +627,63 @@ mod tests {
                 output: "external_arc".into(),
                 pref: ReceiverAudio::DtsCore,
                 offer: ReceiverOffer::DtsCore,
+                watch_token: None,
             },
         );
         assert_eq!(withdraw_receiver(&mut ps, "demuxer refused"), ReceiverWithdrawal::ReloadStandard);
         assert_eq!(receiver_plan(&ps), ReceiverAudioPlan::Standard);
+    }
+
+    #[test]
+    fn receiver_machine_emits_stop_watch_effects_for_every_retirement_path() {
+        let mut m = ReceiverMachine::new();
+        assert_eq!(m.watch_token(), None);
+        assert_eq!(
+            m.step(ReceiverEvent::Install(ReceiverState::Planned {
+                plan: ReceiverAudioPlan::DtsCore { output: "external_arc".into() },
+                output: "external_arc".into(),
+                pref: ReceiverAudio::DtsCore,
+                offer: ReceiverOffer::DtsCore,
+                watch_token: Some(7),
+            })),
+            Vec::new()
+        );
+        assert_eq!(m.watch_token(), Some(7));
+
+        // Installing a new token stops the displaced watch token.
+        assert_eq!(
+            m.step(ReceiverEvent::Install(ReceiverState::Planned {
+                plan: ReceiverAudioPlan::DtsCore { output: "external_arc".into() },
+                output: "external_arc".into(),
+                pref: ReceiverAudio::DtsCore,
+                offer: ReceiverOffer::DtsCore,
+                watch_token: Some(9),
+            })),
+            vec![ReceiverEffect::StopWatch(7)]
+        );
+        assert_eq!(m.watch_token(), Some(9));
+
+        // Deferring withdrawal stops token 9 once and retains reason until Withdraw completes.
+        assert_eq!(
+            m.step(ReceiverEvent::DeferWithdraw {
+                why: "switched away",
+                was_passthrough: true,
+            }),
+            vec![ReceiverEffect::StopWatch(9)]
+        );
+        assert_eq!(m.watch_token(), None);
+        assert_eq!(m.pending_withdrawal(), Some("switched away"));
+        assert_eq!(
+            m.step(ReceiverEvent::Withdraw {
+                why: "later",
+                was_passthrough: false,
+            }),
+            vec![ReceiverEffect::Withdrawn {
+                why: "switched away",
+                was_passthrough: true,
+            }]
+        );
+        assert_eq!(m.pending_withdrawal(), None);
+        assert_eq!(m.step(ReceiverEvent::Reset), Vec::new());
     }
 }

@@ -259,6 +259,7 @@ mod tests {
                 output: "external_arc".into(),
                 pref: plx_plex::plex::session::ReceiverAudio::DtsCore,
                 offer: plx_os::tv::sound::ReceiverOffer::DtsCore,
+                watch_token: None,
             },
         );
         let open = FeedOpenRequest::capture(&ps, "https://example.invalid/movie.mkv".into());

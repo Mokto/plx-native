@@ -1921,12 +1921,9 @@ pub struct Plan {
     pub track_ctx: Option<TrackContext>,
     pub client: Option<&'static plx_plex::plex::Client>,
     pub token_hold: Option<plx_plex::plex::TeardownTokenHold>,
-    /// Resolved session receiver passthrough state (installed by `apply_plan`).
+    /// Resolved session receiver passthrough state (carrying the active sound-output watch token
+    /// inside `Planned`, installed into `PlaybackSession::receiver` by `apply_plan`).
     pub receiver_state: super::receiver::ReceiverState,
-    /// Unique watch token owning the active platform sound-output subscription for this plan.
-    /// Retirement/cancellation passes this exact token to `stop_watch(token)` so a stale plan can
-    /// never touch a newer subscription.
-    pub receiver_watch_token: Option<u64>,
 }
 
 /// What a remembered choice would write to the server (`PUT /library/parts`): an audio stream id
