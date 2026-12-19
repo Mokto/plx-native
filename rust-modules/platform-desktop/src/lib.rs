@@ -74,9 +74,6 @@ static SERVICES: Services = Services {
         device_files: IdentityHooks::NONE.device_files,
         system_locale: IdentityHooks::NONE.system_locale,
         sound_output: IdentityHooks::NONE.sound_output,
-        start_sound_output_watch: IdentityHooks::NONE.start_sound_output_watch,
-        stop_sound_output_watch: IdentityHooks::NONE.stop_sound_output_watch,
-        poll_sound_output: IdentityHooks::NONE.poll_sound_output,
         device_id,
     },
     secure: SecureHooks::NONE,
@@ -99,6 +96,9 @@ static SERVICES: Services = Services {
         sink: SINK,
         display_sink: DISPLAY,
         uri_media: LegacyWebosMedia::NONE.uri_media,
+        start_sound_output_watch: LegacyWebosMedia::NONE.start_sound_output_watch,
+        stop_sound_output_watch: LegacyWebosMedia::NONE.stop_sound_output_watch,
+        poll_sound_output: LegacyWebosMedia::NONE.poll_sound_output,
     },
 };
 

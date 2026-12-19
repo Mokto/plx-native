@@ -68,15 +68,6 @@ pub struct IdentityHooks {
     pub device_files: device::Files,
     pub system_locale: fn() -> LocaleReply,
     pub sound_output: fn() -> sound::Reply,
-    /// Start watching the television's active sound output under `token` (blocks up to 300 ms for
-    /// the initial reply; fails closed). If `stop_sound_output_watch(token)` or a newer
-    /// `start_sound_output_watch` arrives while waiting, the started handle is dropped immediately.
-    pub start_sound_output_watch: fn(u64) -> sound::WatchStart,
-    /// Stop the running (or in-flight starting) sound-output watch ONLY if it belongs to `token`
-    /// (non-blocking; never touches a newer token's watch).
-    pub stop_sound_output_watch: fn(u64),
-    /// Non-blocking poll of the running sound-output watch.
-    pub poll_sound_output: fn() -> sound::WatchStatus,
     /// The platform's hardware device identifier (e.g., LGUDID on webOS), if available and
     /// requested explicitly by the caller. Never called automatically at boot.
     pub device_id: fn() -> Option<String>,
@@ -109,6 +100,15 @@ pub struct LegacyWebosMedia {
     /// The URI media pipe; a platform without one provides `NoUriMedia`.
     /// Read only by [`uri::installed`].
     pub uri_media: &'static dyn uri::UriMedia,
+    /// Start watching the television's active sound output under `token` (blocks up to 300 ms for
+    /// the initial reply; fails closed). If `stop_sound_output_watch(token)` or a newer
+    /// `start_sound_output_watch` arrives while waiting, the started handle is dropped immediately.
+    pub start_sound_output_watch: fn(u64) -> sound::WatchStart,
+    /// Stop the running (or in-flight starting) sound-output watch ONLY if it belongs to `token`
+    /// (non-blocking; never touches a newer token's watch).
+    pub stop_sound_output_watch: fn(u64),
+    /// Non-blocking poll of the running sound-output watch.
+    pub poll_sound_output: fn() -> sound::WatchStatus,
 }
 
 fn nothing() {}
@@ -124,9 +124,6 @@ impl IdentityHooks {
         device_files: device::Files::NONE,
         system_locale: || LocaleReply::NoPlatform,
         sound_output: || sound::Reply::NoPlatform,
-        start_sound_output_watch: |_| sound::WatchStart::Unavailable,
-        stop_sound_output_watch: |_| {},
-        poll_sound_output: || sound::WatchStatus::Disconnected,
         device_id: || None,
     };
 }
@@ -155,7 +152,14 @@ impl SystemHooks {
 
 impl LegacyWebosMedia {
     /// No Starfish, no ACB and no URI pipe: every verb is refused.
-    pub const NONE: Self = Self { sink: &sink::NoSink, display_sink: &sink::NoSink, uri_media: &uri::NoUriMedia };
+    pub const NONE: Self = Self {
+        sink: &sink::NoSink,
+        display_sink: &sink::NoSink,
+        uri_media: &uri::NoUriMedia,
+        start_sound_output_watch: |_| sound::WatchStart::Unavailable,
+        stop_sound_output_watch: |_| {},
+        poll_sound_output: || sound::WatchStatus::Disconnected,
+    };
 }
 
 impl Services {
@@ -217,9 +221,6 @@ mod tests {
                 device_files,
                 system_locale,
                 sound_output,
-                start_sound_output_watch,
-                stop_sound_output_watch,
-                poll_sound_output,
                 device_id,
             },
             secure: SecureHooks { seal, open, remove, mode },
@@ -228,7 +229,14 @@ mod tests {
             layout: Layout { payload_dir, state_root, fallback_dir },
             libraries: Libraries { curl, egl },
             crash_capture: crash_capture::Hooks { start, stop, set_user, record_window },
-            legacy_webos_media: LegacyWebosMedia { sink, display_sink, uri_media },
+            legacy_webos_media: LegacyWebosMedia {
+                sink,
+                display_sink,
+                uri_media,
+                start_sound_output_watch,
+                stop_sound_output_watch,
+                poll_sound_output,
+            },
         } = Services::HOST_TEST;
 
         assert!(start.is_none());

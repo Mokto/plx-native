@@ -183,7 +183,7 @@ pub fn start_watch(token: u64) -> WatchStart {
     let _block = plx_base::task::assert_may_block(
         const { &plx_base::task::BlockingLabel::new("LS2 sound output watch") },
     );
-    (super::services().identity.start_sound_output_watch)(token)
+    (super::services().legacy_webos_media.start_sound_output_watch)(token)
 }
 
 /// Stop the active (or in-flight starting) sound-output subscription ONLY if it belongs to
@@ -193,7 +193,7 @@ pub fn stop_watch(token: u64) {
     if watch_test_support::try_stop(token) {
         return;
     }
-    (super::services().identity.stop_sound_output_watch)(token)
+    (super::services().legacy_webos_media.stop_sound_output_watch)(token)
 }
 
 /// Non-blocking poll of the running sound-output subscription.
@@ -202,7 +202,7 @@ pub fn poll_watch() -> WatchStatus {
     if let Some(mock) = watch_test_support::try_poll() {
         return mock;
     }
-    (super::services().identity.poll_sound_output)()
+    (super::services().legacy_webos_media.poll_sound_output)()
 }
 
 #[cfg(any(test, feature = "test-support"))]
